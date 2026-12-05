@@ -14,7 +14,7 @@ import {
   Sparkles,
   WifiOff,
 } from 'lucide-react';
-import type { ScrobbleEntry, Track } from '../types/music';
+import type { FavoriteArtist, ScrobbleEntry, Track } from '../types/music';
 import { apiUrl } from '../utils/apiBase';
 import { ytItemToTrack, type YouTubeResultItem } from './YouTubeStreamView';
 
@@ -43,6 +43,7 @@ interface HomeShelf {
 }
 
 interface BrowseCollection {
+  browseId?: string;
   title: string;
   subtitle: string;
   thumbnail: string;
@@ -55,6 +56,7 @@ interface BitChordHomeViewProps {
   trackMap: Map<string, Track>;
   scrobbleHistory: ScrobbleEntry[];
   likedTrackIds: string[];
+  favoriteArtists: FavoriteArtist[];
   downloadedIds: Set<string>;
   downloadingIds: Set<string>;
   savedTrackIds: Set<string>;
@@ -67,6 +69,8 @@ interface BitChordHomeViewProps {
   onPlayNext: (track: Track) => void;
   onAddToLibrary: (track: Track) => void;
   onToggleLike: (trackId: string) => void;
+  onToggleFavoriteArtist: (artist: Omit<FavoriteArtist, 'favoritedAt'>) => void;
+  onOpenArtistSearch?: (artistName: string) => void;
   onToggleDownload: (trackId: string) => void;
   onOpenMoodMix: () => void;
   onOpenReplay: () => void;
@@ -74,6 +78,7 @@ interface BitChordHomeViewProps {
   hideTopPicks?: boolean;
   hideHomeMoods?: boolean;
   hideRecents?: boolean;
+  hideHomeVideos?: boolean;
 }
 
 function getGreeting(): string {
@@ -93,6 +98,7 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
   trackMap,
   scrobbleHistory,
   likedTrackIds,
+  favoriteArtists,
   downloadedIds,
   downloadingIds,
   savedTrackIds,
@@ -105,6 +111,8 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
   onPlayNext,
   onAddToLibrary,
   onToggleLike,
+  onToggleFavoriteArtist,
+  onOpenArtistSearch,
   onToggleDownload,
   onOpenMoodMix,
   onOpenReplay,
@@ -112,6 +120,7 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
   hideTopPicks = false,
   hideHomeMoods = false,
   hideRecents = false,
+  hideHomeVideos = false,
 }) => {
   const [chips, setChips] = useState<HomeMoodChip[]>([]);
   const [activeMoodParams, setActiveMoodParams] = useState<string>('');
@@ -231,6 +240,7 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
         ? (data.tracks as YouTubeResultItem[]).map(ytItemToTrack)
         : [];
       setOpenedCollection({
+        browseId: data.browseId || targetBrowseId,
         title: data.title || card.title,
         subtitle: data.subtitle || card.subtitle,
         thumbnail: data.thumbnail || card.thumbnail,
@@ -329,6 +339,48 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
                   <Shuffle className="w-4 h-4 text-[#fa243c]" />
                   Shuffle
                 </button>
+                {openedCollection.kind === 'artist' && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onToggleFavoriteArtist({
+                        id: openedCollection.browseId || `artist-${openedCollection.title.toLowerCase()}`,
+                        browseId: openedCollection.browseId,
+                        name: openedCollection.title,
+                        thumbnail: openedCollection.thumbnail,
+                        subscribers: openedCollection.subtitle,
+                      })
+                    }
+                    className={`min-h-[44px] px-5 rounded-xl text-sm font-semibold flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors ${
+                      favoriteArtists.some(
+                        (a) =>
+                          (openedCollection.browseId && a.browseId === openedCollection.browseId) ||
+                          a.name.toLowerCase() === openedCollection.title.toLowerCase()
+                      )
+                        ? 'bg-[#fa2d48]/15 text-[#fa2d48] border border-[#fa2d48]/40'
+                        : 'bg-white/80 dark:bg-white/10 hover:bg-white dark:hover:bg-white/15'
+                    }`}
+                  >
+                    <Heart
+                      className={`w-4 h-4 ${
+                        favoriteArtists.some(
+                          (a) =>
+                            (openedCollection.browseId && a.browseId === openedCollection.browseId) ||
+                            a.name.toLowerCase() === openedCollection.title.toLowerCase()
+                        )
+                          ? 'fill-current text-[#fa2d48]'
+                          : ''
+                      }`}
+                    />
+                    {favoriteArtists.some(
+                      (a) =>
+                        (openedCollection.browseId && a.browseId === openedCollection.browseId) ||
+                        a.name.toLowerCase() === openedCollection.title.toLowerCase()
+                    )
+                      ? 'Favorited'
+                      : 'Favorite Artist'}
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -521,6 +573,50 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
         </section>
       )}
 
+      {/* 1C. FAVORITE ARTISTS CAROUSEL */}
+      {favoriteArtists.length > 0 && (
+        <section className="space-y-3.5">
+          <h2 className="text-lg sm:text-xl font-display font-bold tracking-tight">
+            Favorite Artists
+          </h2>
+          <div className="flex gap-3.5 overflow-x-auto pb-1 -mx-1 px-1">
+            {favoriteArtists.map((artist) => (
+              <button
+                key={artist.id}
+                type="button"
+                onClick={() => {
+                  if (artist.browseId && isOnline && !effectiveOfflineMode) {
+                    void handleCardClick({
+                      id: artist.browseId,
+                      title: artist.name,
+                      subtitle: artist.subscribers || 'Artist',
+                      thumbnail: artist.thumbnail,
+                      browseId: artist.browseId,
+                      kind: 'artist',
+                    });
+                  } else {
+                    onOpenArtistSearch?.(artist.name);
+                  }
+                }}
+                className="group w-24 sm:w-28 shrink-0 text-center space-y-2"
+              >
+                <div className="relative w-24 h-24 sm:w-28 sm:h-28 rounded-full overflow-hidden bg-zinc-900 border border-zinc-200/70 dark:border-white/10 shadow-md mx-auto">
+                  <img
+                    src={artist.thumbnail}
+                    alt={artist.name}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                  />
+                </div>
+                <p className="font-display font-semibold text-xs sm:text-sm truncate">
+                  {artist.name}
+                </p>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* 2. LISTEN AGAIN / JUMP BACK IN (BitChord Compact 2/3-Column Artwork Tiles) */}
       {!hideRecents && listenAgainTracks.length > 0 && (
         <section className="space-y-3.5">
@@ -678,6 +774,23 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
                     <div className="flex items-center gap-0.5 shrink-0">
                       <button
                         type="button"
+                        onClick={() => onToggleLike(track.id)}
+                        className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors ${
+                          likedTrackIds.includes(track.id)
+                            ? 'text-[#fa2d48]'
+                            : 'text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
+                        }`}
+                        title="Favorite Song"
+                        aria-label={`Favorite ${track.title}`}
+                      >
+                        <Heart
+                          className={`w-4 h-4 ${
+                            likedTrackIds.includes(track.id) ? 'fill-current' : ''
+                          }`}
+                        />
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => onPlayNext(track)}
                         className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-900 dark:hover:text-white transition-colors"
                         title="Play Next"
@@ -711,7 +824,11 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
       {!effectiveOfflineMode &&
         isOnline &&
         shelves
-          .filter((s) => s.kind === 'cards' && s.cards && s.cards.length > 0)
+          .filter((s) => {
+            if (s.kind !== 'cards' || !s.cards || s.cards.length === 0) return false;
+            if (hideHomeVideos && /video/i.test(s.title)) return false;
+            return true;
+          })
           .slice(0, 4)
           .map((shelf) => (
             <section key={shelf.title} className="space-y-4">

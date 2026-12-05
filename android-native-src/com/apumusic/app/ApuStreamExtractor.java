@@ -26,9 +26,10 @@ import org.schabi.newpipe.extractor.localization.Localization;
 import org.schabi.newpipe.extractor.stream.AudioStream;
 import org.schabi.newpipe.extractor.stream.DeliveryMethod;
 import org.schabi.newpipe.extractor.stream.StreamInfo;
+import org.schabi.newpipe.extractor.stream.VideoStream;
 
 /**
- * Resolves raw high-bitrate audio stream URLs for any YouTube / YouTube Music videoId
+ * Resolves raw high-bitrate audio AND video stream URLs for any YouTube / YouTube Music videoId
  * directly on the Android device using NewPipeExtractor (same engine as BitChord)
  * with an InnerTube ANDROID_VR / IOS fallback and 3-hour memory cache.
  */
@@ -38,6 +39,7 @@ public final class ApuStreamExtractor {
 
     private static volatile boolean initialized = false;
     private static final Map<String, CachedStream> cache = new ConcurrentHashMap<>();
+    private static final Map<String, CachedVideoStream> videoCache = new ConcurrentHashMap<>();
 
     public static final class StreamResult {
         public final String url;
@@ -55,11 +57,35 @@ public final class ApuStreamExtractor {
         }
     }
 
+    public static final class VideoStreamResult {
+        public final String url;
+        public final String resolution;
+        public final String mimeType;
+        public final String engine;
+
+        public VideoStreamResult(String url, String resolution, String mimeType, String engine) {
+            this.url = url;
+            this.resolution = resolution;
+            this.mimeType = mimeType;
+            this.engine = engine;
+        }
+    }
+
     private static final class CachedStream {
         final StreamResult result;
         final long expiresAt;
 
         CachedStream(StreamResult result, long expiresAt) {
+            this.result = result;
+            this.expiresAt = expiresAt;
+        }
+    }
+
+    private static final class CachedVideoStream {
+        final VideoStreamResult result;
+        final long expiresAt;
+
+        CachedVideoStream(VideoStreamResult result, long expiresAt) {
             this.result = result;
             this.expiresAt = expiresAt;
         }
@@ -154,10 +180,12 @@ public final class ApuStreamExtractor {
                 cache.remove(key);
             }
         }
+        videoCache.remove(videoId);
     }
 
     public static StreamResult resolveAudioStream(Context context, String videoId, String quality) throws Exception {
         String qTier = (quality == null || quality.isEmpty()) ? "high" : quality.toLowerCase();
+        if ("normal".equals(qTier)) qTier = "medium";
         String cacheKey = videoId + ":" + qTier;
         CachedStream cached = cache.get(cacheKey);
         if (cached != null && System.currentTimeMillis() < cached.expiresAt) {
@@ -222,6 +250,112 @@ public final class ApuStreamExtractor {
         return resolved;
     }
 
+    /**
+     * Resolves a muted-friendly MP4 video stream for BitChord-style in-cover Music Video playback.
+     */
+    public static VideoStreamResult resolveVideoStream(Context context, String videoId) throws Exception {
+        CachedVideoStream cached = videoCache.get(videoId);
+        if (cached != null && System.currentTimeMillis() < cached.expiresAt) {
+            return cached.result;
+        }
+
+        VideoStreamResult resolved = null;
+        Exception lastError = null;
+
+        try {
+            ensureInitialized(context);
+            String watchUrl = "https://www.youtube.com/watch?v=" + videoId;
+            StreamInfo info = StreamInfo.getInfo(ServiceList.YouTube, watchUrl);
+            List<VideoStream> pool = new ArrayList<>();
+            if (info.getVideoStreams() != null) pool.addAll(info.getVideoStreams());
+            if (info.getVideoOnlyStreams() != null) pool.addAll(info.getVideoOnlyStreams());
+
+            VideoStream best = pickBestVideoStream(pool);
+            if (best != null && best.getContent() != null && !best.getContent().isEmpty()) {
+                MediaFormat fmt = best.getFormat();
+                String mime = fmt != null ? fmt.mimeType : "video/mp4";
+                String resLabel = best.getResolution() != null ? best.getResolution() : "480p";
+                resolved = new VideoStreamResult(best.getContent(), resLabel, mime, "NewPipeExtractor");
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "NewPipe video stream fallback for " + videoId + ": " + e.getMessage());
+            lastError = e;
+        }
+
+        if (resolved == null) {
+            try {
+                resolved = resolveVideoViaInnertubeClient(context, videoId, "ANDROID_VR", "1.60.19",
+                    "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip");
+            } catch (Exception e) {
+                lastError = e;
+            }
+        }
+
+        if (resolved == null) {
+            try {
+                resolved = resolveVideoViaInnertubeClient(context, videoId, "IOS", "19.45.4",
+                    "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)");
+            } catch (Exception e) {
+                lastError = e;
+            }
+        }
+
+        if (resolved == null) {
+            throw lastError != null ? lastError : new IOException("No playable video stream found for " + videoId);
+        }
+
+        videoCache.put(videoId, new CachedVideoStream(resolved, System.currentTimeMillis() + CACHE_TTL_MS));
+        return resolved;
+    }
+
+    private static VideoStream pickBestVideoStream(List<VideoStream> streams) {
+        List<VideoStream> mp4s = new ArrayList<>();
+        List<VideoStream> others = new ArrayList<>();
+        for (VideoStream v : streams) {
+            if (v == null || !v.isUrl()) continue;
+            if (v.getDeliveryMethod() != DeliveryMethod.PROGRESSIVE_HTTP) continue;
+            String url = v.getContent();
+            if (url == null || !url.startsWith("http")) continue;
+            if (v.getFormat() == MediaFormat.MPEG_4) {
+                mp4s.add(v);
+            } else {
+                others.add(v);
+            }
+        }
+        List<VideoStream> list = !mp4s.isEmpty() ? mp4s : others;
+        if (list.isEmpty()) return null;
+
+        // Target 720p or 480p for crisp, instantaneous album-cover playback without stutter
+        VideoStream best = null;
+        int bestScore = Integer.MIN_VALUE;
+        for (VideoStream v : list) {
+            int h = parseResolutionHeight(v.getResolution());
+            int score;
+            if (h == 720) score = 1000;
+            else if (h == 480) score = 900;
+            else if (h == 360) score = 800;
+            else if (h == 1080) score = 750;
+            else if (h > 0 && h < 360) score = 400 + h;
+            else score = 300;
+            if (score > bestScore) {
+                bestScore = score;
+                best = v;
+            }
+        }
+        return best;
+    }
+
+    private static int parseResolutionHeight(String res) {
+        if (res == null || res.isEmpty()) return 0;
+        String digits = res.replaceAll("[^0-9]", "");
+        if (digits.isEmpty()) return 0;
+        try {
+            return Integer.parseInt(digits);
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
     private static AudioStream pickBestAudioStream(List<AudioStream> streams, String quality) {
         List<AudioStream> candidates = new ArrayList<>();
         for (AudioStream s : streams) {
@@ -235,19 +369,38 @@ public final class ApuStreamExtractor {
 
         candidates.sort(Comparator.comparingInt(AudioStream::getAverageBitrate).reversed());
 
-        if ("normal".equals(quality) || "low".equals(quality)) {
+        if ("low".equals(quality)) {
             for (AudioStream s : candidates) {
-                if (s.getAverageBitrate() > 0 && s.getAverageBitrate() <= 135) {
+                if (s.getAverageBitrate() > 0 && s.getAverageBitrate() <= 80) {
                     return s;
                 }
             }
             return candidates.get(candidates.size() - 1);
         }
 
-        // Prefer high-bitrate Opus / M4A (Lossless / High tier)
+        if ("medium".equals(quality) || "normal".equals(quality)) {
+            for (AudioStream s : candidates) {
+                if (s.getAverageBitrate() > 0 && s.getAverageBitrate() <= 145) {
+                    return s;
+                }
+            }
+            return candidates.get(candidates.size() - 1);
+        }
+
+        if ("high".equals(quality)) {
+            for (AudioStream s : candidates) {
+                MediaFormat fmt = s.getFormat();
+                if ((fmt == MediaFormat.M4A || fmt == MediaFormat.WEBMA_OPUS) && s.getAverageBitrate() <= 270) {
+                    return s;
+                }
+            }
+            return candidates.get(0);
+        }
+
+        // Lossless / Master tier: highest possible bitrate Opus or M4A master available
         for (AudioStream s : candidates) {
             MediaFormat fmt = s.getFormat();
-            if (fmt == MediaFormat.M4A || fmt == MediaFormat.WEBMA_OPUS) {
+            if (fmt == MediaFormat.WEBMA_OPUS || fmt == MediaFormat.M4A) {
                 return s;
             }
         }
@@ -313,7 +466,7 @@ public final class ApuStreamExtractor {
             } catch (Exception ignored) {}
         }
 
-        boolean capBitrate = "normal".equals(quality) || "low".equals(quality);
+        int maxKbps = "low".equals(quality) ? 85 : ("medium".equals(quality) || "normal".equals(quality)) ? 145 : ("high".equals(quality) ? 275 : 99999);
 
         for (int i = 0; i < adaptive.length(); i++) {
             JSONObject fmt = adaptive.optJSONObject(i);
@@ -324,7 +477,7 @@ public final class ApuStreamExtractor {
             if (url.isEmpty()) continue;
             int bitrate = fmt.optInt("bitrate", 0);
             int kbps = bitrate / 1000;
-            if (capBitrate && kbps > 140 && bestUrl != null) continue;
+            if (kbps > maxKbps && bestUrl != null) continue;
             if (bitrate > bestBitrate) {
                 bestBitrate = bitrate;
                 bestUrl = url;
@@ -336,5 +489,85 @@ public final class ApuStreamExtractor {
             throw new IOException("No direct audio URL in " + clientName);
         }
         return new StreamResult(bestUrl, bestMime, Math.max(64, bestBitrate / 1000), durationSec, clientName);
+    }
+
+    private static VideoStreamResult resolveVideoViaInnertubeClient(
+        Context context,
+        String videoId,
+        String clientName,
+        String clientVersion,
+        String userAgent
+    ) throws Exception {
+        JSONObject client = new JSONObject();
+        client.put("clientName", clientName);
+        client.put("clientVersion", clientVersion);
+        client.put("hl", "en");
+        client.put("gl", "US");
+
+        JSONObject body = new JSONObject();
+        body.put("videoId", videoId);
+        body.put("contentCheckOk", true);
+        body.put("racyCheckOk", true);
+        body.put("context", new JSONObject().put("client", client));
+
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Content-Type", "application/json");
+        headers.put("User-Agent", userAgent);
+
+        ApuHttpClient.HttpResult res = ApuHttpClient.execute(
+            context,
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            "POST",
+            headers,
+            body.toString(),
+            false
+        );
+
+        if (res.status < 200 || res.status >= 300) {
+            throw new IOException("InnerTube video " + clientName + " HTTP " + res.status);
+        }
+
+        JSONObject json = new JSONObject(res.body);
+        JSONObject streamingData = json.optJSONObject("streamingData");
+        if (streamingData == null) throw new IOException("No streamingData");
+
+        List<JSONObject> all = new ArrayList<>();
+        JSONArray formats = streamingData.optJSONArray("formats");
+        if (formats != null) {
+            for (int i = 0; i < formats.length(); i++) {
+                JSONObject o = formats.optJSONObject(i);
+                if (o != null) all.add(o);
+            }
+        }
+        JSONArray adaptive = streamingData.optJSONArray("adaptiveFormats");
+        if (adaptive != null) {
+            for (int i = 0; i < adaptive.length(); i++) {
+                JSONObject o = adaptive.optJSONObject(i);
+                if (o != null) all.add(o);
+            }
+        }
+
+        String bestUrl = null;
+        String bestRes = "480p";
+        String bestMime = "video/mp4";
+        int bestScore = Integer.MIN_VALUE;
+
+        for (JSONObject fmt : all) {
+            String mime = fmt.optString("mimeType", "");
+            if (!mime.startsWith("video/mp4")) continue;
+            String url = fmt.optString("url", "");
+            if (url.isEmpty()) continue;
+            int h = fmt.optInt("height", 0);
+            int score = h == 720 ? 1000 : h == 480 ? 900 : h == 360 ? 800 : h == 1080 ? 750 : 400;
+            if (score > bestScore) {
+                bestScore = score;
+                bestUrl = url;
+                bestRes = h > 0 ? (h + "p") : "480p";
+                bestMime = mime.split(";")[0];
+            }
+        }
+
+        if (bestUrl == null) throw new IOException("No direct MP4 video stream");
+        return new VideoStreamResult(bestUrl, bestRes, bestMime, clientName);
     }
 }

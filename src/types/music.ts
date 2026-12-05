@@ -6,7 +6,13 @@ export type ThemeMode = 'dark' | 'light';
 
 export type PlayerThemeMode = 'default' | 'simple' | 'legacy';
 
-export type AudioQualityTier = 'lossless' | 'high' | 'normal';
+export type AudioQualityTier = 'lossless' | 'high' | 'medium' | 'low';
+
+export type BitPerfectMode = 'off' | 'usb-dac' | 'direct';
+
+export type RefreshRateMode = 'auto' | '60' | '90' | '120';
+
+export type SongCacheLimit = '512mb' | '1gb' | '2gb' | '4gb' | 'unlimited';
 
 export type ActiveTab =
   | 'home'
@@ -22,29 +28,92 @@ export type ActiveTab =
   | 'settings'
   | 'sync';
 
+export interface FavoriteArtist {
+  id: string;
+  browseId?: string;
+  name: string;
+  thumbnail: string;
+  subscribers?: string;
+  favoritedAt: number;
+}
+
 export interface BitChordPreferences {
-  playbackSpeed: number;
-  skipSilence: boolean;
-  automixBeta: boolean;
-  autoScrobbleEnabled: boolean;
-  scrobblePrimaryArtistOnly: boolean;
+  // Audio Quality
   audioQualityWifi: AudioQualityTier;
   audioQualityCellular: AudioQualityTier;
   downloadQuality: AudioQualityTier;
+  dolbyAtmos: boolean;
+  directSourceStream: boolean;
+  bitPerfectMode: BitPerfectMode;
+
+  // Downloads
   wifiOnlyDownloads: boolean;
+  downloadLikedSongs: boolean;
+  syncDownloadedPlaylists: boolean;
+  exportCompatibleDownloads: boolean;
+
+  // Playback
+  playbackSpeed: number;
+  skipSilence: boolean;
+  automixBeta: boolean;
+  automixArtTransition: boolean;
+  automixPerformanceMode: boolean;
+  spatialAudio: boolean;
   autoplay: boolean;
-  playerTheme: PlayerThemeMode;
-  liquidGlass: boolean;
-  syncedLyricsEnabled: boolean;
-  hideLyricsPreview: boolean;
-  lyricsBlur: boolean;
-  showListenTogetherButton: boolean;
-  reduceAnimation: boolean;
+  sleepTimerFadeOut: boolean;
+
+  // Account & Scrobbling
+  autoScrobbleEnabled: boolean;
+  scrobblePrimaryArtistOnly: boolean;
+  lastFmScrobble: boolean;
+  lastFmUsername: string;
+
+  // Content Preferences
+  preferMusicOnly: boolean;
   hideTopPicks: boolean;
   hideHomeMoods: boolean;
   hideRecents: boolean;
-  preferMusicOnly: boolean;
-  sleepTimerFadeOut: boolean;
+  hideHomeVideos: boolean;
+  squareVideoThumbnails: boolean;
+
+  // Appearance & Player
+  playerTheme: PlayerThemeMode;
+  fontStyle: 'default' | 'editorial';
+  animatedCoverArt: boolean;
+  animatedCoverCellular: boolean;
+  fullScreenCoverArt: boolean;
+  liquidGlass: boolean;
+  progressiveBlur: boolean;
+  reduceAnimation: boolean;
+  reduceDynamicBlur: boolean;
+  disableBlendEffects: boolean;
+  showTotalDuration: boolean;
+  syncedLyricsEnabled: boolean;
+  hideLyricsPreview: boolean;
+  lyricsBlur: boolean;
+  lyricsTranslationLang: string;
+
+  // Performance
+  highPerformanceMode: boolean;
+  refreshRate: RefreshRateMode;
+
+  // Local Music
+  useAllAudioFolders: boolean;
+  filterNonMusicAudio: boolean;
+
+  // Storage & Data
+  songCacheLimit: SongCacheLimit;
+  replayGenres: boolean;
+
+  // Misc & Language
+  playNextOnSwipe: boolean;
+  dontRepeatSongs: boolean;
+  stopMusicOnClose: boolean;
+  hideVolumeBar: boolean;
+  showListenTogetherButton: boolean;
+  showQueueHistory: boolean;
+  showNerdStats: boolean;
+  appLanguage: string;
 }
 
 export interface LyricLine {
@@ -93,6 +162,7 @@ export interface Track {
   explicit?: boolean;
   isLocalImport?: boolean;
   sizeMb: number;
+  downloadedQuality?: AudioQualityTier;
 }
 
 export interface ScrobbleEntry {
@@ -174,6 +244,7 @@ export interface UserSyncSettings {
   lyricStyle: LyricStyle;
   downloadedTrackIds: string[];
   likedTrackIds: string[];
+  favoriteArtists: FavoriteArtist[];
 }
 
 export interface OfflineSyncQueueItem {

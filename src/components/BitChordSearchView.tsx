@@ -25,7 +25,7 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import type { Track } from '../types/music';
+import type { FavoriteArtist, Track } from '../types/music';
 import { apiUrl } from '../utils/apiBase';
 import {
   ytItemToTrack,
@@ -66,6 +66,8 @@ interface BitChordSearchViewProps {
   savedTrackIds: Set<string>;
   downloadedIds: Set<string>;
   likedTrackIds: string[];
+  favoriteArtists: FavoriteArtist[];
+  squareVideoThumbnails?: boolean;
   currentTrackId: string;
   isPlaying: boolean;
   isOnline: boolean;
@@ -78,6 +80,7 @@ interface BitChordSearchViewProps {
   onAddToQueue: (track: Track) => void;
   onAddToLibrary: (track: Track) => void;
   onToggleLike: (trackId: string) => void;
+  onToggleFavoriteArtist: (artist: Omit<FavoriteArtist, 'favoritedAt'>) => void;
   onToggleDownload: (trackId: string) => void;
   onOpenLyrics: (track: Track, queueList: Track[]) => void;
   onShareTrack: (track: Track) => void;
@@ -179,6 +182,8 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
   savedTrackIds,
   downloadedIds,
   likedTrackIds,
+  favoriteArtists,
+  squareVideoThumbnails = false,
   currentTrackId,
   isPlaying,
   isOnline,
@@ -191,11 +196,18 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
   onAddToQueue,
   onAddToLibrary,
   onToggleLike,
+  onToggleFavoriteArtist,
   onToggleDownload,
   onOpenLyrics,
   onShareTrack,
   onOpenVoice,
 }) => {
+  const isArtistFav = (name: string, browseId?: string) =>
+    favoriteArtists.some(
+      (a) =>
+        (browseId && a.browseId === browseId) ||
+        a.name.trim().toLowerCase() === name.trim().toLowerCase()
+    );
   const [recentSearches, setRecentSearches] = useState<string[]>(loadRecentSearches);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [showSuggestions, setShowSuggestions] = useState(false);
@@ -556,7 +568,21 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
           {fmtTime(track.duration)}
         </span>
 
-        <div className="flex items-center gap-1 shrink-0" data-bitchord-menu="true">
+        <div className="flex items-center gap-0.5 sm:gap-1 shrink-0" data-bitchord-menu="true">
+          <button
+            type="button"
+            onClick={() => onToggleLike(track.id)}
+            className={`min-h-[36px] min-w-[36px] flex items-center justify-center rounded-xl transition-colors ${
+              likedTrackIds.includes(track.id)
+                ? 'text-[#fa2d48]'
+                : 'text-zinc-400 hover:text-zinc-950 dark:hover:text-white'
+            }`}
+            aria-label={likedTrackIds.includes(track.id) ? 'Remove from favorites' : 'Favorite song'}
+            title="Favorite Song"
+          >
+            <Heart className={`w-4 h-4 ${likedTrackIds.includes(track.id) ? 'fill-current' : ''}`} />
+          </button>
+
           <button
             type="button"
             onClick={() => onPlayNext(track)}
@@ -689,6 +715,36 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
                     Shuffle
                   </button>
                 </>
+              )}
+              {isArtistView && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onToggleFavoriteArtist({
+                      id: browseDetail.browseId || `artist-${browseDetail.title.toLowerCase()}`,
+                      browseId: browseDetail.browseId,
+                      name: browseDetail.title,
+                      thumbnail: browseDetail.thumbnail,
+                      subscribers: browseDetail.subtitle,
+                    })
+                  }
+                  className={`min-h-[44px] px-5 rounded-xl text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
+                    isArtistFav(browseDetail.title, browseDetail.browseId)
+                      ? 'bg-[#fa2d48]/18 text-[#fa2d48] border border-[#fa2d48]/45'
+                      : 'bg-white/80 dark:bg-white/10 hover:bg-white dark:hover:bg-white/15'
+                  }`}
+                >
+                  <Heart
+                    className={`w-4 h-4 ${
+                      isArtistFav(browseDetail.title, browseDetail.browseId)
+                        ? 'fill-current text-[#fa2d48]'
+                        : ''
+                    }`}
+                  />
+                  {isArtistFav(browseDetail.title, browseDetail.browseId)
+                    ? 'Favorited Artist'
+                    : 'Favorite Artist'}
+                </button>
               )}
             </div>
           </div>
@@ -1024,6 +1080,33 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
                           <ChevronRight className="w-3.5 h-3.5" />
                         </button>
                       )}
+
+                      {topResult.type === 'artist' && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onToggleFavoriteArtist({
+                              id: topResult.browseId || `artist-${topResult.title.toLowerCase()}`,
+                              browseId: topResult.browseId,
+                              name: topResult.title,
+                              thumbnail: topResult.thumbnail,
+                              subscribers: topResult.subtitle,
+                            })
+                          }
+                          className={`min-h-[42px] px-4 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                            isArtistFav(topResult.title, topResult.browseId)
+                              ? 'bg-[#fa2d48]/15 text-[#fa2d48] border border-[#fa2d48]/40'
+                              : 'bg-zinc-100 dark:bg-[#2c2c2e] hover:bg-zinc-200 dark:hover:bg-white/15'
+                          }`}
+                        >
+                          <Heart
+                            className={`w-3.5 h-3.5 ${
+                              isArtistFav(topResult.title, topResult.browseId) ? 'fill-current' : ''
+                            }`}
+                          />
+                          {isArtistFav(topResult.title, topResult.browseId) ? 'Favorited' : 'Favorite'}
+                        </button>
+                      )}
                     </div>
                   </div>
                 ) : songs[0] ? (
@@ -1131,33 +1214,61 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
                     )}
                   </div>
                   <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
-                    {(filter === 'artists' ? artists : artists.slice(0, 5)).map((artist) => (
-                      <button
-                        key={artist.browseId}
-                        type="button"
-                        onClick={() => void handleOpenBrowse(artist.browseId, artist.name)}
-                        className="group rounded-3xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-4 flex flex-col items-center text-center hover:border-[#fa243c]/50 transition-colors"
-                      >
-                        <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-full overflow-hidden bg-zinc-900 shadow-md mb-3 flex items-center justify-center">
-                          {artist.thumbnail ? (
-                            <img
-                              src={artist.thumbnail}
-                              alt={artist.name}
-                              referrerPolicy="no-referrer"
-                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                            />
-                          ) : (
-                            <UserRound className="w-10 h-10 text-zinc-500" />
-                          )}
+                    {(filter === 'artists' ? artists : artists.slice(0, 5)).map((artist) => {
+                      const fav = isArtistFav(artist.name, artist.browseId);
+                      return (
+                        <div
+                          key={artist.browseId}
+                          className="group relative rounded-3xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-4 flex flex-col items-center text-center hover:border-[#fa243c]/50 transition-colors"
+                        >
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onToggleFavoriteArtist({
+                                id: artist.browseId || `artist-${artist.name.toLowerCase()}`,
+                                browseId: artist.browseId,
+                                name: artist.name,
+                                thumbnail: artist.thumbnail,
+                                subscribers: artist.subscribers,
+                              })
+                            }
+                            className={`absolute top-2.5 right-2.5 w-8 h-8 rounded-full flex items-center justify-center transition-colors z-10 ${
+                              fav
+                                ? 'bg-[#fa2d48]/15 text-[#fa2d48]'
+                                : 'bg-zinc-100/90 dark:bg-black/40 text-zinc-400 hover:text-[#fa2d48]'
+                            }`}
+                            aria-label={fav ? `Unfavorite ${artist.name}` : `Favorite ${artist.name}`}
+                          >
+                            <Heart className={`w-4 h-4 ${fav ? 'fill-current' : ''}`} />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenBrowse(artist.browseId, artist.name)}
+                            className="flex flex-col items-center w-full"
+                          >
+                            <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-full overflow-hidden bg-zinc-900 shadow-md mb-3 flex items-center justify-center">
+                              {artist.thumbnail ? (
+                                <img
+                                  src={artist.thumbnail}
+                                  alt={artist.name}
+                                  referrerPolicy="no-referrer"
+                                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                                />
+                              ) : (
+                                <UserRound className="w-10 h-10 text-zinc-500" />
+                              )}
+                            </div>
+                            <p className="font-display font-semibold text-sm truncate w-full">
+                              {artist.name}
+                            </p>
+                            <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate w-full mt-0.5">
+                              {artist.subscribers || 'Artist'}
+                            </p>
+                          </button>
                         </div>
-                        <p className="font-display font-semibold text-sm truncate w-full">
-                          {artist.name}
-                        </p>
-                        <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate w-full mt-0.5">
-                          {artist.subscribers || 'Artist'}
-                        </p>
-                      </button>
-                    ))}
+                      );
+                    })}
                   </div>
                 </section>
               ) : filter === 'artists' ? (
@@ -1287,7 +1398,9 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
                           <button
                             type="button"
                             onClick={() => onPlayTrack(video, videos, true)}
-                            className="relative aspect-video w-full overflow-hidden bg-black block"
+                            className={`relative w-full overflow-hidden bg-black block ${
+                              squareVideoThumbnails ? 'aspect-square' : 'aspect-video'
+                            }`}
                           >
                             <img
                               src={video.coverUrl}

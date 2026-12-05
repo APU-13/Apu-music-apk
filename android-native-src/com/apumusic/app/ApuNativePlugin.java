@@ -104,7 +104,7 @@ public class ApuNativePlugin extends Plugin {
     public void getCapabilities(PluginCall call) {
         JSObject ret = new JSObject();
         ret.put("nativeEngine", true);
-        ret.put("version", "2.0.0");
+        ret.put("version", "2.0.3");
         ret.put("media3", true);
         ret.put("newPipe", true);
         ret.put("hardwareEq", true);
@@ -319,6 +319,28 @@ public class ApuNativePlugin extends Plugin {
             svc.applyEqualizer(gains, bass, loudness != null ? loudness : 0.0, Boolean.TRUE.equals(enabled));
         }
         call.resolve();
+    }
+
+    @PluginMethod
+    public void resolveVideoStream(PluginCall call) {
+        String videoId = call.getString("videoId", "");
+        if (videoId == null || videoId.isEmpty()) {
+            call.reject("videoId is required");
+            return;
+        }
+        executor.execute(() -> {
+            try {
+                ApuStreamExtractor.VideoStreamResult res = ApuStreamExtractor.resolveVideoStream(getContext(), videoId);
+                JSObject ret = new JSObject();
+                ret.put("url", res.url);
+                ret.put("resolution", res.resolution);
+                ret.put("mimeType", res.mimeType);
+                ret.put("engine", res.engine);
+                call.resolve(ret);
+            } catch (Exception e) {
+                call.reject("Video stream error: " + e.getMessage());
+            }
+        });
     }
 
     @PluginMethod

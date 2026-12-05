@@ -1,5 +1,6 @@
 import {
   directFetchAccountProfile,
+  directFetchAppleMotionCover,
   directFetchBrowse,
   directFetchExplore,
   directFetchHome,
@@ -39,6 +40,7 @@ export interface NativeDownloadItem {
   filePath: string;
   sizeBytes: number;
   bitrateKbps: number;
+  quality?: string;
   downloadedAt: number;
 }
 
@@ -102,6 +104,12 @@ interface ApuNativePluginInterface {
     loudnessDb?: number;
     enabled: boolean;
   }) => Promise<void>;
+  resolveVideoStream: (opts: { videoId: string }) => Promise<{
+    url: string;
+    resolution: string;
+    mimeType: string;
+    engine: string;
+  }>;
   downloadTrack: (opts: {
     id: string;
     videoId: string;
@@ -255,6 +263,14 @@ export function installNativeFetchBridge(): void {
           const artist = params.get('artist') || '';
           const duration = Number(params.get('duration') || '180');
           const data = await directFetchLyrics(nativeHttp, title, artist, duration);
+          return jsonResponse(data);
+        }
+
+        if (path === '/api/canvas/apple') {
+          const title = params.get('title') || '';
+          const artist = params.get('artist') || '';
+          const album = params.get('album') || '';
+          const data = await directFetchAppleMotionCover(nativeHttp, title, artist, album);
           return jsonResponse(data);
         }
 
@@ -426,6 +442,21 @@ export async function nativeScanLocalMusic(): Promise<NativeLocalTrack[]> {
   if (!plugin) return [];
   const res = await plugin.scanLocalMusic();
   return Array.isArray(res?.tracks) ? res.tracks : [];
+}
+
+export async function nativeResolveVideoStream(videoId: string): Promise<{
+  url: string;
+  resolution: string;
+  mimeType: string;
+  engine: string;
+} | null> {
+  const plugin = getPlugin();
+  if (!plugin || !videoId) return null;
+  try {
+    return await plugin.resolveVideoStream({ videoId });
+  } catch {
+    return null;
+  }
 }
 
 export function subscribeNativeEvents(handlers: {

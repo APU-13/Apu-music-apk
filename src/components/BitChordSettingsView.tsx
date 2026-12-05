@@ -1,10 +1,13 @@
 import React, { useRef, useState } from 'react';
 import {
   ArrowLeft,
+  BarChart3,
   ChevronRight,
   Cloud,
+  Cpu,
   Download,
   FolderOpen,
+  Globe,
   HardDrive,
   Headphones,
   Moon,
@@ -16,13 +19,17 @@ import {
   Sparkles,
   Upload,
   UserCheck,
+  Volume2,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type {
   AudioQualityTier,
   BitChordPreferences,
+  BitPerfectMode,
   LyricStyle,
   PlayerThemeMode,
+  RefreshRateMode,
+  SongCacheLimit,
   UserSyncSettings,
 } from '../types/music';
 import { getConfiguredApiBase, setConfiguredApiBase } from '../utils/apiBase';
@@ -31,12 +38,16 @@ import { hasNativeAndroidEngine } from '../utils/nativeBridge';
 type SettingsSectionId =
   | null
   | 'account'
-  | 'playback'
-  | 'appearance'
+  | 'audio'
   | 'downloads'
+  | 'playback'
   | 'content'
+  | 'appearance'
+  | 'performance'
   | 'local'
-  | 'storage';
+  | 'storage'
+  | 'data'
+  | 'misc';
 
 interface BitChordSettingsViewProps {
   user: User | null;
@@ -45,6 +56,7 @@ interface BitChordSettingsViewProps {
   listenBrainzToken: string;
   downloadedCount: number;
   importedCount: number;
+  offlineStorageBytes: number;
   sleepRemainingSec: number | null;
   onUpdateSettings: (patch: Partial<UserSyncSettings>) => void;
   onUpdatePrefs: (patch: Partial<BitChordPreferences>) => void;
@@ -53,7 +65,9 @@ interface BitChordSettingsViewProps {
   onOpenCloudSync: () => void;
   onOpenJamRoom: () => void;
   onOpenSleepTimer: () => void;
+  onOpenReplay: () => void;
   onOpenLibraryOffline: () => void;
+  onClearOfflineVault: () => void;
   onImportLocalFiles: (files: FileList) => void;
   onScanPhoneMusic?: () => void;
   onSignIn?: () => void;
@@ -88,9 +102,10 @@ const IosToggle: React.FC<{ checked: boolean; onChange: (next: boolean) => void;
 );
 
 const QUALITY_OPTIONS: Array<{ id: AudioQualityTier; label: string; detail: string }> = [
-  { id: 'lossless', label: 'Lossless', detail: '24-bit FLAC / Best Opus' },
+  { id: 'lossless', label: 'Lossless', detail: '24-bit FLAC / Master' },
   { id: 'high', label: 'High', detail: '256 kbps AAC / Opus' },
-  { id: 'normal', label: 'Normal', detail: '128 kbps Data Saver' },
+  { id: 'medium', label: 'Medium', detail: '160 kbps Opus' },
+  { id: 'low', label: 'Low', detail: '96 kbps Data Saver' },
 ];
 
 const PLAYER_THEMES: Array<{ id: PlayerThemeMode; label: string; subtitle: string }> = [
@@ -99,6 +114,43 @@ const PLAYER_THEMES: Array<{ id: PlayerThemeMode; label: string; subtitle: strin
   { id: 'legacy', label: 'Legacy', subtitle: 'Drifting colour glow behind the player' },
 ];
 
+const CACHE_LIMITS: Array<{ id: SongCacheLimit; label: string }> = [
+  { id: '512mb', label: '512 MB' },
+  { id: '1gb', label: '1 GB' },
+  { id: '2gb', label: '2 GB' },
+  { id: '4gb', label: '4 GB' },
+  { id: 'unlimited', label: 'Unlimited' },
+];
+
+const LANGUAGES = [
+  'English',
+  'हिन्दी (Hindi)',
+  'বাংলা (Bengali)',
+  'Español',
+  'Français',
+  'Deutsch',
+  '日本語 (Japanese)',
+  '한국어 (Korean)',
+  'Português',
+];
+
+const LYRIC_LANGS = ['Off', 'English', 'Hindi', 'Bengali', 'Spanish', 'Japanese', 'Korean'];
+
+const ToggleRow: React.FC<{
+  title: string;
+  subtitle: string;
+  checked: boolean;
+  onChange: (v: boolean) => void;
+}> = ({ title, subtitle, checked, onChange }) => (
+  <div className="p-4 flex items-center justify-between gap-4">
+    <div className="min-w-0">
+      <p className="text-sm font-semibold">{title}</p>
+      <p className="text-xs text-zinc-500 dark:text-[#8e8e93] mt-0.5">{subtitle}</p>
+    </div>
+    <IosToggle checked={checked} onChange={onChange} label={title} />
+  </div>
+);
+
 export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
   user,
   settings,
@@ -106,6 +158,7 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
   listenBrainzToken,
   downloadedCount,
   importedCount,
+  offlineStorageBytes,
   sleepRemainingSec,
   onUpdateSettings,
   onUpdatePrefs,
@@ -114,7 +167,9 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
   onOpenCloudSync,
   onOpenJamRoom,
   onOpenSleepTimer,
+  onOpenReplay,
   onOpenLibraryOffline,
+  onClearOfflineVault,
   onImportLocalFiles,
   onScanPhoneMusic,
   onSignIn,
@@ -131,6 +186,8 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
   const localFileInputRef = useRef<HTMLInputElement | null>(null);
   const backupFileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const storageMb = (offlineStorageBytes / (1024 * 1024)).toFixed(1);
+
   const categories: Array<{
     id: Exclude<SettingsSectionId, null>;
     title: string;
@@ -140,52 +197,88 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
   }> = [
     {
       id: 'account',
-      title: 'Account & Scrobbling',
-      subtitle: user ? `Signed in · ${user.email || user.displayName}` : 'Cloud Sync, Devices & ListenBrainz',
+      title: 'Account & Integrations',
+      subtitle: user
+        ? `Signed in · ${user.email || user.displayName}`
+        : 'Google / YouTube Music, ListenBrainz & Last.fm',
       icon: UserCheck,
-      keywords: 'account google sync devices scrobble listenbrainz',
+      keywords: 'account google youtube sync devices scrobble listenbrainz lastfm jam',
     },
     {
-      id: 'playback',
-      title: 'Playback & Audio',
-      subtitle: `${prefs.audioQualityWifi} · Equalizer · Crossfade · AutoMix`,
-      icon: Headphones,
-      keywords: 'playback audio quality equalizer crossfade automix skip silence speed sleep timer replaygain loudness',
-    },
-    {
-      id: 'appearance',
-      title: 'Appearance & Player',
-      subtitle: `${settings.theme === 'dark' ? 'Dark' : 'Light'} · ${prefs.playerTheme} player · Lyrics`,
-      icon: Palette,
-      keywords: 'appearance dark light theme player liquid glass lyrics blur animation',
+      id: 'audio',
+      title: 'Audio Quality',
+      subtitle: `Wi-Fi: ${prefs.audioQualityWifi} · Data: ${prefs.audioQualityCellular} · ${
+        prefs.dolbyAtmos ? 'Dolby Atmos' : 'Stereo'
+      }`,
+      icon: Volume2,
+      keywords: 'audio quality lossless flac high medium low dolby atmos spatial usb dac bit perfect direct source',
     },
     {
       id: 'downloads',
       title: 'Downloads & Offline',
-      subtitle: `${downloadedCount} offline tracks · ${settings.offlineMode ? 'Offline Mode On' : 'Online'}`,
+      subtitle: `${prefs.downloadQuality} quality · ${downloadedCount} offline tracks`,
       icon: Download,
-      keywords: 'downloads offline vault wifi quality',
+      keywords: 'downloads offline lossless quality wifi liked songs playlists export',
+    },
+    {
+      id: 'playback',
+      title: 'Playback',
+      subtitle: `EQ: ${settings.eqPreset} · Crossfade ${settings.crossfadeSec}s · ${prefs.playbackSpeed}x`,
+      icon: Headphones,
+      keywords: 'playback equalizer crossfade automix skip silence speed sleep timer replaygain loudness autoplay',
     },
     {
       id: 'content',
       title: 'Content Preferences',
-      subtitle: 'Customize Home rows, Top Picks, Moods & Recents',
+      subtitle: 'Music only, Home shelves, Top Picks, Moods & thumbnails',
       icon: Sparkles,
-      keywords: 'content home hide top picks moods recents music only',
+      keywords: 'content home hide top picks moods recents videos square thumbnails music only',
+    },
+    {
+      id: 'appearance',
+      title: 'Appearance & Player',
+      subtitle: `${settings.theme === 'dark' ? 'Dark' : 'Light'} · ${
+        prefs.animatedCoverArt ? 'Animated Cover' : 'Static Cover'
+      } · ${prefs.playerTheme}`,
+      icon: Palette,
+      keywords: 'appearance dark light theme font animated cover fullscreen liquid glass blur lyrics translation duration',
+    },
+    {
+      id: 'performance',
+      title: 'Performance',
+      subtitle: `${prefs.highPerformanceMode ? 'High Performance' : 'Balanced'} · ${
+        prefs.refreshRate === 'auto' ? 'Auto Hz' : `${prefs.refreshRate} Hz`
+      }`,
+      icon: Cpu,
+      keywords: 'performance refresh rate 60 90 120 hz fps smooth high performance',
     },
     {
       id: 'local',
       title: 'Local Music',
-      subtitle: `${importedCount} imported audio files on this device`,
+      subtitle: `${importedCount} local tracks on this device`,
       icon: FolderOpen,
-      keywords: 'local music files import flac mp3 wav',
+      keywords: 'local music scan phone storage folders filter non-music audio flac mp3 wav',
     },
     {
       id: 'storage',
-      title: 'Storage, Server & Backup',
-      subtitle: 'APK Server URL · Backup & Restore · Clear Cache',
+      title: 'Storage & Engine',
+      subtitle: `${storageMb} MB used · Cache limit: ${prefs.songCacheLimit.toUpperCase()}`,
       icon: HardDrive,
-      keywords: 'storage cache backup export import apk server api url',
+      keywords: 'storage cache limit clear image song server api url native engine',
+    },
+    {
+      id: 'data',
+      title: 'Your Data & Backup',
+      subtitle: 'Replay stats · Export & Restore JSON backup · History',
+      icon: BarChart3,
+      keywords: 'data replay genres backup export import restore json clear listening history',
+    },
+    {
+      id: 'misc',
+      title: 'Miscellaneous & Language',
+      subtitle: `${prefs.appLanguage} · Queue, Gestures & Nerd Stats`,
+      icon: Globe,
+      keywords: 'misc language swipe play next repeat stop close volume bar nerd stats queue history',
     },
   ];
 
@@ -199,18 +292,49 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
       )
     : categories;
 
+  const renderQualityGrid = (
+    title: string,
+    current: AudioQualityTier,
+    onSelect: (tier: AudioQualityTier) => void
+  ) => (
+    <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-4 space-y-3">
+      <p className="text-sm font-semibold">{title}</p>
+      <div className="grid grid-cols-2 gap-2">
+        {QUALITY_OPTIONS.map((opt) => (
+          <button
+            key={opt.id}
+            type="button"
+            onClick={() => onSelect(opt.id)}
+            className={`p-3 rounded-xl border text-left transition-colors ${
+              current === opt.id
+                ? 'border-[#fa2d48] bg-[#fa2d48]/12 text-[#fa2d48]'
+                : 'border-zinc-200 dark:border-white/10'
+            }`}
+          >
+            <p className="text-xs font-bold">{opt.label}</p>
+            <p className="text-[11px] text-zinc-500 dark:text-[#8e8e93] truncate mt-0.5">
+              {opt.detail}
+            </p>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+
   const renderSection = () => {
     if (section === 'account') {
       return (
-        <div className="space-y-5">
+        <div className="space-y-4">
           <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-4 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
               {user?.photoURL ? (
                 <img
                   src={user.photoURL}
                   alt={user.displayName || 'Account'}
+                  width={44}
+                  height={44}
                   referrerPolicy="no-referrer"
-                  className="w-11 h-11 rounded-full object-cover shrink-0 border border-white/10"
+                  className="w-11 h-11 min-w-[44px] max-w-[44px] rounded-full object-cover shrink-0 border border-white/10"
                 />
               ) : (
                 <div className="w-11 h-11 rounded-full bg-[#fa2d48]/15 text-[#fa2d48] flex items-center justify-center shrink-0 font-display font-bold">
@@ -225,7 +349,7 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
                   {user
                     ? user.email || 'Connected to YouTube Music'
                     : isNativeApk
-                    ? 'Sign in to personalize Home, Liked Songs & Library'
+                    ? 'Sign in for personalized Home, Liked Songs & Library'
                     : 'Sign in with Google to sync playlists & devices'}
                 </p>
               </div>
@@ -285,39 +409,21 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
             </button>
           </div>
 
-          <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-4 space-y-4">
-            <p className="text-xs font-semibold text-zinc-500 dark:text-[#8e8e93]">
-              ListenBrainz Scrobbling
-            </p>
-            <div className="flex items-center justify-between gap-4">
-              <div>
-                <p className="text-sm font-semibold">Auto-Scrobble Plays</p>
-                <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
-                  Submit tracks to ListenBrainz automatically when played
-                </p>
-              </div>
-              <IosToggle
-                checked={prefs.autoScrobbleEnabled}
-                onChange={(v) => onUpdatePrefs({ autoScrobbleEnabled: v })}
-                label="Toggle auto scrobble"
-              />
-            </div>
-
-            <div className="flex items-center justify-between gap-4">
-              <div>
-                <p className="text-sm font-semibold">Only Scrobble Primary Artist</p>
-                <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
-                  Use the first credited artist for multi-artist collaborations
-                </p>
-              </div>
-              <IosToggle
-                checked={prefs.scrobblePrimaryArtistOnly}
-                onChange={(v) => onUpdatePrefs({ scrobblePrimaryArtistOnly: v })}
-                label="Only scrobble primary artist"
-              />
-            </div>
-
-            <div className="space-y-1.5">
+          {/* ListenBrainz Scrobbling */}
+          <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
+            <ToggleRow
+              title="ListenBrainz Auto-Scrobble"
+              subtitle="Submit tracks to ListenBrainz automatically when played"
+              checked={prefs.autoScrobbleEnabled}
+              onChange={(v) => onUpdatePrefs({ autoScrobbleEnabled: v })}
+            />
+            <ToggleRow
+              title="Only Scrobble Primary Artist"
+              subtitle="Use the first credited artist for multi-artist collaborations"
+              checked={prefs.scrobblePrimaryArtistOnly}
+              onChange={(v) => onUpdatePrefs({ scrobblePrimaryArtistOnly: v })}
+            />
+            <div className="p-4 space-y-1.5">
               <label className="text-xs font-medium text-zinc-500 dark:text-[#8e8e93]">
                 ListenBrainz User Token
               </label>
@@ -330,14 +436,156 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
               />
             </div>
           </div>
+
+          {/* Last.fm Scrobbling */}
+          <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
+            <ToggleRow
+              title="Last.fm Scrobbling"
+              subtitle="Track plays to your Last.fm music profile"
+              checked={prefs.lastFmScrobble}
+              onChange={(v) => onUpdatePrefs({ lastFmScrobble: v })}
+            />
+            {prefs.lastFmScrobble && (
+              <div className="p-4 space-y-1.5">
+                <label className="text-xs font-medium text-zinc-500 dark:text-[#8e8e93]">
+                  Last.fm Username
+                </label>
+                <input
+                  type="text"
+                  value={prefs.lastFmUsername}
+                  onChange={(e) => onUpdatePrefs({ lastFmUsername: e.target.value })}
+                  placeholder="Enter Last.fm username"
+                  className="w-full h-10 px-3.5 rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50 dark:bg-[#0d0d0f] text-sm focus:outline-none focus:border-[#fa2d48]"
+                />
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    if (section === 'audio') {
+      return (
+        <div className="space-y-4">
+          {renderQualityGrid('Streaming Quality (Wi-Fi)', prefs.audioQualityWifi, (tier) => {
+            onUpdatePrefs({ audioQualityWifi: tier });
+            onNotify(`Wi-Fi streaming quality set to ${tier.toUpperCase()}.`);
+          })}
+
+          {renderQualityGrid('Streaming Quality (Mobile Data)', prefs.audioQualityCellular, (tier) => {
+            onUpdatePrefs({ audioQualityCellular: tier });
+            onNotify(`Mobile Data streaming quality set to ${tier.toUpperCase()}.`);
+          })}
+
+          <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
+            <ToggleRow
+              title="Dolby Atmos & Spatial Audio"
+              subtitle="Enable wider immersive soundstage on compatible headphones"
+              checked={prefs.dolbyAtmos}
+              onChange={(v) => onUpdatePrefs({ dolbyAtmos: v, spatialAudio: v })}
+            />
+            <ToggleRow
+              title="Direct Source Stream"
+              subtitle="Play highest native Opus / M4A container directly without resampling"
+              checked={prefs.directSourceStream}
+              onChange={(v) => onUpdatePrefs({ directSourceStream: v })}
+            />
+            <div className="p-4 space-y-2.5">
+              <div>
+                <p className="text-sm font-semibold">Bit-Perfect / USB DAC Mode</p>
+                <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
+                  Bypass Android mixer when outputting to external Hi-Res USB DACs
+                </p>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                {(
+                  [
+                    { id: 'off', label: 'Off' },
+                    { id: 'usb-dac', label: 'USB DAC' },
+                    { id: 'direct', label: 'Direct Hi-Res' },
+                  ] as Array<{ id: BitPerfectMode; label: string }>
+                ).map((mode) => (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    onClick={() => onUpdatePrefs({ bitPerfectMode: mode.id })}
+                    className={`min-h-[38px] rounded-xl text-xs font-semibold transition-colors ${
+                      prefs.bitPerfectMode === mode.id
+                        ? 'bg-[#fa2d48] text-white'
+                        : 'bg-zinc-100 dark:bg-[#2c2c2e] text-zinc-600 dark:text-zinc-300'
+                    }`}
+                  >
+                    {mode.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (section === 'downloads') {
+      return (
+        <div className="space-y-4">
+          {renderQualityGrid('Default Download Quality', prefs.downloadQuality, (tier) => {
+            onUpdatePrefs({ downloadQuality: tier });
+            onNotify(`Default download quality set to ${tier.toUpperCase()}.`);
+          })}
+
+          <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
+            <ToggleRow
+              title="Offline Listening Mode"
+              subtitle="Play only downloaded tracks and local audio files"
+              checked={settings.offlineMode}
+              onChange={(v) => onUpdateSettings({ offlineMode: v })}
+            />
+            <ToggleRow
+              title="Wi-Fi Only Downloads"
+              subtitle="Avoid using cellular data for offline downloads"
+              checked={prefs.wifiOnlyDownloads}
+              onChange={(v) => onUpdatePrefs({ wifiOnlyDownloads: v })}
+            />
+            <ToggleRow
+              title="Auto-Download Favorite Songs"
+              subtitle="Automatically save songs to offline storage when you heart them"
+              checked={prefs.downloadLikedSongs}
+              onChange={(v) => onUpdatePrefs({ downloadLikedSongs: v })}
+            />
+            <ToggleRow
+              title="Sync Downloaded Playlists"
+              subtitle="Keep tracks added to offline playlists downloaded automatically"
+              checked={prefs.syncDownloadedPlaylists}
+              onChange={(v) => onUpdatePrefs({ syncDownloadedPlaylists: v })}
+            />
+            <ToggleRow
+              title="Export Compatible Audio Files"
+              subtitle="Store downloads in standard M4A / WebM containers readable by external players"
+              checked={prefs.exportCompatibleDownloads}
+              onChange={(v) => onUpdatePrefs({ exportCompatibleDownloads: v })}
+            />
+
+            <button
+              type="button"
+              onClick={onOpenLibraryOffline}
+              className="w-full p-4 flex items-center justify-between text-left hover:bg-zinc-100/70 dark:hover:bg-white/[0.04]"
+            >
+              <div>
+                <p className="text-sm font-semibold">Manage Downloaded Tracks</p>
+                <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
+                  {downloadedCount} tracks stored in your offline vault ({storageMb} MB)
+                </p>
+              </div>
+              <ChevronRight className="w-4 h-4 text-zinc-400" />
+            </button>
+          </div>
         </div>
       );
     }
 
     if (section === 'playback') {
       return (
-        <div className="space-y-5">
-          {/* Quick Links: Equalizer + Sleep Timer */}
+        <div className="space-y-4">
           <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
             <button
               type="button"
@@ -376,43 +624,13 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
             </button>
           </div>
 
-          {/* Audio Quality */}
-          <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-4 space-y-3">
-            <p className="text-sm font-semibold">Streaming Quality (Wi-Fi)</p>
-            <div className="grid grid-cols-3 gap-2">
-              {QUALITY_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => onUpdatePrefs({ audioQualityWifi: opt.id })}
-                  className={`p-2.5 rounded-xl border text-left transition-colors ${
-                    prefs.audioQualityWifi === opt.id
-                      ? 'border-[#fa2d48] bg-[#fa2d48]/12 text-[#fa2d48]'
-                      : 'border-zinc-200 dark:border-white/10'
-                  }`}
-                >
-                  <p className="text-xs font-semibold">{opt.label}</p>
-                  <p className="text-[11px] text-zinc-500 dark:text-[#8e8e93] truncate">{opt.detail}</p>
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Playback Toggles & Sliders */}
           <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
-            <div className="p-4 flex items-center justify-between gap-4">
-              <div>
-                <p className="text-sm font-semibold">Loudness Normalization (ReplayGain)</p>
-                <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
-                  Keep consistent perceived volume across tracks
-                </p>
-              </div>
-              <IosToggle
-                checked={settings.replayGain}
-                onChange={(v) => onUpdateSettings({ replayGain: v })}
-                label="Loudness normalization"
-              />
-            </div>
+            <ToggleRow
+              title="Loudness Normalization (ReplayGain)"
+              subtitle="Keep consistent perceived volume across tracks"
+              checked={settings.replayGain}
+              onChange={(v) => onUpdateSettings({ replayGain: v })}
+            />
 
             <div className="p-4 space-y-2">
               <div className="flex items-center justify-between">
@@ -432,47 +650,42 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
               />
             </div>
 
-            <div className="p-4 flex items-center justify-between gap-4">
-              <div>
-                <p className="text-sm font-semibold">AutoMix Smart Fade (Beta)</p>
-                <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
-                  Smooth beat-matched tempo glide between songs
-                </p>
-              </div>
-              <IosToggle
-                checked={prefs.automixBeta}
-                onChange={(v) => onUpdatePrefs({ automixBeta: v })}
-                label="AutoMix Beta"
-              />
-            </div>
-
-            <div className="p-4 flex items-center justify-between gap-4">
-              <div>
-                <p className="text-sm font-semibold">Skip Silence</p>
-                <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
-                  Speed past silent intros and outros automatically
-                </p>
-              </div>
-              <IosToggle
-                checked={prefs.skipSilence}
-                onChange={(v) => onUpdatePrefs({ skipSilence: v })}
-                label="Skip silence"
-              />
-            </div>
-
-            <div className="p-4 flex items-center justify-between gap-4">
-              <div>
-                <p className="text-sm font-semibold">Sleep Timer Fade-Out</p>
-                <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
-                  Gradually lowers volume over the last 30 seconds
-                </p>
-              </div>
-              <IosToggle
-                checked={prefs.sleepTimerFadeOut}
-                onChange={(v) => onUpdatePrefs({ sleepTimerFadeOut: v })}
-                label="Sleep timer fade out"
-              />
-            </div>
+            <ToggleRow
+              title="AutoMix Smart DJ Fade (Beta)"
+              subtitle="Smooth beat-matched tempo glide between songs"
+              checked={prefs.automixBeta}
+              onChange={(v) => onUpdatePrefs({ automixBeta: v })}
+            />
+            <ToggleRow
+              title="AutoMix Cover Art Transition"
+              subtitle="Blend album cover colors dynamically during AutoMix fades"
+              checked={prefs.automixArtTransition}
+              onChange={(v) => onUpdatePrefs({ automixArtTransition: v })}
+            />
+            <ToggleRow
+              title="AutoMix Low-Latency Mode"
+              subtitle="Reduce CPU overhead during beat transitions on older phones"
+              checked={prefs.automixPerformanceMode}
+              onChange={(v) => onUpdatePrefs({ automixPerformanceMode: v })}
+            />
+            <ToggleRow
+              title="Skip Silence"
+              subtitle="Speed past silent intros and outros automatically"
+              checked={prefs.skipSilence}
+              onChange={(v) => onUpdatePrefs({ skipSilence: v })}
+            />
+            <ToggleRow
+              title="Autoplay Similar Music"
+              subtitle="Continue playing related songs when your queue finishes"
+              checked={prefs.autoplay}
+              onChange={(v) => onUpdatePrefs({ autoplay: v })}
+            />
+            <ToggleRow
+              title="Sleep Timer Fade-Out"
+              subtitle="Gradually lowers volume over the last 30 seconds"
+              checked={prefs.sleepTimerFadeOut}
+              onChange={(v) => onUpdatePrefs({ sleepTimerFadeOut: v })}
+            />
 
             <div className="p-4 space-y-2">
               <div className="flex items-center justify-between">
@@ -503,10 +716,52 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
       );
     }
 
+    if (section === 'content') {
+      return (
+        <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
+          <ToggleRow
+            title="Prefer Music Only"
+            subtitle="Prioritize official audio tracks over music videos in Search"
+            checked={prefs.preferMusicOnly}
+            onChange={(v) => onUpdatePrefs({ preferMusicOnly: v })}
+          />
+          <ToggleRow
+            title="Hide Top Picks on Home"
+            subtitle="Remove the vertical 3:4 Top Picks spotlight carousel"
+            checked={prefs.hideTopPicks}
+            onChange={(v) => onUpdatePrefs({ hideTopPicks: v })}
+          />
+          <ToggleRow
+            title="Hide Mood Chips on Home"
+            subtitle="Hide the horizontal mood filter chips row at top of Home"
+            checked={prefs.hideHomeMoods}
+            onChange={(v) => onUpdatePrefs({ hideHomeMoods: v })}
+          />
+          <ToggleRow
+            title="Hide Listen Again Recents"
+            subtitle="Hide recently played shortcuts on your Home screen"
+            checked={prefs.hideRecents}
+            onChange={(v) => onUpdatePrefs({ hideRecents: v })}
+          />
+          <ToggleRow
+            title="Hide Home Videos"
+            subtitle="Filter out video cards from Home editorial shelves"
+            checked={prefs.hideHomeVideos}
+            onChange={(v) => onUpdatePrefs({ hideHomeVideos: v })}
+          />
+          <ToggleRow
+            title="Square Video Thumbnails"
+            subtitle="Crop wide video thumbnails into uniform square album covers"
+            checked={prefs.squareVideoThumbnails}
+            onChange={(v) => onUpdatePrefs({ squareVideoThumbnails: v })}
+          />
+        </div>
+      );
+    }
+
     if (section === 'appearance') {
       return (
-        <div className="space-y-5">
-          {/* Light / Dark Theme */}
+        <div className="space-y-4">
           <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-4 space-y-3">
             <p className="text-sm font-semibold">App Theme</p>
             <div className="grid grid-cols-2 gap-2.5">
@@ -515,7 +770,7 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
                   key={t}
                   type="button"
                   onClick={() => onUpdateSettings({ theme: t })}
-                  className={`min-h-[46px] rounded-xl border text-sm font-semibold capitalize transition-colors ${
+                  className={`min-h-[44px] rounded-xl border text-sm font-semibold capitalize transition-colors ${
                     settings.theme === t
                       ? 'border-[#fa2d48] bg-[#fa2d48]/12 text-[#fa2d48]'
                       : 'border-zinc-200 dark:border-white/10'
@@ -527,7 +782,31 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
             </div>
           </div>
 
-          {/* BitChord Player Theme */}
+          <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-4 space-y-3">
+            <p className="text-sm font-semibold">Font Style</p>
+            <div className="grid grid-cols-2 gap-2.5">
+              {(
+                [
+                  { id: 'default', label: 'BitChord Sans' },
+                  { id: 'editorial', label: 'Editorial Serif' },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => onUpdatePrefs({ fontStyle: f.id })}
+                  className={`min-h-[44px] rounded-xl border text-sm font-semibold transition-colors ${
+                    prefs.fontStyle === f.id
+                      ? 'border-[#fa2d48] bg-[#fa2d48]/12 text-[#fa2d48]'
+                      : 'border-zinc-200 dark:border-white/10'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-4 space-y-2.5">
             <p className="text-sm font-semibold">Player Theme</p>
             {PLAYER_THEMES.map((pt) => (
@@ -553,8 +832,62 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
             ))}
           </div>
 
-          {/* Lyrics & Visual Toggles */}
           <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
+            <ToggleRow
+              title="Animated Cover Art"
+              subtitle="Play Apple Music motion cover video loops inside the album photo"
+              checked={prefs.animatedCoverArt}
+              onChange={(v) => onUpdatePrefs({ animatedCoverArt: v })}
+            />
+            <ToggleRow
+              title="Animated Cover on Mobile Data"
+              subtitle="Allow animated album artwork loops over cellular connections"
+              checked={prefs.animatedCoverCellular}
+              onChange={(v) => onUpdatePrefs({ animatedCoverCellular: v })}
+            />
+            <ToggleRow
+              title="Full-Screen Cover Art"
+              subtitle="Use tall 4:5 portrait motion cover frame inside Now Playing"
+              checked={prefs.fullScreenCoverArt}
+              onChange={(v) => onUpdatePrefs({ fullScreenCoverArt: v })}
+            />
+            <ToggleRow
+              title="Liquid Glass Surfaces"
+              subtitle="Frosted translucent chrome for headers and mini player"
+              checked={prefs.liquidGlass}
+              onChange={(v) => onUpdatePrefs({ liquidGlass: v })}
+            />
+            <ToggleRow
+              title="Progressive Blur"
+              subtitle="Smooth layered gradient blur behind artwork and toolbars"
+              checked={prefs.progressiveBlur}
+              onChange={(v) => onUpdatePrefs({ progressiveBlur: v })}
+            />
+            <ToggleRow
+              title="Reduce Dynamic Blur"
+              subtitle="Lighter backdrop blur for cooler battery performance"
+              checked={prefs.reduceDynamicBlur}
+              onChange={(v) => onUpdatePrefs({ reduceDynamicBlur: v })}
+            />
+            <ToggleRow
+              title="Reduce Animation"
+              subtitle="Disable cover scale and motion transitions"
+              checked={prefs.reduceAnimation}
+              onChange={(v) => onUpdatePrefs({ reduceAnimation: v })}
+            />
+            <ToggleRow
+              title="Disable Blend Effects"
+              subtitle="Render cleaner dark player backdrop without radial color overlays"
+              checked={prefs.disableBlendEffects}
+              onChange={(v) => onUpdatePrefs({ disableBlendEffects: v })}
+            />
+            <ToggleRow
+              title="Show Total Duration"
+              subtitle="Show total song length instead of remaining countdown time"
+              checked={prefs.showTotalDuration}
+              onChange={(v) => onUpdatePrefs({ showTotalDuration: v })}
+            />
+
             <div className="p-4 space-y-2.5">
               <p className="text-sm font-semibold">Synced Lyrics Animation</p>
               <div className="grid grid-cols-3 gap-2">
@@ -563,7 +896,7 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
                     key={st}
                     type="button"
                     onClick={() => onUpdateSettings({ lyricStyle: st })}
-                    className={`min-h-[40px] rounded-xl text-xs font-semibold capitalize ${
+                    className={`min-h-[38px] rounded-xl text-xs font-semibold capitalize ${
                       settings.lyricStyle === st
                         ? 'bg-[#fa2d48] text-white'
                         : 'bg-zinc-100 dark:bg-[#2c2c2e] text-zinc-600 dark:text-zinc-300'
@@ -575,159 +908,88 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
               </div>
             </div>
 
-            <div className="p-4 flex items-center justify-between gap-4">
-              <div>
-                <p className="text-sm font-semibold">Synced Lyrics</p>
-                <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
-                  Lights up the words on the player as they’re sung
-                </p>
-              </div>
-              <IosToggle
-                checked={prefs.syncedLyricsEnabled}
-                onChange={(v) => onUpdatePrefs({ syncedLyricsEnabled: v })}
-                label="Synced lyrics"
-              />
-            </div>
+            <ToggleRow
+              title="Synced Lyrics"
+              subtitle="Highlight lines live in sync with the vocal track"
+              checked={prefs.syncedLyricsEnabled}
+              onChange={(v) => onUpdatePrefs({ syncedLyricsEnabled: v })}
+            />
+            <ToggleRow
+              title="Hide Lyrics Preview on Player"
+              subtitle="Hide the single-line lyric bar underneath song title"
+              checked={prefs.hideLyricsPreview}
+              onChange={(v) => onUpdatePrefs({ hideLyricsPreview: v })}
+            />
+            <ToggleRow
+              title="Blur Unfocused Lyrics"
+              subtitle="Softly blur inactive lyric lines like Apple Music"
+              checked={prefs.lyricsBlur}
+              onChange={(v) => onUpdatePrefs({ lyricsBlur: v })}
+            />
 
-            <div className="p-4 flex items-center justify-between gap-4">
+            <div className="p-4 flex items-center justify-between gap-3">
               <div>
-                <p className="text-sm font-semibold">Lyrics Depth Blur</p>
+                <p className="text-sm font-semibold">Lyrics Translation</p>
                 <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
-                  Softly blurs inactive lyric lines like Apple Music
+                  Preferred language for translated lyrics
                 </p>
               </div>
-              <IosToggle
-                checked={prefs.lyricsBlur}
-                onChange={(v) => onUpdatePrefs({ lyricsBlur: v })}
-                label="Lyrics depth blur"
-              />
-            </div>
-
-            <div className="p-4 flex items-center justify-between gap-4">
-              <div>
-                <p className="text-sm font-semibold">Show Listen Together Button</p>
-                <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
-                  Display quick Jam Room button inside Now Playing
-                </p>
-              </div>
-              <IosToggle
-                checked={prefs.showListenTogetherButton}
-                onChange={(v) => onUpdatePrefs({ showListenTogetherButton: v })}
-                label="Show listen together button"
-              />
+              <select
+                value={prefs.lyricsTranslationLang}
+                onChange={(e) => onUpdatePrefs({ lyricsTranslationLang: e.target.value })}
+                className="h-9 px-3 rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50 dark:bg-[#0d0d0f] text-xs font-semibold"
+              >
+                {LYRIC_LANGS.map((lang) => (
+                  <option key={lang} value={lang}>
+                    {lang}
+                  </option>
+                ))}
+              </select>
             </div>
           </div>
         </div>
       );
     }
 
-    if (section === 'downloads') {
+    if (section === 'performance') {
       return (
-        <div className="space-y-5">
+        <div className="space-y-4">
           <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
-            <div className="p-4 flex items-center justify-between gap-4">
+            <ToggleRow
+              title="High Performance Mode"
+              subtitle="Prioritize fluid 60–120fps scrolling by reducing heavy shader blurs"
+              checked={prefs.highPerformanceMode}
+              onChange={(v) =>
+                onUpdatePrefs({
+                  highPerformanceMode: v,
+                  reduceDynamicBlur: v ? true : prefs.reduceDynamicBlur,
+                })
+              }
+            />
+            <div className="p-4 space-y-2.5">
               <div>
-                <p className="text-sm font-semibold">Offline Listening Mode</p>
+                <p className="text-sm font-semibold">Target Refresh Rate</p>
                 <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
-                  Play only downloaded tracks and local audio files
+                  Match high-refresh-rate Android displays
                 </p>
               </div>
-              <IosToggle
-                checked={settings.offlineMode}
-                onChange={(v) => onUpdateSettings({ offlineMode: v })}
-                label="Offline listening mode"
-              />
-            </div>
-
-            <div className="p-4 flex items-center justify-between gap-4">
-              <div>
-                <p className="text-sm font-semibold">Wi-Fi Only Downloads</p>
-                <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
-                  Avoid using cellular data for offline vault caching
-                </p>
+              <div className="grid grid-cols-4 gap-2">
+                {(['auto', '60', '90', '120'] as RefreshRateMode[]).map((hz) => (
+                  <button
+                    key={hz}
+                    type="button"
+                    onClick={() => onUpdatePrefs({ refreshRate: hz })}
+                    className={`min-h-[38px] rounded-xl text-xs font-semibold ${
+                      prefs.refreshRate === hz
+                        ? 'bg-[#fa2d48] text-white'
+                        : 'bg-zinc-100 dark:bg-[#2c2c2e] text-zinc-600 dark:text-zinc-300'
+                    }`}
+                  >
+                    {hz === 'auto' ? 'Auto' : `${hz} Hz`}
+                  </button>
+                ))}
               </div>
-              <IosToggle
-                checked={prefs.wifiOnlyDownloads}
-                onChange={(v) => onUpdatePrefs({ wifiOnlyDownloads: v })}
-                label="Wi-Fi only downloads"
-              />
             </div>
-
-            <button
-              type="button"
-              onClick={onOpenLibraryOffline}
-              className="w-full p-4 flex items-center justify-between text-left hover:bg-zinc-100/70 dark:hover:bg-white/[0.04]"
-            >
-              <div>
-                <p className="text-sm font-semibold">Manage Downloaded Tracks</p>
-                <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
-                  {downloadedCount} tracks stored in your offline vault
-                </p>
-              </div>
-              <ChevronRight className="w-4 h-4 text-zinc-400" />
-            </button>
-          </div>
-        </div>
-      );
-    }
-
-    if (section === 'content') {
-      return (
-        <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
-          <div className="p-4 flex items-center justify-between gap-4">
-            <div>
-              <p className="text-sm font-semibold">Hide Top Picks on Home</p>
-              <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
-                Remove the vertical 3:4 Top Picks spotlight carousel
-              </p>
-            </div>
-            <IosToggle
-              checked={prefs.hideTopPicks}
-              onChange={(v) => onUpdatePrefs({ hideTopPicks: v })}
-              label="Hide top picks"
-            />
-          </div>
-
-          <div className="p-4 flex items-center justify-between gap-4">
-            <div>
-              <p className="text-sm font-semibold">Hide Mood Chips on Home</p>
-              <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
-                Hide the horizontal mood filter chips row at top of Home
-              </p>
-            </div>
-            <IosToggle
-              checked={prefs.hideHomeMoods}
-              onChange={(v) => onUpdatePrefs({ hideHomeMoods: v })}
-              label="Hide home moods"
-            />
-          </div>
-
-          <div className="p-4 flex items-center justify-between gap-4">
-            <div>
-              <p className="text-sm font-semibold">Hide Listen Again Recents</p>
-              <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
-                Hide recently played shortcuts on your Home screen
-              </p>
-            </div>
-            <IosToggle
-              checked={prefs.hideRecents}
-              onChange={(v) => onUpdatePrefs({ hideRecents: v })}
-              label="Hide recents"
-            />
-          </div>
-
-          <div className="p-4 flex items-center justify-between gap-4">
-            <div>
-              <p className="text-sm font-semibold">Prefer Music Only</p>
-              <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
-                Prioritize official audio tracks over music videos in Search
-              </p>
-            </div>
-            <IosToggle
-              checked={prefs.preferMusicOnly}
-              onChange={(v) => onUpdatePrefs({ preferMusicOnly: v })}
-              label="Prefer music only"
-            />
           </div>
         </div>
       );
@@ -740,7 +1002,7 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
             <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-5 space-y-3">
               <p className="text-sm font-semibold">Scan Phone Music Storage</p>
               <p className="text-xs text-zinc-500 dark:text-[#8e8e93] leading-relaxed">
-                Automatically scan your Android phone for all MP3, FLAC, M4A, WAV, and OGG songs and play them natively with lock-screen controls and hardware EQ.
+                Automatically scan your Android phone for MP3, FLAC, M4A, WAV, and OGG songs with native lock-screen controls and hardware EQ.
               </p>
               <button
                 type="button"
@@ -756,7 +1018,7 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
           <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-5 space-y-4">
             <p className="text-sm font-semibold">Import Local Audio Files</p>
             <p className="text-xs text-zinc-500 dark:text-[#8e8e93] leading-relaxed">
-              Add FLAC, MP3, WAV, M4A, or OGG files from your device into APU Music’s offline library ({importedCount} local tracks loaded).
+              Add FLAC, MP3, WAV, M4A, or OGG files from your device ({importedCount} local tracks loaded).
             </p>
             <input
               ref={localFileInputRef}
@@ -780,55 +1042,147 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
               Choose Audio Files
             </button>
           </div>
+
+          <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
+            <ToggleRow
+              title="Use All Audio Folders"
+              subtitle="Include Downloads, Recordings, and SD card folders during scan"
+              checked={prefs.useAllAudioFolders}
+              onChange={(v) => onUpdatePrefs({ useAllAudioFolders: v })}
+            />
+            <ToggleRow
+              title="Filter Non-Music Audio"
+              subtitle="Skip short clips under 30 seconds such as ringtones & voice notes"
+              checked={prefs.filterNonMusicAudio}
+              onChange={(v) => onUpdatePrefs({ filterNonMusicAudio: v })}
+            />
+          </div>
         </div>
       );
     }
 
     if (section === 'storage') {
       return (
-        <div className="space-y-5">
-          {/* Native Engine / Server Info */}
+        <div className="space-y-4">
+          <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <p className="text-sm font-semibold">Song Cache Limit</p>
+              <span className="text-xs font-mono text-[#fa2d48]">{storageMb} MB used</span>
+            </div>
+            <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
+              {CACHE_LIMITS.map((lim) => (
+                <button
+                  key={lim.id}
+                  type="button"
+                  onClick={() => onUpdatePrefs({ songCacheLimit: lim.id })}
+                  className={`min-h-[38px] rounded-xl text-xs font-semibold ${
+                    prefs.songCacheLimit === lim.id
+                      ? 'bg-[#fa2d48] text-white'
+                      : 'bg-zinc-100 dark:bg-[#2c2c2e] text-zinc-600 dark:text-zinc-300'
+                  }`}
+                >
+                  {lim.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
+            <button
+              type="button"
+              onClick={onClearOfflineVault}
+              className="w-full p-4 flex items-center justify-between text-left hover:bg-zinc-100/70 dark:hover:bg-white/[0.04]"
+            >
+              <div>
+                <p className="text-sm font-semibold text-[#fa2d48]">Clear Downloaded Song Cache</p>
+                <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
+                  Free {storageMb} MB of cached offline audio tracks
+                </p>
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                try {
+                  sessionStorage.clear();
+                } catch {
+                  // ignore
+                }
+                onNotify('Cleared artwork & motion cover cache.');
+              }}
+              className="w-full p-4 flex items-center justify-between text-left hover:bg-zinc-100/70 dark:hover:bg-white/[0.04]"
+            >
+              <div>
+                <p className="text-sm font-semibold">Clear Image & Motion Artwork Cache</p>
+                <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
+                  Refresh cached thumbnails and Apple Motion Cover links
+                </p>
+              </div>
+            </button>
+          </div>
+
           <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-4 space-y-3">
             <div className="flex items-center gap-2">
               <Server className="w-4 h-4 text-[#fa2d48]" />
               <p className="text-sm font-semibold">
-                {isNativeApk ? 'On-Device Native Music Engine' : 'APK Music Server URL'}
+                {isNativeApk ? 'On-Device Native Music Engine v2.0.3' : 'Custom Music Server URL'}
               </p>
             </div>
             {isNativeApk ? (
               <p className="text-xs text-zinc-500 dark:text-[#8e8e93] leading-relaxed">
-                APU Music is running directly on your phone using Media3 ExoPlayer, NewPipeExtractor, and direct YouTube Music InnerTube — no external proxy server required.
+                Running 100% natively on Android with Media3 ExoPlayer, NewPipeExtractor, Apple Motion Artwork HLS, and direct YouTube Music InnerTube.
               </p>
             ) : (
-              <>
-                <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
-                  Optional custom server URL when running in web mode. Leave blank to use the built-in server.
-                </p>
-                <div className="flex gap-2">
-                  <input
-                    type="url"
-                    value={apiBaseDraft}
-                    onChange={(e) => setApiBaseDraft(e.target.value)}
-                    placeholder="https://your-apu-music-server.run.app"
-                    className="flex-1 h-10 px-3 rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50 dark:bg-[#0d0d0f] text-xs font-mono focus:outline-none focus:border-[#fa2d48]"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setConfiguredApiBase(apiBaseDraft);
-                      onNotify('Saved server URL.');
-                    }}
-                    className="min-h-[40px] px-4 rounded-xl bg-[#fa2d48] text-white text-xs font-semibold whitespace-nowrap"
-                  >
-                    Save
-                  </button>
-                </div>
-              </>
+              <div className="flex gap-2">
+                <input
+                  type="url"
+                  value={apiBaseDraft}
+                  onChange={(e) => setApiBaseDraft(e.target.value)}
+                  placeholder="https://your-apu-music-server.run.app"
+                  className="flex-1 h-10 px-3 rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50 dark:bg-[#0d0d0f] text-xs font-mono focus:outline-none focus:border-[#fa2d48]"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfiguredApiBase(apiBaseDraft);
+                    onNotify('Saved server URL.');
+                  }}
+                  className="min-h-[40px] px-4 rounded-xl bg-[#fa2d48] text-white text-xs font-semibold whitespace-nowrap"
+                >
+                  Save
+                </button>
+              </div>
             )}
           </div>
+        </div>
+      );
+    }
 
-          {/* Backup & Restore */}
+    if (section === 'data') {
+      return (
+        <div className="space-y-4">
           <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
+            <button
+              type="button"
+              onClick={onOpenReplay}
+              className="w-full p-4 flex items-center justify-between text-left hover:bg-zinc-100/70 dark:hover:bg-white/[0.04]"
+            >
+              <div>
+                <p className="text-sm font-semibold">Open Replay {new Date().getFullYear()} Stats</p>
+                <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
+                  View your top songs, favorite artists, and listening minutes
+                </p>
+              </div>
+              <ChevronRight className="w-4 h-4 text-zinc-400" />
+            </button>
+
+            <ToggleRow
+              title="Work Out Genres for Replay"
+              subtitle="Analyze played tracks to categorize your listening taste"
+              checked={prefs.replayGenres}
+              onChange={(v) => onUpdatePrefs({ replayGenres: v })}
+            />
+
             <button
               type="button"
               onClick={onExportBackup}
@@ -837,7 +1191,7 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
               <div>
                 <p className="text-sm font-semibold">Export Backup (JSON)</p>
                 <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
-                  Save your playlists, liked tracks, EQ presets, and preferences
+                  Save playlists, favorite songs, favorite artists, EQ, and settings
                 </p>
               </div>
               <Download className="w-4 h-4 text-[#fa2d48]" />
@@ -886,13 +1240,82 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
       );
     }
 
+    if (section === 'misc') {
+      return (
+        <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
+          <div className="p-4 flex items-center justify-between gap-3">
+            <div>
+              <p className="text-sm font-semibold">App Language</p>
+              <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
+                Display language preference
+              </p>
+            </div>
+            <select
+              value={prefs.appLanguage}
+              onChange={(e) => onUpdatePrefs({ appLanguage: e.target.value })}
+              className="h-9 px-3 rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50 dark:bg-[#0d0d0f] text-xs font-semibold"
+            >
+              {LANGUAGES.map((lang) => (
+                <option key={lang} value={lang}>
+                  {lang}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <ToggleRow
+            title="Play Next on Swipe"
+            subtitle="Queue songs right after current track instead of bottom of queue"
+            checked={prefs.playNextOnSwipe}
+            onChange={(v) => onUpdatePrefs({ playNextOnSwipe: v })}
+          />
+          <ToggleRow
+            title="Don't Repeat Songs"
+            subtitle="Avoid replaying songs already heard in the current shuffle session"
+            checked={prefs.dontRepeatSongs}
+            onChange={(v) => onUpdatePrefs({ dontRepeatSongs: v })}
+          />
+          <ToggleRow
+            title="Stop Music on Close"
+            subtitle="Pause playback when closing the app completely"
+            checked={prefs.stopMusicOnClose}
+            onChange={(v) => onUpdatePrefs({ stopMusicOnClose: v })}
+          />
+          <ToggleRow
+            title="Hide Volume Bar in Player"
+            subtitle="Keep Now Playing cleaner by using hardware volume buttons"
+            checked={prefs.hideVolumeBar}
+            onChange={(v) => onUpdatePrefs({ hideVolumeBar: v })}
+          />
+          <ToggleRow
+            title="Show Listen Together Button"
+            subtitle="Display quick APU Jam button in Now Playing utility bar"
+            checked={prefs.showListenTogetherButton}
+            onChange={(v) => onUpdatePrefs({ showListenTogetherButton: v })}
+          />
+          <ToggleRow
+            title="Show Queue History Tab"
+            subtitle="Allow switching between Up Next and Recently Played inside Queue"
+            checked={prefs.showQueueHistory}
+            onChange={(v) => onUpdatePrefs({ showQueueHistory: v })}
+          />
+          <ToggleRow
+            title="Show Nerd Stats in Player"
+            subtitle="Display audio codec, quality tier, and playback engine below artist"
+            checked={prefs.showNerdStats}
+            onChange={(v) => onUpdatePrefs({ showNerdStats: v })}
+          />
+        </div>
+      );
+    }
+
     return null;
   };
 
   if (section) {
     const activeCat = categories.find((c) => c.id === section);
     return (
-      <div className="space-y-6 max-w-3xl">
+      <div className="space-y-5 max-w-3xl">
         <button
           type="button"
           onClick={() => setSection(null)}
@@ -915,11 +1338,11 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
   }
 
   return (
-    <div className="space-y-6 max-w-3xl">
+    <div className="space-y-5 max-w-3xl">
       <div>
-        <h1 className="text-3xl sm:text-4xl font-display font-bold tracking-tight">Settings</h1>
+        <h1 className="text-2xl sm:text-4xl font-display font-bold tracking-tight">Settings</h1>
         <p className="text-sm text-zinc-500 dark:text-[#8e8e93] mt-1">
-          Audio engine, appearance, downloads, and account sync
+          Audio engine, lossless downloads, appearance, and account sync
         </p>
       </div>
 
@@ -930,12 +1353,12 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
           type="search"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search settings..."
+          placeholder="Search all 11 settings categories..."
           className="w-full h-11 pl-10 pr-4 rounded-xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#1c1c1e] text-sm focus:outline-none focus:border-[#fa2d48]"
         />
       </div>
 
-      {/* BitChord Grouped Category List */}
+      {/* Full 11-Category BitChord Grouped List */}
       <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
         {visibleCategories.map((cat) => {
           const Icon = cat.icon;
@@ -961,8 +1384,8 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
         })}
       </div>
 
-      <p className="text-xs text-zinc-400 dark:text-zinc-500 text-center pt-2">
-        APU Music · BitChord Edition
+      <p className="text-xs text-zinc-400 dark:text-zinc-500 text-center pt-1 pb-2">
+        APU Music · BitChord Edition v2.0.3
       </p>
     </div>
   );

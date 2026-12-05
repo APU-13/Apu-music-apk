@@ -131,6 +131,7 @@ public final class ApuDownloadManager {
         meta.put("filePath", outFile.getAbsolutePath());
         meta.put("sizeBytes", outFile.length());
         meta.put("bitrateKbps", stream.bitrateKbps);
+        meta.put("quality", (quality == null || quality.isEmpty()) ? "high" : quality.toLowerCase());
         meta.put("downloadedAt", System.currentTimeMillis());
 
         upsertIndex(context, meta);

@@ -123,7 +123,9 @@ export async function saveUserSyncProfile(
   }
 }
 
-export async function loadUserSyncProfile(uid: string): Promise<UserSyncSettings | null> {
+export async function loadUserSyncProfile(
+  uid: string
+): Promise<Omit<UserSyncSettings, 'favoriteArtists'> | null> {
   const safeUid = sanitizeId(uid, 128);
   const path = `users/${safeUid}`;
   try {

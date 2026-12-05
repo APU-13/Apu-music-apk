@@ -34,6 +34,7 @@ import {
   Sparkles,
   Maximize2,
   Trash2,
+  UserRound,
   Youtube,
 } from 'lucide-react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
@@ -75,8 +76,10 @@ import {
 import type {
   ActiveTab,
   AdaptiveEnvMode,
+  AudioQualityTier,
   BitChordPreferences,
   DeviceSession,
+  FavoriteArtist,
   JamMessage,
   JamRoom,
   LyricLine,
@@ -167,6 +170,7 @@ const DEFAULT_SETTINGS: UserSyncSettings = {
   lyricStyle: 'flow',
   downloadedTrackIds: [],
   likedTrackIds: ['trk-glass-rain', 'trk-fjord-mist'],
+  favoriteArtists: [],
 };
 
 function fmtTime(sec: number): string {
@@ -186,6 +190,7 @@ function loadLocalSettings(): UserSyncSettings {
         Array.isArray(parsed.eqGains) && parsed.eqGains.length === 15
           ? parsed.eqGains
           : DEFAULT_SETTINGS.eqGains,
+      favoriteArtists: Array.isArray(parsed.favoriteArtists) ? parsed.favoriteArtists : [],
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -222,29 +227,89 @@ function loadLocalHistory(): ScrobbleEntry[] {
 }
 
 const DEFAULT_BITCHORD_PREFS: BitChordPreferences = {
-  playbackSpeed: 1.0,
-  skipSilence: false,
-  automixBeta: false,
-  autoScrobbleEnabled: true,
-  scrobblePrimaryArtistOnly: false,
+  // Audio Quality
   audioQualityWifi: 'lossless',
   audioQualityCellular: 'high',
   downloadQuality: 'lossless',
+  dolbyAtmos: false,
+  directSourceStream: true,
+  bitPerfectMode: 'off',
+
+  // Downloads
   wifiOnlyDownloads: true,
+  downloadLikedSongs: false,
+  syncDownloadedPlaylists: true,
+  exportCompatibleDownloads: true,
+
+  // Playback
+  playbackSpeed: 1.0,
+  skipSilence: false,
+  automixBeta: false,
+  automixArtTransition: true,
+  automixPerformanceMode: false,
+  spatialAudio: false,
   autoplay: true,
-  playerTheme: 'default',
-  liquidGlass: true,
-  syncedLyricsEnabled: true,
-  hideLyricsPreview: false,
-  lyricsBlur: true,
-  showListenTogetherButton: true,
-  reduceAnimation: false,
+  sleepTimerFadeOut: true,
+
+  // Account & Scrobbling
+  autoScrobbleEnabled: true,
+  scrobblePrimaryArtistOnly: false,
+  lastFmScrobble: false,
+  lastFmUsername: '',
+
+  // Content Preferences
+  preferMusicOnly: false,
   hideTopPicks: false,
   hideHomeMoods: false,
   hideRecents: false,
-  preferMusicOnly: false,
-  sleepTimerFadeOut: true,
+  hideHomeVideos: false,
+  squareVideoThumbnails: false,
+
+  // Appearance & Player
+  playerTheme: 'default',
+  fontStyle: 'default',
+  animatedCoverArt: true,
+  animatedCoverCellular: false,
+  fullScreenCoverArt: false,
+  liquidGlass: true,
+  progressiveBlur: true,
+  reduceAnimation: false,
+  reduceDynamicBlur: false,
+  disableBlendEffects: false,
+  showTotalDuration: false,
+  syncedLyricsEnabled: true,
+  hideLyricsPreview: false,
+  lyricsBlur: true,
+  lyricsTranslationLang: 'Off',
+
+  // Performance
+  highPerformanceMode: false,
+  refreshRate: 'auto',
+
+  // Local Music
+  useAllAudioFolders: true,
+  filterNonMusicAudio: true,
+
+  // Storage & Data
+  songCacheLimit: '2gb',
+  replayGenres: true,
+
+  // Misc & Language
+  playNextOnSwipe: true,
+  dontRepeatSongs: false,
+  stopMusicOnClose: false,
+  hideVolumeBar: false,
+  showListenTogetherButton: true,
+  showQueueHistory: true,
+  showNerdStats: false,
+  appLanguage: 'English',
 };
+
+function normalizeQualityTier(raw: unknown, fallback: AudioQualityTier): AudioQualityTier {
+  if (raw === 'lossless' || raw === 'high' || raw === 'medium' || raw === 'low') return raw;
+  if (raw === 'normal') return 'medium';
+  return fallback;
+}
 
 function loadBitChordPrefs(): BitChordPreferences {
   try {
@@ -253,6 +318,12 @@ function loadBitChordPrefs(): BitChordPreferences {
     return {
       ...DEFAULT_BITCHORD_PREFS,
       ...parsed,
+      audioQualityWifi: normalizeQualityTier(parsed.audioQualityWifi, DEFAULT_BITCHORD_PREFS.audioQualityWifi),
+      audioQualityCellular: normalizeQualityTier(
+        parsed.audioQualityCellular,
+        DEFAULT_BITCHORD_PREFS.audioQualityCellular
+      ),
+      downloadQuality: normalizeQualityTier(parsed.downloadQuality, DEFAULT_BITCHORD_PREFS.downloadQuality),
       playbackSpeed:
         typeof parsed.playbackSpeed === 'number' && parsed.playbackSpeed >= 0.5 && parsed.playbackSpeed <= 2
           ? parsed.playbackSpeed
@@ -302,6 +373,9 @@ function ApuMusicWorkspace() {
   const [isLoadingLyrics, setIsLoadingLyrics] = useState(false);
   const [playlists, setPlaylists] = useState<UserPlaylist[]>(loadLocalPlaylists);
   const [downloadedIds, setDownloadedIds] = useState<Set<string>>(new Set());
+  const [downloadQualityByTrackId, setDownloadQualityByTrackId] = useState<
+    Record<string, AudioQualityTier>
+  >({});
   const [downloadingIds, setDownloadingIds] = useState<Set<string>>(new Set());
   const [offlineStorageBytes, setOfflineStorageBytes] = useState(0);
   const [isBatchDownloading, setIsBatchDownloading] = useState(false);
@@ -344,7 +418,7 @@ function ApuMusicWorkspace() {
   const [mainYtLoading, setMainYtLoading] = useState(false);
   const [mainYtError, setMainYtError] = useState<string | null>(null);
   const [youtubeQuerySeed, setYoutubeQuerySeed] = useState('');
-  const [libraryFilter, setLibraryFilter] = useState<'all' | 'offline' | 'liked' | 'playlists'>('all');
+  const [libraryFilter, setLibraryFilter] = useState<'all' | 'offline' | 'liked' | 'artists' | 'playlists'>('all');
   const [moodPromptSeed, setMoodPromptSeed] = useState('');
   const [toast, setToast] = useState<string | null>(null);
 
@@ -638,6 +712,7 @@ function ApuMusicWorkspace() {
       ]);
       const combinedIds = new Set(meta.trackIds);
       const nativeIds = new Set<string>();
+      const qualityMap: Record<string, AudioQualityTier> = {};
       let nativeBytes = 0;
       const hydratedYt: Track[] = [];
 
@@ -645,6 +720,8 @@ function ApuMusicWorkspace() {
         combinedIds.add(dl.id);
         nativeIds.add(dl.id);
         nativeBytes += dl.sizeBytes || 0;
+        const qTier = normalizeQualityTier(dl.quality, 'high');
+        qualityMap[dl.id] = qTier;
         hydratedYt.push({
           id: dl.id,
           title: dl.title,
@@ -658,12 +735,16 @@ function ApuMusicWorkspace() {
           mood: 'Downloaded',
           bpm: 110,
           energy: 0.7,
-          formatLabel: `${dl.bitrateKbps || 160}kbps Offline`,
+          formatLabel:
+            qTier === 'lossless'
+              ? 'Lossless Offline'
+              : `${dl.bitrateKbps || 160}kbps Offline`,
           replayGainDb: 0,
           lyrics: [],
           source: 'youtube',
           youtubeVideoId: dl.videoId,
           sizeMb: Number(((dl.sizeBytes || 0) / (1024 * 1024)).toFixed(1)),
+          downloadedQuality: qTier,
         });
       }
 
@@ -671,7 +752,8 @@ function ApuMusicWorkspace() {
         setYoutubeTracks((prev) => {
           const map = new Map(prev.map((t) => [t.id, t]));
           hydratedYt.forEach((t) => {
-            if (!map.has(t.id)) map.set(t.id, t);
+            const existing = map.get(t.id);
+            map.set(t.id, existing ? { ...existing, downloadedQuality: t.downloadedQuality } : t);
           });
           return Array.from(map.values());
         });
@@ -679,6 +761,7 @@ function ApuMusicWorkspace() {
 
       setNativeDownloadedIds(nativeIds);
       setDownloadedIds(combinedIds);
+      setDownloadQualityByTrackId((prev) => ({ ...prev, ...qualityMap }));
       setOfflineStorageBytes(meta.totalBytes + nativeBytes);
       setImportedTracks(imported);
       setPendingSyncCount(queue.length);
@@ -1408,20 +1491,37 @@ function ApuMusicWorkspace() {
     return () => window.clearInterval(id);
   }, [sleepRemainingSec, sleepFadeOut, muted, volume, showToast]);
 
-  // Offline Download & Cache Management
+  // Offline Download & Cache Management (supports Lossless / High / Medium / Low quality selection)
   const handleToggleDownload = useCallback(
-    async (trackId: string) => {
+    async (trackId: string, qualityOverride?: AudioQualityTier, forceRedownload = false) => {
       const target = trackMap.get(trackId);
       if (!target) return;
 
+      const chosenQuality: AudioQualityTier = qualityOverride || bitChordPrefs.downloadQuality;
+      const qualityLabel =
+        chosenQuality === 'lossless'
+          ? 'Lossless'
+          : chosenQuality === 'high'
+          ? 'High (256 kbps)'
+          : chosenQuality === 'medium'
+          ? 'Medium (160 kbps)'
+          : 'Low (96 kbps)';
+
       if (target.source === 'youtube') {
         if (!hasNativeAndroidEngine() || !target.youtubeVideoId) {
-          showToast('Install the APU Music Android APK to download YouTube Music tracks for offline playback.');
+          showToast(
+            `Offline ${qualityLabel} YouTube downloads save natively to phone storage in the APU Music Android APK.`
+          );
           return;
         }
-        if (nativeDownloadedIds.has(trackId)) {
+        if (nativeDownloadedIds.has(trackId) && !forceRedownload) {
           await nativeDeleteDownload(trackId);
           await refreshOfflineVault();
+          setDownloadQualityByTrackId((prev) => {
+            const next = { ...prev };
+            delete next[trackId];
+            return next;
+          });
           setSettings((prev) => ({
             ...prev,
             downloadedTrackIds: prev.downloadedTrackIds.filter((id) => id !== trackId),
@@ -1431,6 +1531,9 @@ function ApuMusicWorkspace() {
         }
         setDownloadingIds((prev) => new Set(prev).add(trackId));
         try {
+          if (nativeDownloadedIds.has(trackId) && forceRedownload) {
+            await nativeDeleteDownload(trackId).catch(() => {});
+          }
           await nativeDownloadTrack({
             id: target.id,
             videoId: target.youtubeVideoId,
@@ -1439,14 +1542,15 @@ function ApuMusicWorkspace() {
             album: target.album,
             coverUrl: target.coverUrl,
             durationSec: target.duration,
-            quality: bitChordPrefs.downloadQuality,
+            quality: chosenQuality,
           });
+          setDownloadQualityByTrackId((prev) => ({ ...prev, [trackId]: chosenQuality }));
           await refreshOfflineVault();
           setSettings((prev) => ({
             ...prev,
             downloadedTrackIds: Array.from(new Set([...prev.downloadedTrackIds, trackId])),
           }));
-          showToast(`Saved "${target.title}" to phone storage for offline playback.`);
+          showToast(`Saved "${target.title}" in ${qualityLabel} for offline playback.`);
         } catch (err) {
           showToast(err instanceof Error ? err.message : 'Offline download failed.');
         } finally {
@@ -1459,7 +1563,7 @@ function ApuMusicWorkspace() {
         return;
       }
 
-      if (downloadedIds.has(trackId)) {
+      if (downloadedIds.has(trackId) && !forceRedownload) {
         if (target.isLocalImport) {
           await deleteImportedTrack(trackId);
           showToast(`Removed imported track "${target.title}".`);
@@ -1467,6 +1571,11 @@ function ApuMusicWorkspace() {
           await removeOfflineAudioBlob(trackId);
           showToast(`Removed "${target.title}" from offline vault.`);
         }
+        setDownloadQualityByTrackId((prev) => {
+          const next = { ...prev };
+          delete next[trackId];
+          return next;
+        });
         await refreshOfflineVault();
         setSettings((prev) => ({
           ...prev,
@@ -1479,12 +1588,13 @@ function ApuMusicWorkspace() {
       try {
         const wavBlob = synthesizeTrackWav(target);
         await saveOfflineAudioBlob(trackId, wavBlob);
+        setDownloadQualityByTrackId((prev) => ({ ...prev, [trackId]: chosenQuality }));
         await refreshOfflineVault();
         setSettings((prev) => ({
           ...prev,
           downloadedTrackIds: Array.from(new Set([...prev.downloadedTrackIds, trackId])),
         }));
-        showToast(`Downloaded "${target.title}" for offline playback.`);
+        showToast(`Downloaded "${target.title}" in ${qualityLabel} for offline playback.`);
       } finally {
         setDownloadingIds((prev) => {
           const next = new Set(prev);
@@ -1905,17 +2015,74 @@ function ApuMusicWorkspace() {
     [user, settings.offlineMode, showToast]
   );
 
-  const handleToggleLike = useCallback((trackId: string) => {
-    setSettings((prev) => {
-      const exists = prev.likedTrackIds.includes(trackId);
-      return {
-        ...prev,
-        likedTrackIds: exists
-          ? prev.likedTrackIds.filter((id) => id !== trackId)
-          : [...prev.likedTrackIds, trackId],
-      };
-    });
-  }, []);
+  const handleToggleLike = useCallback(
+    (trackId: string) => {
+      let added = false;
+      setSettings((prev) => {
+        const exists = prev.likedTrackIds.includes(trackId);
+        added = !exists;
+        return {
+          ...prev,
+          likedTrackIds: exists
+            ? prev.likedTrackIds.filter((id) => id !== trackId)
+            : [...prev.likedTrackIds, trackId],
+        };
+      });
+      if (added && bitChordPrefs.downloadLikedSongs && !downloadedIds.has(trackId)) {
+        void handleToggleDownload(trackId, bitChordPrefs.downloadQuality);
+      }
+    },
+    [bitChordPrefs.downloadLikedSongs, bitChordPrefs.downloadQuality, downloadedIds, handleToggleDownload]
+  );
+
+  const handleToggleFavoriteArtist = useCallback(
+    (artist: Omit<FavoriteArtist, 'favoritedAt'>) => {
+      const cleanName = artist.name.trim();
+      if (!cleanName) return;
+      const key = cleanName.toLowerCase();
+      let isNowFavorited = false;
+      setSettings((prev) => {
+        const list = prev.favoriteArtists || [];
+        const exists = list.some(
+          (a) =>
+            (artist.browseId && a.browseId === artist.browseId) ||
+            a.name.trim().toLowerCase() === key
+        );
+        if (exists) {
+          isNowFavorited = false;
+          return {
+            ...prev,
+            favoriteArtists: list.filter(
+              (a) =>
+                !(
+                  (artist.browseId && a.browseId === artist.browseId) ||
+                  a.name.trim().toLowerCase() === key
+                )
+            ),
+          };
+        }
+        isNowFavorited = true;
+        const entry: FavoriteArtist = {
+          id: artist.id || `art-${key.replace(/[^a-z0-9]+/g, '-')}`,
+          browseId: artist.browseId,
+          name: cleanName,
+          thumbnail: artist.thumbnail || '',
+          subscribers: artist.subscribers,
+          favoritedAt: Date.now(),
+        };
+        return {
+          ...prev,
+          favoriteArtists: [entry, ...list].slice(0, 120),
+        };
+      });
+      showToast(
+        isNowFavorited
+          ? `Added ${cleanName} to Favorite Artists.`
+          : `Removed ${cleanName} from Favorite Artists.`
+      );
+    },
+    [showToast]
+  );
 
   const handleExecuteVoiceAction = useCallback(
     (res: VoiceActionResult) => {
@@ -2313,9 +2480,22 @@ function ApuMusicWorkspace() {
 
   const isCurrentLiked = settings.likedTrackIds.includes(currentTrack.id);
   const isCurrentDownloaded = downloadedIds.has(currentTrack.id) || Boolean(currentTrack.isLocalImport);
+  const currentTrackDownloadedQuality =
+    downloadQualityByTrackId[currentTrack.id] ?? currentTrack.downloadedQuality;
+  const isCurrentArtistFavorited = useMemo(() => {
+    const primary = currentTrack.artist.split(/[,&•·]|feat\.|ft\./i)[0]?.trim().toLowerCase() || '';
+    if (!primary) return false;
+    return (settings.favoriteArtists || []).some(
+      (a) => a.name.trim().toLowerCase() === primary
+    );
+  }, [currentTrack.artist, settings.favoriteArtists]);
 
   return (
-    <div className="min-h-screen flex flex-col md:flex-row bg-[#f5f5f7] dark:bg-[#000000] text-[#1d1d1f] dark:text-[#f5f5f7] relative selection:bg-[#fa243c]/30">
+    <div
+      className={`h-[100dvh] w-full max-w-[100vw] overflow-hidden flex flex-col md:flex-row bg-[#f5f5f7] dark:bg-[#000000] text-[#1d1d1f] dark:text-[#f5f5f7] relative selection:bg-[#fa243c]/30 ${
+        bitChordPrefs.fontStyle === 'editorial' ? 'font-serif' : ''
+      }`}
+    >
       {/* Subtle Apple Music Crimson Ambient Top Glow */}
       <div
         className="fixed inset-0 pointer-events-none transition-all duration-1000 opacity-45 dark:opacity-90"
@@ -2327,7 +2507,7 @@ function ApuMusicWorkspace() {
       />
 
       {/* Desktop Left Sidebar (Apple Music / BitChord Glass Navigation) */}
-      <aside className="hidden md:flex md:w-64 lg:w-68 shrink-0 flex-col border-r border-zinc-200/80 dark:border-white/[0.08] bg-white/85 dark:bg-[#121214]/92 backdrop-blur-2xl z-20 sticky top-0 h-screen">
+      <aside className="hidden md:flex md:w-64 lg:w-68 shrink-0 flex-col border-r border-zinc-200/80 dark:border-white/[0.08] bg-white/85 dark:bg-[#121214]/92 backdrop-blur-2xl z-20 h-full">
         <div className="px-6 py-6 flex items-center justify-between">
           <button
             type="button"
@@ -2390,7 +2570,7 @@ function ApuMusicWorkspace() {
         </nav>
 
         {/* Sidebar Footer Controls: PWA Install, Theme, Offline Switch */}
-        <div className="p-4 border-t border-zinc-200/80 dark:border-white/[0.08] space-y-2.5 pb-28">
+        <div className="p-4 border-t border-zinc-200/80 dark:border-white/[0.08] space-y-2.5 pb-4">
           {!isInstalled && isInstallable && (
             <button
               type="button"
@@ -2434,22 +2614,24 @@ function ApuMusicWorkspace() {
         </div>
       </aside>
 
-      {/* Main Content Shell */}
-      <div className="flex-1 flex flex-col min-w-0 relative z-10">
-        {/* Clean Apple Music / BitChord Top Header (Search + Voice only — no Sleep or Cloud Sync clutter) */}
-        <header className="sticky top-0 z-30 liquid-glass border-b border-zinc-200/80 dark:border-white/[0.08] px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+      {/* Adaptive Flex Main Content Shell (keeps Header, Scrollable Body & Docked MiniPlayer locked to 100dvh) */}
+      <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden relative z-10">
+        {/* Clean Apple Music / BitChord Top Header */}
+        <header className="shrink-0 z-30 liquid-glass border-b border-zinc-200/80 dark:border-white/[0.08] px-3 sm:px-6 lg:px-8 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-3">
           {/* Mobile Brand Mark */}
           <button
             type="button"
             onClick={() => setActiveTab('home')}
-            className="flex md:hidden items-center gap-2 shrink-0"
+            className="flex md:hidden items-center gap-1.5 shrink-0"
           >
             <img
               src="/pwa-192x192.png"
               alt="APU Music"
-              className="w-8 h-8 rounded-xl shadow-sm object-cover"
+              width={32}
+              height={32}
+              className="w-8 h-8 rounded-xl shadow-sm object-cover shrink-0 block"
             />
-            <span className="font-display font-bold text-base tracking-tight whitespace-nowrap">
+            <span className="hidden min-[390px]:inline font-display font-bold text-sm tracking-tight whitespace-nowrap">
               APU Music
             </span>
           </button>
@@ -2460,10 +2642,10 @@ function ApuMusicWorkspace() {
               e.preventDefault();
               setActiveTab('search');
             }}
-            className="flex-1 max-w-2xl flex items-center gap-2"
+            className="flex-1 min-w-0 max-w-2xl flex items-center gap-1.5 sm:gap-2"
           >
-            <div className="relative flex-1">
-              <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <div className="relative flex-1 min-w-0">
+              <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="search"
                 value={searchQuery}
@@ -2476,18 +2658,18 @@ function ApuMusicWorkspace() {
                     setActiveTab('search');
                   }
                 }}
-                placeholder="Search songs, artists, albums, or stream from YouTube..."
-                className="w-full h-10 pl-10 pr-9 rounded-xl border border-zinc-200/90 dark:border-white/10 bg-zinc-200/60 dark:bg-white/[0.07] text-sm focus:outline-none focus:border-[#fa243c] transition-colors"
+                placeholder="Search songs, artists, albums..."
+                className="w-full h-9 sm:h-10 pl-9 sm:pl-10 pr-8 rounded-xl border border-zinc-200/90 dark:border-white/10 bg-zinc-200/60 dark:bg-white/[0.07] text-xs sm:text-sm focus:outline-none focus:border-[#fa243c] transition-colors"
               />
               {mainYtLoading && (
-                <Loader2 className="w-4 h-4 animate-spin text-[#fa243c] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <Loader2 className="w-4 h-4 animate-spin text-[#fa243c] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               )}
             </div>
 
             <button
               type="button"
               onClick={() => setVoiceOpen(true)}
-              className="min-h-[40px] min-w-[40px] px-3 rounded-xl border border-zinc-200/90 dark:border-white/10 bg-zinc-200/60 dark:bg-white/[0.07] hover:border-[#fa2d48]/60 flex items-center justify-center gap-1.5 text-xs font-medium transition-colors shrink-0"
+              className="w-9 h-9 sm:w-auto sm:h-10 sm:px-3 rounded-xl border border-zinc-200/90 dark:border-white/10 bg-zinc-200/60 dark:bg-white/[0.07] hover:border-[#fa2d48]/60 flex items-center justify-center gap-1.5 text-xs font-medium transition-colors shrink-0"
               aria-label="Open voice control and search"
             >
               <Mic className="w-4 h-4 text-[#fa2d48]" />
@@ -2495,12 +2677,12 @@ function ApuMusicWorkspace() {
             </button>
           </form>
 
-          {/* BitChord Top-Right Account Avatar & Settings */}
-          <div className="flex items-center gap-2 shrink-0">
+          {/* BitChord Top-Right Account Avatar & Settings (Strict 36x36px lock prevents oversized Google photos!) */}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
               onClick={() => (user ? setActiveTab('settings') : void handleSignIn())}
-              className="min-h-[40px] min-w-[40px] rounded-full border border-zinc-200/90 dark:border-white/10 bg-zinc-200/60 dark:bg-white/[0.07] hover:border-[#fa2d48]/60 flex items-center justify-center overflow-hidden transition-colors shrink-0"
+              className="w-9 h-9 min-w-[36px] max-w-[36px] max-h-[36px] rounded-full border border-zinc-200/90 dark:border-white/10 bg-zinc-200/60 dark:bg-white/[0.07] hover:border-[#fa2d48]/60 flex items-center justify-center overflow-hidden transition-colors shrink-0 p-0"
               aria-label={user ? `Account: ${user.displayName || user.email}` : 'Sign in with Google'}
               title={user ? user.displayName || user.email || 'Account' : 'Sign in with Google'}
             >
@@ -2508,8 +2690,10 @@ function ApuMusicWorkspace() {
                 <img
                   src={user.photoURL}
                   alt={user.displayName || 'Account'}
+                  width={36}
+                  height={36}
                   referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover"
+                  className="w-9 h-9 max-w-[36px] max-h-[36px] object-cover block"
                 />
               ) : (
                 <span className="text-xs font-display font-bold text-[#fa2d48]">
@@ -2521,7 +2705,7 @@ function ApuMusicWorkspace() {
             <button
               type="button"
               onClick={() => setActiveTab('settings')}
-              className={`min-h-[40px] min-w-[40px] rounded-full border flex items-center justify-center transition-colors shrink-0 ${
+              className={`w-9 h-9 min-w-[36px] max-w-[36px] max-h-[36px] rounded-full border flex items-center justify-center transition-colors shrink-0 ${
                 activeTab === 'settings'
                   ? 'border-[#fa2d48] bg-[#fa2d48] text-white'
                   : 'border-zinc-200/90 dark:border-white/10 bg-zinc-200/60 dark:bg-white/[0.07] text-zinc-700 dark:text-zinc-200 hover:border-[#fa2d48]/60'
@@ -2536,11 +2720,11 @@ function ApuMusicWorkspace() {
 
         {/* Connectivity / Offline Mode Banner */}
         {effectiveOfflineMode && (
-          <div className="bg-[#fa243c]/12 border-b border-[#fa243c]/25 px-4 sm:px-8 py-2 flex items-center justify-between gap-4 text-xs">
-            <span className="font-medium text-[#fa233b] dark:text-[#ff6b81]">
+          <div className="shrink-0 bg-[#fa243c]/12 border-b border-[#fa243c]/25 px-3.5 sm:px-8 py-2 flex items-center justify-between gap-3 text-xs">
+            <span className="font-medium text-[#fa233b] dark:text-[#ff6b81] truncate">
               {!isOnline
                 ? 'No internet connection — playing from your offline audio vault.'
-                : `Offline Listening Mode active · Showing ${downloadedIds.size + importedTracks.length} downloaded tracks.`}
+                : `Offline Listening Mode active · ${downloadedIds.size + importedTracks.length} downloaded tracks.`}
             </span>
             {isOnline && (
               <button
@@ -2554,8 +2738,8 @@ function ApuMusicWorkspace() {
           </div>
         )}
 
-        {/* Scrollable Primary Viewport */}
-        <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 pb-48 md:pb-36 max-w-7xl w-full mx-auto">
+        {/* Scrollable Primary Viewport (flex-1 min-h-0 guarantees bottom Now Playing bar is NEVER pushed off screen!) */}
+        <main className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3.5 sm:px-6 lg:px-8 py-4 sm:py-6 max-w-7xl w-full mx-auto">
           {/* BITCHORD / APPLE MUSIC HOME TAB */}
           {activeTab === 'home' && (
             <BitChordHomeView
@@ -2563,6 +2747,7 @@ function ApuMusicWorkspace() {
               trackMap={trackMap}
               scrobbleHistory={scrobbleHistory}
               likedTrackIds={settings.likedTrackIds}
+              favoriteArtists={settings.favoriteArtists || []}
               downloadedIds={downloadedIds}
               downloadingIds={downloadingIds}
               savedTrackIds={savedTrackIdSet}
@@ -2575,6 +2760,12 @@ function ApuMusicWorkspace() {
               onPlayNext={handlePlayNext}
               onAddToLibrary={handleAddYouTubeToLibrary}
               onToggleLike={handleToggleLike}
+              onToggleFavoriteArtist={handleToggleFavoriteArtist}
+              onOpenArtistSearch={(artistName) => {
+                setSearchQuery(artistName);
+                setSearchSourceFilter('all');
+                setActiveTab('search');
+              }}
               onToggleDownload={(id) => void handleToggleDownload(id)}
               onOpenMoodMix={() => setActiveTab('mood')}
               onOpenReplay={() => setActiveTab('replay')}
@@ -2584,6 +2775,7 @@ function ApuMusicWorkspace() {
               hideTopPicks={bitChordPrefs.hideTopPicks}
               hideHomeMoods={bitChordPrefs.hideHomeMoods}
               hideRecents={bitChordPrefs.hideRecents}
+              hideHomeVideos={bitChordPrefs.hideHomeVideos}
             />
           )}
 
@@ -2642,7 +2834,7 @@ function ApuMusicWorkspace() {
             />
           )}
 
-          {/* BITCHORD FULL SETTINGS HUB */}
+          {/* BITCHORD FULL 11-CATEGORY SETTINGS HUB */}
           {activeTab === 'settings' && (
             <BitChordSettingsView
               user={user}
@@ -2658,6 +2850,7 @@ function ApuMusicWorkspace() {
               listenBrainzToken={listenBrainzToken}
               downloadedCount={downloadedIds.size + importedTracks.length + deviceLocalTracks.length}
               importedCount={importedTracks.length + deviceLocalTracks.length}
+              offlineStorageBytes={offlineStorageBytes}
               sleepRemainingSec={sleepRemainingSec}
               onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
               onUpdatePrefs={handleUpdateBitChordPrefs}
@@ -2666,10 +2859,12 @@ function ApuMusicWorkspace() {
               onOpenCloudSync={() => setActiveTab('sync')}
               onOpenJamRoom={() => setActiveTab('jam')}
               onOpenSleepTimer={() => setSleepModalOpen(true)}
+              onOpenReplay={() => setActiveTab('replay')}
               onOpenLibraryOffline={() => {
                 setLibraryFilter('offline');
                 setActiveTab('library');
               }}
+              onClearOfflineVault={() => void handleClearOfflineVault()}
               onImportLocalFiles={handleImportLocalFiles}
               onScanPhoneMusic={() => void handleScanPhoneMusic()}
               onSignIn={() => void handleSignIn()}
@@ -2702,6 +2897,8 @@ function ApuMusicWorkspace() {
               savedTrackIds={savedTrackIdSet}
               downloadedIds={downloadedIds}
               likedTrackIds={settings.likedTrackIds}
+              favoriteArtists={settings.favoriteArtists || []}
+              squareVideoThumbnails={bitChordPrefs.squareVideoThumbnails}
               currentTrackId={currentTrack.id}
               isPlaying={isPlaying}
               isOnline={isOnline}
@@ -2714,6 +2911,7 @@ function ApuMusicWorkspace() {
               onAddToQueue={handleAddToQueue}
               onAddToLibrary={handleAddYouTubeToLibrary}
               onToggleLike={handleToggleLike}
+              onToggleFavoriteArtist={handleToggleFavoriteArtist}
               onToggleDownload={(id) => void handleToggleDownload(id)}
               onOpenLyrics={handleOpenLyricsForTrack}
               onShareTrack={(t) => setShareTarget({ type: 'track', track: t })}
@@ -2721,16 +2919,16 @@ function ApuMusicWorkspace() {
             />
           )}
 
-          {/* LIBRARY & OFFLINE DOWNLOADS TAB */}
+          {/* LIBRARY, FAVORITE ARTISTS & OFFLINE DOWNLOADS TAB */}
           {activeTab === 'library' && (
-            <div className="space-y-6">
-              <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+            <div className="space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
                 <div>
                   <h2 className="text-2xl sm:text-3xl font-display font-bold tracking-tight">
                     Library
                   </h2>
-                  <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-1">
-                    {downloadedIds.size + importedTracks.length} offline · {settings.likedTrackIds.length} favorites · {playlists.length} playlists
+                  <p className="text-xs sm:text-sm text-zinc-500 dark:text-zinc-400 mt-1">
+                    {downloadedIds.size + importedTracks.length} offline · {settings.likedTrackIds.length} songs · {(settings.favoriteArtists || []).length} artists · {playlists.length} playlists
                   </p>
                 </div>
 
@@ -2738,7 +2936,7 @@ function ApuMusicWorkspace() {
                   <button
                     type="button"
                     onClick={() => setActiveTab('history')}
-                    className="min-h-[38px] px-3.5 rounded-xl bg-zinc-200/75 dark:bg-[#1c1c1e] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    className="min-h-[36px] px-3 rounded-xl bg-zinc-200/75 dark:bg-[#1c1c1e] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                   >
                     <Clock className="w-3.5 h-3.5 text-[#fa2d48]" />
                     History
@@ -2746,7 +2944,7 @@ function ApuMusicWorkspace() {
                   <button
                     type="button"
                     onClick={() => setActiveTab('replay')}
-                    className="min-h-[38px] px-3.5 rounded-xl bg-zinc-200/75 dark:bg-[#1c1c1e] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    className="min-h-[36px] px-3 rounded-xl bg-zinc-200/75 dark:bg-[#1c1c1e] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                   >
                     <Disc3 className="w-3.5 h-3.5 text-[#fa2d48]" />
                     Replay
@@ -2754,7 +2952,7 @@ function ApuMusicWorkspace() {
                   <button
                     type="button"
                     onClick={() => setActiveTab('equalizer')}
-                    className="min-h-[38px] px-3.5 rounded-xl bg-zinc-200/75 dark:bg-[#1c1c1e] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    className="min-h-[36px] px-3 rounded-xl bg-zinc-200/75 dark:bg-[#1c1c1e] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                   >
                     <Sliders className="w-3.5 h-3.5 text-[#fa2d48]" />
                     Equalizer
@@ -2762,14 +2960,14 @@ function ApuMusicWorkspace() {
                 </div>
               </div>
 
-              <div className="flex items-center justify-between gap-4">
-
-                <div className="flex items-center gap-1 p-1 rounded-xl bg-zinc-200/75 dark:bg-[#1c1c1e] self-start sm:self-auto">
+              <div className="flex items-center overflow-x-auto pb-1">
+                <div className="flex items-center gap-1 p-1 rounded-xl bg-zinc-200/75 dark:bg-[#1c1c1e]">
                   {(
                     [
                       { id: 'all', label: 'All Tracks' },
                       { id: 'offline', label: 'Offline Vault' },
-                      { id: 'liked', label: 'Favorites' },
+                      { id: 'liked', label: 'Favorite Songs' },
+                      { id: 'artists', label: 'Favorite Artists' },
                       { id: 'playlists', label: 'Playlists' },
                     ] as const
                   ).map((tab) => (
@@ -2789,7 +2987,77 @@ function ApuMusicWorkspace() {
                 </div>
               </div>
 
-              {libraryFilter === 'playlists' ? (
+              {libraryFilter === 'artists' ? (
+                (settings.favoriteArtists || []).length === 0 ? (
+                  <div className="rounded-3xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#1c1c1e] p-10 text-center space-y-4">
+                    <p className="font-display font-semibold">No favorite artists yet</p>
+                    <p className="text-sm text-zinc-500 dark:text-zinc-400">
+                      Tap the Follow / Heart button on any artist in Search or on the Now Playing screen.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('search')}
+                      className="min-h-[44px] px-5 rounded-xl bg-[#fa243c] hover:bg-[#e61e35] text-white font-semibold text-sm transition-colors"
+                    >
+                      Discover Artists
+                    </button>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3.5">
+                    {(settings.favoriteArtists || []).map((artist) => (
+                      <div
+                        key={artist.id}
+                        className="rounded-2xl border border-zinc-200/80 dark:border-white/10 bg-white dark:bg-[#1c1c1e] p-4 flex flex-col items-center text-center relative group"
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleToggleFavoriteArtist({
+                              id: artist.id,
+                              browseId: artist.browseId,
+                              name: artist.name,
+                              thumbnail: artist.thumbnail,
+                              subscribers: artist.subscribers,
+                            })
+                          }
+                          aria-label={`Remove ${artist.name} from favorite artists`}
+                          className="absolute top-2.5 right-2.5 w-8 h-8 rounded-full flex items-center justify-center text-[#fa2d48] bg-zinc-100/90 dark:bg-white/[0.08] hover:scale-105 transition-transform"
+                        >
+                          <Heart className="w-3.5 h-3.5 fill-current" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSearchQuery(artist.name);
+                            setSearchSourceFilter('all');
+                            setActiveTab('search');
+                          }}
+                          className="flex flex-col items-center w-full"
+                        >
+                          {artist.thumbnail ? (
+                            <img
+                              src={artist.thumbnail}
+                              alt={artist.name}
+                              referrerPolicy="no-referrer"
+                              className="w-20 h-20 sm:w-24 sm:h-24 rounded-full object-cover shadow-md ring-2 ring-[#fa2d48]/30"
+                            />
+                          ) : (
+                            <div className="w-20 h-20 sm:w-24 sm:h-24 rounded-full bg-zinc-200 dark:bg-white/10 flex items-center justify-center">
+                              <UserRound className="w-9 h-9 text-zinc-400" />
+                            </div>
+                          )}
+                          <p className="font-display font-bold text-sm mt-3 truncate w-full group-hover:text-[#fa2d48] transition-colors">
+                            {artist.name}
+                          </p>
+                          <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate w-full mt-0.5">
+                            {artist.subscribers || 'Favorite Artist'}
+                          </p>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )
+              ) : libraryFilter === 'playlists' ? (
                 playlists.length === 0 ? (
                   <div className="rounded-3xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#1c1c1e] p-10 text-center space-y-4">
                     <p className="font-display font-semibold">No saved playlists yet</p>
@@ -3149,211 +3417,230 @@ function ApuMusicWorkspace() {
             />
           )}
         </main>
-      </div>
 
-      {/* Floating BitChord / Apple Music Liquid Glass Mini Player */}
-      <div className="fixed bottom-[68px] md:bottom-3 left-2.5 right-2.5 md:left-[268px] md:right-4 z-40 rounded-2xl liquid-glass border border-zinc-200/80 dark:border-white/12 shadow-[0_12px_36px_rgba(0,0,0,0.18)] dark:shadow-[0_14px_44px_rgba(0,0,0,0.68)] overflow-hidden">
-        {/* Top 2px Real-Time Apple Music Crimson Progress Indicator */}
-        <div className="h-[2.5px] w-full bg-zinc-200/70 dark:bg-white/10">
-          <div
-            className="h-full bg-[#fa243c] transition-[width] duration-200 ease-linear"
-            style={{ width: `${Math.min(100, (currentTime / Math.max(1, duration)) * 100)}%` }}
-          />
-        </div>
+        {/* Docked Adaptive Bottom Chrome (Mini Player + Mobile 4-Tab Nav — always visible & never clipped on any screen!) */}
+        <div className="shrink-0 z-30 w-full bg-[#f5f5f7]/95 dark:bg-[#000000]/95 backdrop-blur-2xl border-t border-zinc-200/80 dark:border-white/[0.08] pb-[env(safe-area-inset-bottom)]">
+          {/* BitChord / Apple Music Liquid Glass Mini Player */}
+          <div className="px-2.5 pt-2 pb-1.5 md:px-4 md:py-2.5">
+            <div className="rounded-2xl liquid-glass border border-zinc-200/80 dark:border-white/12 shadow-[0_8px_24px_rgba(0,0,0,0.14)] dark:shadow-[0_10px_32px_rgba(0,0,0,0.58)] overflow-hidden">
+              {/* Top 2.5px Real-Time Apple Music Crimson Progress Indicator */}
+              <div className="h-[2.5px] w-full bg-zinc-200/70 dark:bg-white/10">
+                <div
+                  className="h-full bg-[#fa243c] transition-[width] duration-200 ease-linear"
+                  style={{ width: `${Math.min(100, (currentTime / Math.max(1, duration)) * 100)}%` }}
+                />
+              </div>
 
-        <div className="px-3 sm:px-5 py-2.5 flex items-center justify-between gap-3 sm:gap-5">
-          {/* Active Track Summary (tap opens full-screen BitChord Now Playing) */}
-          <button
-            type="button"
-            onClick={() => openNowPlaying('player')}
-            className="flex items-center gap-3 min-w-0 flex-1 md:flex-none md:w-64 lg:w-72 text-left group"
-          >
-            <img
-              src={currentTrack.coverUrl}
-              alt={currentTrack.title}
-              referrerPolicy="no-referrer"
-              className="w-11 h-11 rounded-xl object-cover shrink-0 shadow-sm"
-            />
-            <div className="min-w-0">
-              <p className="font-display font-semibold text-sm truncate group-hover:text-[#fa243c] transition-colors">
-                {currentTrack.title}
-              </p>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
-                {currentTrack.artist}
-              </p>
-            </div>
-          </button>
+              <div className="px-2.5 sm:px-5 py-2 flex items-center justify-between gap-2.5 sm:gap-5">
+                {/* Active Track Summary (tap opens full-screen BitChord Now Playing) */}
+                <button
+                  type="button"
+                  onClick={() => openNowPlaying('player')}
+                  className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1 md:flex-none md:w-64 lg:w-72 text-left group"
+                >
+                  <img
+                    src={currentTrack.coverUrl}
+                    alt={currentTrack.title}
+                    referrerPolicy="no-referrer"
+                    className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl object-cover shrink-0 shadow-sm"
+                  />
+                  <div className="min-w-0">
+                    <p className="font-display font-semibold text-xs sm:text-sm truncate group-hover:text-[#fa243c] transition-colors">
+                      {currentTrack.title}
+                    </p>
+                    <p className="text-[11px] sm:text-xs text-zinc-500 dark:text-zinc-400 truncate">
+                      {currentTrack.artist}
+                    </p>
+                  </div>
+                </button>
 
-          {/* Center Transport & Scrubber */}
-          <div className="flex flex-col items-center gap-1 md:flex-1 md:max-w-lg">
-            <div className="flex items-center gap-1.5 sm:gap-3">
-              <button
-                type="button"
-                onClick={() => openNowPlaying('lyrics')}
-                className="flex md:hidden min-h-[38px] min-w-[38px] items-center justify-center rounded-full text-zinc-500 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-white/10 transition-colors"
-                aria-label="Open synced lyrics"
-              >
-                <MessageSquareQuote className="w-4 h-4" />
-              </button>
+                {/* Center Transport & Scrubber */}
+                <div className="flex flex-col items-center gap-1 md:flex-1 md:max-w-lg shrink-0">
+                  <div className="flex items-center gap-1 sm:gap-3">
+                    <button
+                      type="button"
+                      onClick={() => openNowPlaying('lyrics')}
+                      className="flex md:hidden w-9 h-9 items-center justify-center rounded-full text-zinc-500 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-white/10 transition-colors"
+                      aria-label="Open synced lyrics"
+                    >
+                      <MessageSquareQuote className="w-4 h-4" />
+                    </button>
 
-              <button
-                type="button"
-                onClick={handlePrev}
-                className="hidden sm:flex min-h-[38px] min-w-[38px] items-center justify-center rounded-full hover:bg-zinc-200/70 dark:hover:bg-white/10 transition-colors"
-                aria-label="Previous track"
-              >
-                <SkipBack className="w-4 h-4 fill-current" />
-              </button>
+                    <button
+                      type="button"
+                      onClick={handlePrev}
+                      className="hidden sm:flex min-h-[38px] min-w-[38px] items-center justify-center rounded-full hover:bg-zinc-200/70 dark:hover:bg-white/10 transition-colors"
+                      aria-label="Previous track"
+                    >
+                      <SkipBack className="w-4 h-4 fill-current" />
+                    </button>
 
-              <button
-                type="button"
-                onClick={() => void handleTogglePlay()}
-                className="w-10 h-10 rounded-full bg-[#fa243c] hover:bg-[#e61e35] flex items-center justify-center text-white shadow-md shadow-[#fa243c]/25 transition-transform active:scale-95"
-                aria-label={isPlaying ? 'Pause' : 'Play'}
-              >
-                {isPlaying ? (
-                  <Pause className="w-4 h-4 fill-current" />
-                ) : (
-                  <Play className="w-4 h-4 fill-current ml-0.5" />
-                )}
-              </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleTogglePlay()}
+                      className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-[#fa243c] hover:bg-[#e61e35] flex items-center justify-center text-white shadow-md shadow-[#fa243c]/25 transition-transform active:scale-95"
+                      aria-label={isPlaying ? 'Pause' : 'Play'}
+                    >
+                      {isPlaying ? (
+                        <Pause className="w-4 h-4 fill-current" />
+                      ) : (
+                        <Play className="w-4 h-4 fill-current ml-0.5" />
+                      )}
+                    </button>
 
-              <button
-                type="button"
-                onClick={handleNext}
-                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-full hover:bg-zinc-200/70 dark:hover:bg-white/10 transition-colors"
-                aria-label="Next track"
-              >
-                <SkipForward className="w-4 h-4 fill-current" />
-              </button>
-            </div>
+                    <button
+                      type="button"
+                      onClick={handleNext}
+                      className="w-9 h-9 sm:min-h-[38px] sm:min-w-[38px] flex items-center justify-center rounded-full hover:bg-zinc-200/70 dark:hover:bg-white/10 transition-colors"
+                      aria-label="Next track"
+                    >
+                      <SkipForward className="w-4 h-4 fill-current" />
+                    </button>
+                  </div>
 
-            <div className="hidden md:flex items-center gap-2.5 w-full">
-              <span className="text-[11px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400 w-9 text-right">
-                {fmtTime(currentTime)}
-              </span>
-              <input
-                type="range"
-                min={0}
-                max={Math.max(1, duration)}
-                step={0.1}
-                value={Math.min(currentTime, duration || 1)}
-                onChange={(e) => handleSeek(Number(e.target.value))}
-                aria-label="Playback progress"
-                className="apu-range flex-1"
-              />
-              <span className="text-[11px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400 w-9">
-                -{fmtTime(Math.max(0, duration - currentTime))}
-              </span>
+                  <div className="hidden md:flex items-center gap-2.5 w-full">
+                    <span className="text-[11px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400 w-9 text-right">
+                      {fmtTime(currentTime)}
+                    </span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={Math.max(1, duration)}
+                      step={0.1}
+                      value={Math.min(currentTime, duration || 1)}
+                      onChange={(e) => handleSeek(Number(e.target.value))}
+                      aria-label="Playback progress"
+                      className="apu-range flex-1"
+                    />
+                    <span className="text-[11px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400 w-9">
+                      {bitChordPrefs.showTotalDuration
+                        ? fmtTime(duration)
+                        : `-${fmtTime(Math.max(0, duration - currentTime))}`}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Right BitChord Utility Controls: Like, Lyrics, Up Next Queue, Volume, Expand */}
+                <div className="hidden md:flex items-center justify-end gap-1 lg:w-72">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleLike(currentTrack.id)}
+                    className={`min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl transition-colors ${
+                      isCurrentLiked ? 'text-[#fa243c]' : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-white'
+                    }`}
+                    aria-label="Toggle favorite"
+                  >
+                    <Heart className={`w-4 h-4 ${isCurrentLiked ? 'fill-current' : ''}`} />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => openNowPlaying('lyrics')}
+                    className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-zinc-500 hover:text-zinc-900 dark:hover:text-white transition-colors"
+                    aria-label="Open synced lyrics"
+                    title="Synced Lyrics"
+                  >
+                    <MessageSquareQuote className="w-4 h-4" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => openNowPlaying('queue')}
+                    className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-zinc-500 hover:text-zinc-900 dark:hover:text-white transition-colors"
+                    aria-label="Open Up Next queue"
+                    title="Up Next Queue"
+                  >
+                    <ListMusic className="w-4 h-4" />
+                  </button>
+
+                  {!bitChordPrefs.hideVolumeBar && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setMuted((m) => !m)}
+                        className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-zinc-500 hover:text-zinc-900 dark:hover:text-white transition-colors"
+                        aria-label={muted ? 'Unmute' : 'Mute'}
+                      >
+                        {muted || volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                      </button>
+
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.02}
+                        value={muted ? 0 : volume}
+                        onChange={(e) => {
+                          setMuted(false);
+                          setVolume(Number(e.target.value));
+                        }}
+                        aria-label="Volume"
+                        className="apu-range w-16 lg:w-20"
+                      />
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => openNowPlaying('player')}
+                    className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-zinc-500 hover:text-zinc-900 dark:hover:text-white transition-colors"
+                    aria-label="Expand Now Playing"
+                  >
+                    <Maximize2 className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
 
-          {/* Right BitChord Utility Controls: Like, Lyrics, Up Next Queue, Volume, Expand */}
-          <div className="hidden md:flex items-center justify-end gap-1 lg:w-72">
-            <button
-              type="button"
-              onClick={() => handleToggleLike(currentTrack.id)}
-              className={`min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl transition-colors ${
-                isCurrentLiked ? 'text-[#fa243c]' : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-white'
-              }`}
-              aria-label="Toggle favorite"
-            >
-              <Heart className={`w-4 h-4 ${isCurrentLiked ? 'fill-current' : ''}`} />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => openNowPlaying('lyrics')}
-              className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-zinc-500 hover:text-zinc-900 dark:hover:text-white transition-colors"
-              aria-label="Open synced lyrics"
-              title="Synced Lyrics"
-            >
-              <MessageSquareQuote className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => openNowPlaying('queue')}
-              className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-zinc-500 hover:text-zinc-900 dark:hover:text-white transition-colors"
-              aria-label="Open Up Next queue"
-              title="Up Next Queue"
-            >
-              <ListMusic className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setMuted((m) => !m)}
-              className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-zinc-500 hover:text-zinc-900 dark:hover:text-white transition-colors"
-              aria-label={muted ? 'Unmute' : 'Mute'}
-            >
-              {muted || volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-            </button>
-
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.02}
-              value={muted ? 0 : volume}
-              onChange={(e) => {
-                setMuted(false);
-                setVolume(Number(e.target.value));
-              }}
-              aria-label="Volume"
-              className="apu-range w-16 lg:w-20"
-            />
-
-            <button
-              type="button"
-              onClick={() => openNowPlaying('player')}
-              className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-zinc-500 hover:text-zinc-900 dark:hover:text-white transition-colors"
-              aria-label="Expand Now Playing"
-            >
-              <Maximize2 className="w-4 h-4" />
-            </button>
-          </div>
+          {/* Mobile 4-Tab Docked Navigation Bar (Home, Explore, Library, Search) */}
+          <nav className="md:hidden h-14 border-t border-zinc-200/70 dark:border-white/[0.08] grid grid-cols-4 items-center">
+            {(
+              [
+                { id: 'home', label: 'Home', icon: Compass },
+                { id: 'explore', label: 'Explore', icon: LayoutGrid },
+                { id: 'library', label: 'Library', icon: Library },
+                { id: 'search', label: 'Search', icon: Search },
+              ] as const
+            ).map((tab) => {
+              const Icon = tab.icon;
+              const active = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`h-full flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                    active ? 'text-[#fa2d48]' : 'text-zinc-500 dark:text-[#8e8e93]'
+                  }`}
+                >
+                  <Icon className="w-5 h-5" />
+                  <span className="text-[10px] font-medium tracking-tight">{tab.label}</span>
+                </button>
+              );
+            })}
+          </nav>
         </div>
       </div>
 
-      {/* BitChord Floating Liquid Glass Bottom Tab Bar (Mobile: Home, Explore, Library, Search) */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 liquid-glass border-t border-zinc-200/80 dark:border-white/10 grid grid-cols-4 items-center">
-        {(
-          [
-            { id: 'home', label: 'Home', icon: Compass },
-            { id: 'explore', label: 'Explore', icon: LayoutGrid },
-            { id: 'library', label: 'Library', icon: Library },
-            { id: 'search', label: 'Search', icon: Search },
-          ] as const
-        ).map((tab) => {
-          const Icon = tab.icon;
-          const active = activeTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setActiveTab(tab.id)}
-              className={`min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors ${
-                active ? 'text-[#fa2d48]' : 'text-zinc-500 dark:text-[#8e8e93]'
-              }`}
-            >
-              <Icon className="w-5 h-5" />
-              <span className="text-[10px] font-medium tracking-tight">{tab.label}</span>
-            </button>
-          );
-        })}
-      </nav>
-
-      {/* Persistent YouTube IFrame Host (kept inside viewport at 1% opacity so Android Chrome never suspends/blocks playback) */}
+      {/* Persistent YouTube IFrame Host (for web playback; hidden inside Android native video mode) */}
       <div
         id="apu-yt-host"
         className={
-          nowPlayingOpen && showVideoCanvas && currentTrack.source === 'youtube' && ytStageRect
+          !hasNativeAndroidEngine() &&
+          nowPlayingOpen &&
+          showVideoCanvas &&
+          currentTrack.source === 'youtube' &&
+          ytStageRect
             ? 'fixed z-[55] rounded-3xl overflow-hidden bg-black shadow-2xl opacity-100 pointer-events-auto'
             : 'fixed bottom-2 right-2 w-[200px] h-[112px] opacity-[0.01] pointer-events-none z-0 overflow-hidden'
         }
         style={
-          nowPlayingOpen && showVideoCanvas && currentTrack.source === 'youtube' && ytStageRect
+          !hasNativeAndroidEngine() &&
+          nowPlayingOpen &&
+          showVideoCanvas &&
+          currentTrack.source === 'youtube' &&
+          ytStageRect
             ? {
                 top: ytStageRect.top,
                 left: ytStageRect.left,
@@ -3366,7 +3653,7 @@ function ApuMusicWorkspace() {
         <div id="apu-yt-player-slot" className="w-full h-full" />
       </div>
 
-      {/* Full-Screen BitChord / Apple Music Now Playing, Synced Lyrics & Up Next Queue */}
+      {/* Full-Screen BitChord / Apple Music Now Playing, Playable Album Video, Lossless Downloads & Lyrics */}
       <NowPlayingView
         isOpen={nowPlayingOpen}
         initialPanel={nowPlayingInitialPanel}
@@ -3380,8 +3667,10 @@ function ApuMusicWorkspace() {
         volume={volume}
         muted={muted}
         isLiked={isCurrentLiked}
+        isArtistFavorited={isCurrentArtistFavorited}
         isDownloaded={isCurrentDownloaded}
         isDownloading={downloadingIds.has(currentTrack.id)}
+        downloadedQuality={currentTrackDownloadedQuality}
         shuffle={shuffle}
         repeatMode={repeatMode}
         lyricStyle={settings.lyricStyle}
@@ -3389,6 +3678,14 @@ function ApuMusicWorkspace() {
         showVideoCanvas={showVideoCanvas}
         isLoadingLyrics={isLoadingLyrics}
         sleepRemainingSec={sleepRemainingSec}
+        prefs={{
+          ...bitChordPrefs,
+          playbackSpeed,
+          skipSilence,
+          automixBeta,
+          autoScrobbleEnabled,
+          sleepTimerFadeOut: sleepFadeOut,
+        }}
         onTogglePlay={() => void handleTogglePlay()}
         onNext={handleNext}
         onPrev={handlePrev}
@@ -3399,7 +3696,17 @@ function ApuMusicWorkspace() {
         }}
         onToggleMute={() => setMuted((m) => !m)}
         onToggleLike={() => handleToggleLike(currentTrack.id)}
-        onToggleDownload={() => void handleToggleDownload(currentTrack.id)}
+        onToggleFavoriteArtist={() => {
+          const primaryName =
+            currentTrack.artist.split(/[,&•·]|feat\.|ft\./i)[0]?.trim() || currentTrack.artist;
+          handleToggleFavoriteArtist({
+            id: `art-${primaryName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+            name: primaryName,
+            thumbnail: currentTrack.coverUrl,
+          });
+        }}
+        onDownloadWithQuality={(quality) => void handleToggleDownload(currentTrack.id, quality, true)}
+        onRemoveDownload={() => void handleToggleDownload(currentTrack.id, undefined, false)}
         onToggleShuffle={() => setShuffle((s) => !s)}
         onCycleRepeat={() =>
           setRepeatMode((r) => (r === 'off' ? 'all' : r === 'all' ? 'one' : 'off'))
@@ -3414,6 +3721,7 @@ function ApuMusicWorkspace() {
           showToast(`Playback speed: ${next}×`);
         }}
         onToggleVideoCanvas={() => setShowVideoCanvas((v) => !v)}
+        onSetVideoCanvas={(enabled) => setShowVideoCanvas(enabled)}
         onFetchLiveLyrics={() => void fetchLiveLyricsForTrack(currentTrack, true)}
         onPlayFromQueue={(id) => void playTrackById(id, 0, true)}
         onRemoveFromQueue={handleRemoveFromQueue}
@@ -3422,6 +3730,10 @@ function ApuMusicWorkspace() {
         onOpenEq={() => setActiveTab('equalizer')}
         onOpenShare={() => setShareTarget({ type: 'track', track: currentTrack })}
         onOpenVoice={() => setVoiceOpen(true)}
+        onOpenJam={() => {
+          setNowPlayingOpen(false);
+          setActiveTab('jam');
+        }}
       />
 
       {/* Voice Control & Natural Language Search Modal */}

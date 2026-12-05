@@ -1226,3 +1226,245 @@ export async function directScrobbleListenBrainz(
   });
   return { ok: res.status >= 200 && res.status < 300, status: res.status };
 }
+
+// --- BitChord Apple Music Motion Artwork (Animated Album Cover HLS .m3u8) ---
+let cachedAppleToken: { token: string; expiresAt: number } | null = null;
+const appleCanvasCache = new Map<
+  string,
+  { videoUrl: string | null; portraitUrl: string | null; source: string; expiresAt: number }
+>();
+
+function cleanAppleQuery(raw: string): string {
+  return raw
+    .replace(/\s*\((?:Official|Lyrics?|Audio|Video|Music Video|HD|4K|Visualizer|feat\.?|ft\.?)[^)]*\)/gi, '')
+    .replace(/\s*\[(?:Official|Lyrics?|Audio|Video|Music Video|HD|4K|Visualizer)[^\]]*\]/gi, '')
+    .replace(/\s*-\s*Topic$/i, '')
+    .trim();
+}
+
+async function getAppleMusicWebToken(transport: NativeHttpTransport): Promise<string | null> {
+  if (cachedAppleToken && Date.now() < cachedAppleToken.expiresAt) {
+    return cachedAppleToken.token;
+  }
+  try {
+    const htmlRes = await transport('https://music.apple.com/us/browse', {
+      method: 'GET',
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Accept: 'text/html',
+      },
+    });
+    if (htmlRes.status < 200 || htmlRes.status >= 300) return null;
+
+    const jsMatches = Array.from(
+      htmlRes.body.matchAll(/<script[^>]+src="(\/assets\/index[^"]+\.js)"/g)
+    );
+    const jsPath = jsMatches[0]?.[1];
+    if (!jsPath) return null;
+
+    const jsRes = await transport(`https://music.apple.com${jsPath}`, {
+      method: 'GET',
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      },
+    });
+    if (jsRes.status < 200 || jsRes.status >= 300) return null;
+
+    const jwtMatch = jsRes.body.match(/eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}/);
+    if (!jwtMatch) return null;
+
+    cachedAppleToken = {
+      token: jwtMatch[0],
+      expiresAt: Date.now() + 6 * 60 * 60 * 1000,
+    };
+    return jwtMatch[0];
+  } catch {
+    return null;
+  }
+}
+
+function extractEditorialVideoUrls(
+  editorialVideo: Record<string, { video?: string }> | undefined
+): { square: string | null; tall: string | null } {
+  if (!editorialVideo || typeof editorialVideo !== 'object') {
+    return { square: null, tall: null };
+  }
+  const square =
+    editorialVideo.motionDetailSquare?.video ||
+    editorialVideo.motionSquareVideo1x1?.video ||
+    null;
+  const tall =
+    editorialVideo.motionDetailTall?.video ||
+    editorialVideo.motionTallVideo3x4?.video ||
+    null;
+  return { square, tall };
+}
+
+export async function directFetchAppleMotionCover(
+  transport: NativeHttpTransport,
+  title: string,
+  artist: string,
+  album = ''
+): Promise<{ videoUrl: string | null; portraitUrl: string | null; source: string }> {
+  const cleanTitle = cleanAppleQuery(title);
+  const cleanArtist = cleanAppleQuery(artist).split(/[,&•·]/)[0]?.trim() || cleanAppleQuery(artist);
+  const cacheKey = `${cleanTitle.toLowerCase()}::${cleanArtist.toLowerCase()}`;
+
+  const hit = appleCanvasCache.get(cacheKey);
+  if (hit && Date.now() < hit.expiresAt) {
+    return { videoUrl: hit.videoUrl, portraitUrl: hit.portraitUrl, source: hit.source };
+  }
+
+  if (!cleanTitle) {
+    return { videoUrl: null, portraitUrl: null, source: 'none' };
+  }
+
+  try {
+    const token = await getAppleMusicWebToken(transport);
+    if (!token) {
+      return { videoUrl: null, portraitUrl: null, source: 'none' };
+    }
+
+    const query = `${cleanTitle} ${cleanArtist}`.trim();
+    const appleHeaders = {
+      Authorization: `Bearer ${token}`,
+      Origin: 'https://music.apple.com',
+      Referer: 'https://music.apple.com/',
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    };
+    const url = `https://amp-api.music.apple.com/v1/catalog/us/search?term=${encodeURIComponent(
+      query
+    )}&types=songs,albums&limit=8&extend=editorialVideo`;
+
+    const res = await transport(url, {
+      method: 'GET',
+      headers: appleHeaders,
+    });
+
+    if (res.status < 200 || res.status >= 300) {
+      return { videoUrl: null, portraitUrl: null, source: 'none' };
+    }
+
+    type AppleEditorialVideo = Record<string, { video?: string }>;
+    type AppleAlbumItem = {
+      id?: string;
+      attributes?: {
+        name?: string;
+        artistName?: string;
+        editorialVideo?: AppleEditorialVideo;
+      };
+    };
+    type AppleSongItem = {
+      attributes?: {
+        name?: string;
+        artistName?: string;
+        albumName?: string;
+        url?: string;
+        editorialVideo?: AppleEditorialVideo;
+      };
+    };
+
+    const json = JSON.parse(res.body) as {
+      results?: {
+        songs?: { data?: AppleSongItem[] };
+        albums?: { data?: AppleAlbumItem[] };
+      };
+    };
+
+    const songs = json.results?.songs?.data || [];
+    const albums = json.results?.albums?.data || [];
+    const targetTitle = cleanTitle.toLowerCase();
+    const targetArtist = cleanArtist.toLowerCase();
+    const targetAlbum = cleanAppleQuery(album).toLowerCase();
+
+    let bestSquare: string | null = null;
+    let bestTall: string | null = null;
+    let bestScore = -1;
+
+    const considerCandidate = (
+      ev: AppleEditorialVideo | undefined,
+      name: string,
+      artName: string,
+      albName: string
+    ) => {
+      const { square: sq, tall: tl } = extractEditorialVideoUrls(ev);
+      if (!sq && !tl) return;
+      const n = name.toLowerCase();
+      const a = artName.toLowerCase();
+      const al = albName.toLowerCase();
+      let score = 0;
+      if (n === targetTitle || (targetAlbum && al === targetAlbum)) score += 5;
+      else if (n.includes(targetTitle) || targetTitle.includes(n)) score += 3;
+      if (targetArtist && (a.includes(targetArtist) || targetArtist.includes(a))) score += 4;
+      if (targetAlbum && (al.includes(targetAlbum) || targetAlbum.includes(al))) score += 3;
+      if (sq) score += 1;
+      if (score > bestScore) {
+        bestScore = score;
+        bestSquare = sq;
+        bestTall = tl;
+      }
+    };
+
+    for (const s of songs) {
+      considerCandidate(
+        s.attributes?.editorialVideo,
+        s.attributes?.name || '',
+        s.attributes?.artistName || '',
+        s.attributes?.albumName || ''
+      );
+    }
+    for (const al of albums) {
+      considerCandidate(
+        al.attributes?.editorialVideo,
+        al.attributes?.name || '',
+        al.attributes?.artistName || '',
+        al.attributes?.name || ''
+      );
+    }
+
+    if (!bestSquare && !bestTall) {
+      const albumIds = Array.from(
+        new Set(
+          songs
+            .map((s) => s.attributes?.url?.match(/\/album\/[^/]+\/(\d+)/)?.[1])
+            .filter((id): id is string => Boolean(id))
+        )
+      ).slice(0, 5);
+
+      if (albumIds.length > 0) {
+        const batchRes = await transport(
+          `https://amp-api.music.apple.com/v1/catalog/us/albums?ids=${albumIds.join(',')}&extend=editorialVideo`,
+          { method: 'GET', headers: appleHeaders }
+        );
+        if (batchRes.status >= 200 && batchRes.status < 300) {
+          const batchJson = JSON.parse(batchRes.body) as { data?: AppleAlbumItem[] };
+          for (const al of batchJson.data || []) {
+            considerCandidate(
+              al.attributes?.editorialVideo,
+              al.attributes?.name || '',
+              al.attributes?.artistName || '',
+              al.attributes?.name || ''
+            );
+          }
+        }
+      }
+    }
+
+    const result = {
+      videoUrl: bestSquare || bestTall,
+      portraitUrl: bestTall || bestSquare,
+      source: bestSquare || bestTall ? 'Apple Music Motion' : 'none',
+    };
+
+    appleCanvasCache.set(cacheKey, {
+      ...result,
+      expiresAt: Date.now() + 60 * 60 * 1000,
+    });
+    return result;
+  } catch {
+    return { videoUrl: null, portraitUrl: null, source: 'none' };
+  }
+}
