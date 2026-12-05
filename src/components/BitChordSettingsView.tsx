@@ -26,6 +26,7 @@ import type {
   UserSyncSettings,
 } from '../types/music';
 import { getConfiguredApiBase, setConfiguredApiBase } from '../utils/apiBase';
+import { hasNativeAndroidEngine } from '../utils/nativeBridge';
 
 type SettingsSectionId =
   | null
@@ -54,6 +55,9 @@ interface BitChordSettingsViewProps {
   onOpenSleepTimer: () => void;
   onOpenLibraryOffline: () => void;
   onImportLocalFiles: (files: FileList) => void;
+  onScanPhoneMusic?: () => void;
+  onSignIn?: () => void;
+  onSignOut?: () => void;
   onExportBackup: () => void;
   onImportBackup: (jsonText: string) => void;
   onClearHistory: () => void;
@@ -112,11 +116,15 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
   onOpenSleepTimer,
   onOpenLibraryOffline,
   onImportLocalFiles,
+  onScanPhoneMusic,
+  onSignIn,
+  onSignOut,
   onExportBackup,
   onImportBackup,
   onClearHistory,
   onNotify,
 }) => {
+  const isNativeApk = hasNativeAndroidEngine();
   const [section, setSection] = useState<SettingsSectionId>(null);
   const [search, setSearch] = useState('');
   const [apiBaseDraft, setApiBaseDraft] = useState(getConfiguredApiBase);
@@ -195,6 +203,52 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
     if (section === 'account') {
       return (
         <div className="space-y-5">
+          <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-4 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              {user?.photoURL ? (
+                <img
+                  src={user.photoURL}
+                  alt={user.displayName || 'Account'}
+                  referrerPolicy="no-referrer"
+                  className="w-11 h-11 rounded-full object-cover shrink-0 border border-white/10"
+                />
+              ) : (
+                <div className="w-11 h-11 rounded-full bg-[#fa2d48]/15 text-[#fa2d48] flex items-center justify-center shrink-0 font-display font-bold">
+                  {(user?.displayName || 'G').slice(0, 1).toUpperCase()}
+                </div>
+              )}
+              <div className="min-w-0">
+                <p className="text-sm font-semibold truncate">
+                  {user ? user.displayName || 'Google Account' : 'Google / YouTube Music'}
+                </p>
+                <p className="text-xs text-zinc-500 dark:text-[#8e8e93] truncate">
+                  {user
+                    ? user.email || 'Connected to YouTube Music'
+                    : isNativeApk
+                    ? 'Sign in to personalize Home, Liked Songs & Library'
+                    : 'Sign in with Google to sync playlists & devices'}
+                </p>
+              </div>
+            </div>
+            {user ? (
+              <button
+                type="button"
+                onClick={() => onSignOut?.()}
+                className="min-h-[38px] px-3.5 rounded-xl border border-zinc-200 dark:border-white/10 text-xs font-semibold text-zinc-600 dark:text-zinc-300 hover:border-red-500/60 hover:text-red-500 shrink-0"
+              >
+                Sign Out
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onSignIn?.()}
+                className="min-h-[38px] px-4 rounded-xl bg-[#fa2d48] hover:bg-[#e11d38] text-white text-xs font-semibold shrink-0 transition-colors"
+              >
+                Sign In
+              </button>
+            )}
+          </div>
+
           <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
             <button
               type="button"
@@ -206,7 +260,7 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
                 <div className="min-w-0">
                   <p className="text-sm font-semibold">Cloud Sync & Connected Devices</p>
                   <p className="text-xs text-zinc-500 dark:text-[#8e8e93] truncate">
-                    {user ? `Synced as ${user.email || user.displayName}` : 'Sign in with Google to sync across devices'}
+                    {user ? `Synced as ${user.email || user.displayName}` : 'Manage device handoff and offline sync'}
                   </p>
                 </div>
               </div>
@@ -681,32 +735,51 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
 
     if (section === 'local') {
       return (
-        <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-5 space-y-4">
-          <p className="text-sm font-semibold">Import Local Audio Files</p>
-          <p className="text-xs text-zinc-500 dark:text-[#8e8e93] leading-relaxed">
-            Add FLAC, MP3, WAV, M4A, or OGG files from your device into APU Music’s offline IndexedDB library ({importedCount} imported so far).
-          </p>
-          <input
-            ref={localFileInputRef}
-            type="file"
-            accept="audio/*"
-            multiple
-            className="hidden"
-            onChange={(e) => {
-              if (e.target.files && e.target.files.length > 0) {
-                onImportLocalFiles(e.target.files);
-                e.target.value = '';
-              }
-            }}
-          />
-          <button
-            type="button"
-            onClick={() => localFileInputRef.current?.click()}
-            className="min-h-[44px] px-5 rounded-xl bg-[#fa2d48] text-white text-sm font-semibold inline-flex items-center gap-2 hover:bg-[#e11d38] transition-colors"
-          >
-            <Upload className="w-4 h-4" />
-            Choose Audio Files
-          </button>
+        <div className="space-y-4">
+          {isNativeApk && onScanPhoneMusic && (
+            <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-5 space-y-3">
+              <p className="text-sm font-semibold">Scan Phone Music Storage</p>
+              <p className="text-xs text-zinc-500 dark:text-[#8e8e93] leading-relaxed">
+                Automatically scan your Android phone for all MP3, FLAC, M4A, WAV, and OGG songs and play them natively with lock-screen controls and hardware EQ.
+              </p>
+              <button
+                type="button"
+                onClick={onScanPhoneMusic}
+                className="min-h-[44px] px-5 rounded-xl bg-[#fa2d48] text-white text-sm font-semibold inline-flex items-center gap-2 hover:bg-[#e11d38] transition-colors"
+              >
+                <FolderOpen className="w-4 h-4" />
+                Scan Phone Storage
+              </button>
+            </div>
+          )}
+
+          <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-5 space-y-4">
+            <p className="text-sm font-semibold">Import Local Audio Files</p>
+            <p className="text-xs text-zinc-500 dark:text-[#8e8e93] leading-relaxed">
+              Add FLAC, MP3, WAV, M4A, or OGG files from your device into APU Music’s offline library ({importedCount} local tracks loaded).
+            </p>
+            <input
+              ref={localFileInputRef}
+              type="file"
+              accept="audio/*"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files && e.target.files.length > 0) {
+                  onImportLocalFiles(e.target.files);
+                  e.target.value = '';
+                }
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => localFileInputRef.current?.click()}
+              className="min-h-[44px] px-5 rounded-xl bg-zinc-900 dark:bg-white text-white dark:text-black text-sm font-semibold inline-flex items-center gap-2 hover:opacity-90 transition-opacity"
+            >
+              <Upload className="w-4 h-4" />
+              Choose Audio Files
+            </button>
+          </div>
         </div>
       );
     }
@@ -714,34 +787,44 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
     if (section === 'storage') {
       return (
         <div className="space-y-5">
-          {/* APK Backend Server URL */}
+          {/* Native Engine / Server Info */}
           <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-4 space-y-3">
             <div className="flex items-center gap-2">
               <Server className="w-4 h-4 text-[#fa2d48]" />
-              <p className="text-sm font-semibold">APK Music Server URL</p>
+              <p className="text-sm font-semibold">
+                {isNativeApk ? 'On-Device Native Music Engine' : 'APK Music Server URL'}
+              </p>
             </div>
-            <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
-              Used by the standalone Android APK to fetch YouTube Music search, Home shelves, and synced lyrics. Leave blank on Web to use the built-in server.
-            </p>
-            <div className="flex gap-2">
-              <input
-                type="url"
-                value={apiBaseDraft}
-                onChange={(e) => setApiBaseDraft(e.target.value)}
-                placeholder="https://your-apu-music-server.run.app"
-                className="flex-1 h-10 px-3 rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50 dark:bg-[#0d0d0f] text-xs font-mono focus:outline-none focus:border-[#fa2d48]"
-              />
-              <button
-                type="button"
-                onClick={() => {
-                  setConfiguredApiBase(apiBaseDraft);
-                  onNotify('Saved APK server URL.');
-                }}
-                className="min-h-[40px] px-4 rounded-xl bg-[#fa2d48] text-white text-xs font-semibold whitespace-nowrap"
-              >
-                Save
-              </button>
-            </div>
+            {isNativeApk ? (
+              <p className="text-xs text-zinc-500 dark:text-[#8e8e93] leading-relaxed">
+                APU Music is running directly on your phone using Media3 ExoPlayer, NewPipeExtractor, and direct YouTube Music InnerTube — no external proxy server required.
+              </p>
+            ) : (
+              <>
+                <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
+                  Optional custom server URL when running in web mode. Leave blank to use the built-in server.
+                </p>
+                <div className="flex gap-2">
+                  <input
+                    type="url"
+                    value={apiBaseDraft}
+                    onChange={(e) => setApiBaseDraft(e.target.value)}
+                    placeholder="https://your-apu-music-server.run.app"
+                    className="flex-1 h-10 px-3 rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50 dark:bg-[#0d0d0f] text-xs font-mono focus:outline-none focus:border-[#fa2d48]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfiguredApiBase(apiBaseDraft);
+                      onNotify('Saved server URL.');
+                    }}
+                    className="min-h-[40px] px-4 rounded-xl bg-[#fa2d48] text-white text-xs font-semibold whitespace-nowrap"
+                  >
+                    Save
+                  </button>
+                </div>
+              </>
+            )}
           </div>
 
           {/* Backup & Restore */}

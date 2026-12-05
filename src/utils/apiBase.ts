@@ -1,3 +1,5 @@
+import { hasNativeAndroidEngine } from './nativeBridge';
+
 const STORAGE_API_BASE_KEY = 'apu_music_api_base_v1';
 
 const DEFAULT_APK_BACKEND =
@@ -11,7 +13,6 @@ export function isCapacitorNative(): boolean {
   };
   if (win.Capacitor?.isNativePlatform?.()) return true;
   if (window.location.protocol === 'capacitor:' || window.location.protocol === 'ionic:') return true;
-  // Capacitor Android WebView runs on https://localhost (port empty) without our Express dev server
   if (
     window.location.hostname === 'localhost' &&
     window.location.protocol === 'https:' &&
@@ -23,6 +24,9 @@ export function isCapacitorNative(): boolean {
 }
 
 export function getConfiguredApiBase(): string {
+  if (hasNativeAndroidEngine()) {
+    return '';
+  }
   try {
     const custom = localStorage.getItem(STORAGE_API_BASE_KEY)?.trim().replace(/\/+$/, '');
     if (custom && /^https?:\/\//i.test(custom)) return custom;
@@ -47,6 +51,9 @@ export function setConfiguredApiBase(url: string): void {
 
 export function apiUrl(path: string): string {
   const normalized = path.startsWith('/') ? path : `/${path}`;
+  if (hasNativeAndroidEngine()) {
+    return normalized;
+  }
   const base = getConfiguredApiBase();
   return base ? `${base}${normalized}` : normalized;
 }

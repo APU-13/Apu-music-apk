@@ -107,6 +107,27 @@ import { SyncAndDevicesView } from './components/SyncAndDevicesView';
 import { VoiceControlModal, type VoiceActionResult } from './components/VoiceControlModal';
 import { YouTubeStreamView, ytItemToTrack } from './components/YouTubeStreamView';
 import { apiUrl } from './utils/apiBase';
+import {
+  hasNativeAndroidEngine,
+  nativeDeleteDownload,
+  nativeDownloadTrack,
+  nativeListDownloads,
+  nativePause,
+  nativePlayTrack,
+  nativeRestoreGoogleAccount,
+  nativeResume,
+  nativeScanLocalMusic,
+  nativeSeekTo,
+  nativeSetEqualizer,
+  nativeSetPlaybackSpeed,
+  nativeSetSkipSilence,
+  nativeSetVolume,
+  nativeSignInGoogle,
+  nativeSignOutGoogle,
+  nativeStop,
+  subscribeNativeEvents,
+  type NativeGoogleAccount,
+} from './utils/nativeBridge';
 
 const LOCAL_SETTINGS_KEY = 'apu_music_settings_v1';
 const LOCAL_PLAYLISTS_KEY = 'apu_music_playlists_v1';
@@ -249,7 +270,20 @@ function ApuMusicWorkspace() {
   const initialBitChordPrefs = useMemo(() => loadBitChordPrefs(), []);
 
   // Auth & Cloud Sync state
-  const [user, setUser] = useState<User | null>(null);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [nativeAccount, setNativeAccount] = useState<NativeGoogleAccount | null>(null);
+  const user: User | null = useMemo(() => {
+    if (firebaseUser) return firebaseUser;
+    if (nativeAccount) {
+      return {
+        uid: nativeAccount.uid,
+        displayName: nativeAccount.displayName,
+        email: nativeAccount.email,
+        photoURL: nativeAccount.photoURL || null,
+      } as unknown as User;
+    }
+    return null;
+  }, [firebaseUser, nativeAccount]);
   const [authReady, setAuthReady] = useState(false);
   const [devices, setDevices] = useState<DeviceSession[]>([]);
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
@@ -259,7 +293,9 @@ function ApuMusicWorkspace() {
   // Settings & Library state
   const [settings, setSettings] = useState<UserSyncSettings>(loadLocalSettings);
   const [importedTracks, setImportedTracks] = useState<Track[]>([]);
+  const [deviceLocalTracks, setDeviceLocalTracks] = useState<Track[]>([]);
   const [youtubeTracks, setYoutubeTracks] = useState<Track[]>(loadLocalYouTubeTracks);
+  const [nativeDownloadedIds, setNativeDownloadedIds] = useState<Set<string>>(new Set());
   const [lyricsByTrackId, setLyricsByTrackId] = useState<
     Record<string, { lyrics: LyricLine[]; source: string }>
   >({});
@@ -327,14 +363,21 @@ function ApuMusicWorkspace() {
 
   // Playback state
   const allTracks = useMemo(() => {
-    const merged = [...INITIAL_TRACKS, ...importedTracks, ...youtubeTracks];
+    const seen = new Set<string>();
+    const merged: Track[] = [];
+    for (const t of [...INITIAL_TRACKS, ...importedTracks, ...deviceLocalTracks, ...youtubeTracks]) {
+      if (seen.has(t.id)) continue;
+      seen.add(t.id);
+      merged.push(t);
+    }
     return merged.map((t) => {
       const fetched = lyricsByTrackId[t.id];
       return fetched ? { ...t, lyrics: fetched.lyrics, lyricsSource: fetched.source } : t;
     });
-  }, [importedTracks, youtubeTracks, lyricsByTrackId]);
+  }, [importedTracks, deviceLocalTracks, youtubeTracks, lyricsByTrackId]);
 
   const trackMap = useMemo(() => new Map(allTracks.map((t) => [t.id, t])), [allTracks]);
+  const loadedNativeTrackIdRef = useRef<string | null>(null);
 
   const [queueIds, setQueueIds] = useState<string[]>(() => INITIAL_TRACKS.map((t) => t.id));
   const [currentTrackId, setCurrentTrackId] = useState<string>(INITIAL_TRACKS[0].id);
@@ -511,26 +554,45 @@ function ApuMusicWorkspace() {
     );
   }, [bitChordPrefs, playbackSpeed, skipSilence, automixBeta, autoScrobbleEnabled, sleepFadeOut]);
 
-  // Apply Web Audio EQ, Adaptive Env, Volume, Playback Speed, Skip Silence, and ReplayGain
+  // Apply Web Audio & Native Android Hardware EQ, Adaptive Env, Volume, Playback Speed, Skip Silence, and ReplayGain
   useEffect(() => {
     audioEngine.setUserEqGains(settings.eqGains);
     audioEngine.setAdaptiveMode(settings.adaptiveEnv);
     audioEngine.setReplayGain(settings.replayGain, currentTrack.replayGainDb);
+    if (hasNativeAndroidEngine()) {
+      const bassAvg = Math.max(0, (settings.eqGains[0] + settings.eqGains[1] + settings.eqGains[2]) / 3);
+      const bassStrength = Math.min(1000, Math.round((bassAvg / 12) * 1000));
+      void nativeSetEqualizer({
+        gains: settings.eqGains,
+        bassBoost: bassStrength,
+        loudnessDb: settings.replayGain ? Math.max(0, currentTrack.replayGainDb + 3) : 0,
+        enabled: true,
+      });
+    }
   }, [settings.eqGains, settings.adaptiveEnv, settings.replayGain, currentTrack.replayGainDb]);
 
   useEffect(() => {
     const effectiveVol = muted ? 0 : volume;
     audioEngine.setVolume(effectiveVol);
     youtubeEngine.setVolume(effectiveVol);
+    if (hasNativeAndroidEngine()) {
+      void nativeSetVolume(effectiveVol);
+    }
   }, [volume, muted]);
 
   useEffect(() => {
     audioEngine.setPlaybackRate(playbackSpeed);
     youtubeEngine.setPlaybackRate(playbackSpeed);
+    if (hasNativeAndroidEngine()) {
+      void nativeSetPlaybackSpeed(playbackSpeed);
+    }
   }, [playbackSpeed]);
 
   useEffect(() => {
     audioEngine.setSkipSilence(skipSilence);
+    if (hasNativeAndroidEngine()) {
+      void nativeSetSkipSilence(skipSilence);
+    }
   }, [skipSilence]);
 
   // Keep persistent YouTube Motion Video Canvas aligned with Now Playing stage anchor
@@ -565,16 +627,59 @@ function ApuMusicWorkspace() {
     };
   }, [nowPlayingOpen, showVideoCanvas, currentTrack.source, currentTrack.id]);
 
-  // Load Offline Vault metadata & imported tracks on startup
+  // Load Offline Vault metadata, imported tracks & native Android downloaded files on startup
   const refreshOfflineVault = useCallback(async () => {
     try {
-      const [meta, imported, queue] = await Promise.all([
+      const [meta, imported, queue, nativeDownloads] = await Promise.all([
         listOfflineTrackMeta(),
         getImportedTracks(),
         getOfflineSyncQueue(),
+        hasNativeAndroidEngine() ? nativeListDownloads().catch(() => []) : Promise.resolve([]),
       ]);
-      setDownloadedIds(new Set(meta.trackIds));
-      setOfflineStorageBytes(meta.totalBytes);
+      const combinedIds = new Set(meta.trackIds);
+      const nativeIds = new Set<string>();
+      let nativeBytes = 0;
+      const hydratedYt: Track[] = [];
+
+      for (const dl of nativeDownloads) {
+        combinedIds.add(dl.id);
+        nativeIds.add(dl.id);
+        nativeBytes += dl.sizeBytes || 0;
+        hydratedYt.push({
+          id: dl.id,
+          title: dl.title,
+          artist: dl.artist,
+          album: dl.album || 'Offline Downloads',
+          duration: dl.durationSec || 210,
+          coverUrl: dl.coverUrl || INITIAL_TRACKS[0].coverUrl,
+          accentHex: '#fa2d48',
+          accentRgb: '250, 45, 72',
+          genre: 'Offline Audio',
+          mood: 'Downloaded',
+          bpm: 110,
+          energy: 0.7,
+          formatLabel: `${dl.bitrateKbps || 160}kbps Offline`,
+          replayGainDb: 0,
+          lyrics: [],
+          source: 'youtube',
+          youtubeVideoId: dl.videoId,
+          sizeMb: Number(((dl.sizeBytes || 0) / (1024 * 1024)).toFixed(1)),
+        });
+      }
+
+      if (hydratedYt.length > 0) {
+        setYoutubeTracks((prev) => {
+          const map = new Map(prev.map((t) => [t.id, t]));
+          hydratedYt.forEach((t) => {
+            if (!map.has(t.id)) map.set(t.id, t);
+          });
+          return Array.from(map.values());
+        });
+      }
+
+      setNativeDownloadedIds(nativeIds);
+      setDownloadedIds(combinedIds);
+      setOfflineStorageBytes(meta.totalBytes + nativeBytes);
       setImportedTracks(imported);
       setPendingSyncCount(queue.length);
     } catch (err) {
@@ -584,6 +689,11 @@ function ApuMusicWorkspace() {
 
   useEffect(() => {
     void refreshOfflineVault();
+    if (hasNativeAndroidEngine()) {
+      void nativeRestoreGoogleAccount().then((acc) => {
+        if (acc) setNativeAccount(acc);
+      });
+    }
   }, [refreshOfflineVault]);
 
   // Parse deep-link query params (?track=..., ?jam=..., ?mood=...) on startup
@@ -673,13 +783,69 @@ function ApuMusicWorkspace() {
     }
   }, [currentTrack, isOnline, fetchLiveLyricsForTrack]);
 
-  // Load & Play Track (Routes cleanly between Web Audio Engine and YouTube IFrame Engine)
+  const shouldUseNativeMedia3 = useCallback(
+    (target: Track) =>
+      hasNativeAndroidEngine() &&
+      (target.source === 'youtube' || Boolean(target.localUri) || nativeDownloadedIds.has(target.id)),
+    [nativeDownloadedIds]
+  );
+
+  // Load & Play Track (Routes cleanly between Native Android Media3 ExoPlayer, Web Audio Engine, and YouTube IFrame Engine)
   const playTrackById = useCallback(
     async (trackId: string, startSec = 0, autoPlay = true, overrideTrack?: Track) => {
       const target = overrideTrack ?? trackMap.get(trackId);
       if (!target) return;
 
       const isYouTube = target.source === 'youtube' && Boolean(target.youtubeVideoId);
+
+      // 1. Native Android Media3 Foreground Service (True lock-screen & background audio, NewPipeExtractor, Offline & MediaStore!)
+      if (shouldUseNativeMedia3(target)) {
+        const isOfflineReady = nativeDownloadedIds.has(target.id) || Boolean(target.localUri);
+        if (effectiveOfflineMode && !isOfflineReady) {
+          showToast('Offline Mode is on — download this song first or disable Offline Mode.');
+          return;
+        }
+        const el = audioEngine.ensureAudioElement();
+        el.pause();
+        youtubeEngine.stop();
+        loadedTrackIdRef.current = null;
+        loadedYtTrackIdRef.current = null;
+
+        playSessionRef.current += 1;
+        loadedNativeTrackIdRef.current = target.id;
+        setCurrentTrackId(target.id);
+        setDuration(target.duration || 210);
+        setCurrentTime(startSec);
+        if (autoPlay) setIsPlaying(true);
+
+        try {
+          await nativeSetVolume(muted ? 0 : volume);
+          await nativeSetPlaybackSpeed(playbackSpeed);
+          await nativeSetSkipSilence(skipSilence);
+          await nativePlayTrack({
+            id: target.id,
+            videoId: target.youtubeVideoId,
+            localUri: target.localUri,
+            title: target.title,
+            artist: target.artist,
+            album: target.album,
+            coverUrl: target.coverUrl,
+            startPositionSec: startSec,
+            autoPlay,
+            quality: bitChordPrefs.audioQualityWifi,
+          });
+        } catch (err) {
+          console.error('Native Media3 playback error:', err);
+          setIsPlaying(false);
+          showToast('Could not start native audio playback — trying again.');
+        }
+        return;
+      }
+
+      if (hasNativeAndroidEngine()) {
+        void nativeStop();
+        loadedNativeTrackIdRef.current = null;
+      }
 
       if (isYouTube) {
         if (effectiveOfflineMode) {
@@ -763,7 +929,6 @@ function ApuMusicWorkspace() {
           setIsPlaying(false);
         }
 
-        // If hosting a live APU Jam room, broadcast track change
         if (
           !isRemoteJamSyncRef.current &&
           user &&
@@ -780,11 +945,15 @@ function ApuMusicWorkspace() {
     },
     [
       trackMap,
+      shouldUseNativeMedia3,
+      nativeDownloadedIds,
       effectiveOfflineMode,
       downloadedIds,
       resolveTrackBlobUrl,
       settings.replayGain,
       playbackSpeed,
+      skipSilence,
+      bitChordPrefs.audioQualityWifi,
       muted,
       volume,
       user,
@@ -794,6 +963,22 @@ function ApuMusicWorkspace() {
   );
 
   const handleTogglePlay = useCallback(async () => {
+    if (shouldUseNativeMedia3(currentTrack)) {
+      if (loadedNativeTrackIdRef.current !== currentTrack.id) {
+        await playTrackById(currentTrack.id, currentTime, true, currentTrack);
+        return;
+      }
+      if (isPlaying) {
+        await nativePause();
+        setIsPlaying(false);
+      } else {
+        await nativeSetVolume(muted ? 0 : volume);
+        await nativeResume();
+        setIsPlaying(true);
+      }
+      return;
+    }
+
     if (currentTrack.source === 'youtube' && currentTrack.youtubeVideoId) {
       if (loadedYtTrackIdRef.current !== currentTrack.id) {
         await playTrackById(currentTrack.id, currentTime, true, currentTrack);
@@ -846,7 +1031,7 @@ function ApuMusicWorkspace() {
         showToast('Audio playback blocked until interaction.');
       }
     }
-  }, [currentTrack, currentTime, isPlaying, muted, volume, playTrackById, user, activeJamRoom, showToast]);
+  }, [shouldUseNativeMedia3, currentTrack, currentTime, isPlaying, muted, volume, playTrackById, user, activeJamRoom, showToast]);
 
   const handleNext = useCallback(() => {
     const playableIds = effectiveOfflineMode
@@ -868,7 +1053,9 @@ function ApuMusicWorkspace() {
 
   const handlePrev = useCallback(() => {
     if (currentTime > 3) {
-      if (currentTrack.source === 'youtube') {
+      if (shouldUseNativeMedia3(currentTrack)) {
+        void nativeSeekTo(0);
+      } else if (currentTrack.source === 'youtube') {
         youtubeEngine.seekTo(0);
       } else {
         audioEngine.ensureAudioElement().currentTime = 0;
@@ -883,12 +1070,14 @@ function ApuMusicWorkspace() {
     const idx = playableIds.indexOf(currentTrackId);
     const prevIdx = (idx - 1 + playableIds.length) % playableIds.length;
     void playTrackById(playableIds[prevIdx], 0, true);
-  }, [currentTime, currentTrack.source, effectiveOfflineMode, queueIds, downloadedIds, trackMap, currentTrackId, playTrackById]);
+  }, [currentTime, shouldUseNativeMedia3, currentTrack, effectiveOfflineMode, queueIds, downloadedIds, trackMap, currentTrackId, playTrackById]);
 
   const handleSeek = useCallback(
     (sec: number) => {
       const clamped = Math.max(0, Math.min(duration, sec));
-      if (currentTrack.source === 'youtube') {
+      if (shouldUseNativeMedia3(currentTrack)) {
+        void nativeSeekTo(clamped);
+      } else if (currentTrack.source === 'youtube') {
         youtubeEngine.seekTo(clamped);
       } else {
         const el = audioEngine.ensureAudioElement();
@@ -901,10 +1090,10 @@ function ApuMusicWorkspace() {
         void updateJamPlayback(activeJamRoom.roomId, currentTrack.id, clamped, isPlaying);
       }
     },
-    [duration, currentTrack.id, currentTrack.source, user, activeJamRoom, isPlaying]
+    [duration, shouldUseNativeMedia3, currentTrack, user, activeJamRoom, isPlaying]
   );
 
-  // Keep latest callbacks in refs for stable YouTube engine subscriptions
+  // Keep latest callbacks in refs for stable YouTube & Native Media3 subscriptions
   const ytHandlersRef = useRef({
     stopAtTrackEnd,
     repeatMode,
@@ -912,6 +1101,7 @@ function ApuMusicWorkspace() {
     currentTrackId,
     playTrackById,
     handleNext,
+    handlePrev,
     showToast,
   });
   ytHandlersRef.current = {
@@ -921,12 +1111,50 @@ function ApuMusicWorkspace() {
     currentTrackId,
     playTrackById,
     handleNext,
+    handlePrev,
     showToast,
   };
 
-  // Pre-warm the YouTube IFrame engine on mount so the first tap plays synchronously inside Android Chrome's user gesture
+  // Subscribe to Native Android Media3 ExoPlayer events (lock screen controls, progress, track end, errors)
   useEffect(() => {
-    if (isOnline && !effectiveOfflineMode) {
+    if (!hasNativeAndroidEngine()) return;
+    return subscribeNativeEvents({
+      onPlaybackUpdate: (ev) => {
+        if (!loadedNativeTrackIdRef.current) return;
+        setIsPlaying(ev.isPlaying);
+        if (ev.durationSec > 1) setDuration(ev.durationSec);
+        if (ev.positionSec >= 0) setCurrentTime(ev.positionSec);
+      },
+      onTrackEnded: () => {
+        if (!loadedNativeTrackIdRef.current) return;
+        const h = ytHandlersRef.current;
+        if (h.stopAtTrackEnd) {
+          setStopAtTrackEnd(false);
+          setIsPlaying(false);
+          return;
+        }
+        if (h.repeatMode === 'one') {
+          void h.playTrackById(h.currentTrackId, 0, true);
+        } else {
+          h.handleNext();
+        }
+      },
+      onMediaNext: () => {
+        ytHandlersRef.current.handleNext();
+      },
+      onMediaPrev: () => {
+        ytHandlersRef.current.handlePrev();
+      },
+      onPlaybackError: (_trackId, message) => {
+        setIsPlaying(false);
+        ytHandlersRef.current.showToast(`Stream error: ${message}`);
+      },
+    });
+  }, []);
+
+  // Pre-warm the YouTube IFrame engine on web browsers only (Native Android APK uses Media3 ExoPlayer directly)
+  useEffect(() => {
+    if (isOnline && !effectiveOfflineMode && !hasNativeAndroidEngine()) {
       youtubeEngine.preload();
     }
   }, [isOnline, effectiveOfflineMode]);
@@ -1187,7 +1415,47 @@ function ApuMusicWorkspace() {
       if (!target) return;
 
       if (target.source === 'youtube') {
-        showToast('YouTube tracks stream online — Studio and imported audio files can be cached offline.');
+        if (!hasNativeAndroidEngine() || !target.youtubeVideoId) {
+          showToast('Install the APU Music Android APK to download YouTube Music tracks for offline playback.');
+          return;
+        }
+        if (nativeDownloadedIds.has(trackId)) {
+          await nativeDeleteDownload(trackId);
+          await refreshOfflineVault();
+          setSettings((prev) => ({
+            ...prev,
+            downloadedTrackIds: prev.downloadedTrackIds.filter((id) => id !== trackId),
+          }));
+          showToast(`Removed "${target.title}" from phone offline storage.`);
+          return;
+        }
+        setDownloadingIds((prev) => new Set(prev).add(trackId));
+        try {
+          await nativeDownloadTrack({
+            id: target.id,
+            videoId: target.youtubeVideoId,
+            title: target.title,
+            artist: target.artist,
+            album: target.album,
+            coverUrl: target.coverUrl,
+            durationSec: target.duration,
+            quality: bitChordPrefs.downloadQuality,
+          });
+          await refreshOfflineVault();
+          setSettings((prev) => ({
+            ...prev,
+            downloadedTrackIds: Array.from(new Set([...prev.downloadedTrackIds, trackId])),
+          }));
+          showToast(`Saved "${target.title}" to phone storage for offline playback.`);
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : 'Offline download failed.');
+        } finally {
+          setDownloadingIds((prev) => {
+            const next = new Set(prev);
+            next.delete(trackId);
+            return next;
+          });
+        }
         return;
       }
 
@@ -1225,7 +1493,7 @@ function ApuMusicWorkspace() {
         });
       }
     },
-    [trackMap, downloadedIds, refreshOfflineVault, showToast]
+    [trackMap, downloadedIds, nativeDownloadedIds, bitChordPrefs.downloadQuality, refreshOfflineVault, showToast]
   );
 
   const handleDownloadTracksBatch = useCallback(
@@ -1236,7 +1504,28 @@ function ApuMusicWorkspace() {
         const downloadableIds: string[] = [];
         for (const id of trackIds) {
           const t = trackMap.get(id);
-          if (!t || t.source === 'youtube' || downloadedIds.has(id)) continue;
+          if (!t || downloadedIds.has(id)) continue;
+          if (t.source === 'youtube') {
+            if (hasNativeAndroidEngine() && t.youtubeVideoId) {
+              try {
+                await nativeDownloadTrack({
+                  id: t.id,
+                  videoId: t.youtubeVideoId,
+                  title: t.title,
+                  artist: t.artist,
+                  album: t.album,
+                  coverUrl: t.coverUrl,
+                  durationSec: t.duration,
+                  quality: bitChordPrefs.downloadQuality,
+                });
+                downloadableIds.push(id);
+                added++;
+              } catch {
+                // skip failed item
+              }
+            }
+            continue;
+          }
           const blob = synthesizeTrackWav(t);
           await saveOfflineAudioBlob(id, blob);
           downloadableIds.push(id);
@@ -1256,11 +1545,15 @@ function ApuMusicWorkspace() {
         setIsBatchDownloading(false);
       }
     },
-    [trackMap, downloadedIds, refreshOfflineVault, showToast]
+    [trackMap, downloadedIds, bitChordPrefs.downloadQuality, refreshOfflineVault, showToast]
   );
 
   const handleClearOfflineVault = useCallback(async () => {
     for (const id of Array.from(downloadedIds)) {
+      if (nativeDownloadedIds.has(id)) {
+        await nativeDeleteDownload(id);
+        continue;
+      }
       const t = trackMap.get(id);
       if (t && !t.isLocalImport) {
         await removeOfflineAudioBlob(id);
@@ -1269,7 +1562,46 @@ function ApuMusicWorkspace() {
     await refreshOfflineVault();
     setSettings((prev) => ({ ...prev, downloadedTrackIds: [] }));
     showToast('Cleared cached offline tracks.');
-  }, [downloadedIds, trackMap, refreshOfflineVault, showToast]);
+  }, [downloadedIds, nativeDownloadedIds, trackMap, refreshOfflineVault, showToast]);
+
+  const handleScanPhoneMusic = useCallback(async () => {
+    if (!hasNativeAndroidEngine()) {
+      showToast('Phone storage scanning is available in the APU Music Android APK.');
+      return;
+    }
+    try {
+      const scanned = await nativeScanLocalMusic();
+      const mapped: Track[] = scanned.map((item, idx) => ({
+        id: item.id,
+        title: item.title,
+        artist: item.artist,
+        album: item.album,
+        duration: item.durationSec,
+        coverUrl: INITIAL_TRACKS[idx % INITIAL_TRACKS.length].coverUrl,
+        accentHex: '#fa2d48',
+        accentRgb: '250, 45, 72',
+        genre: 'Phone Music',
+        mood: 'Local Storage',
+        bpm: 100,
+        energy: 0.65,
+        formatLabel: item.mimeType.replace('audio/', '').toUpperCase(),
+        replayGainDb: 0,
+        lyrics: [],
+        source: 'local',
+        localUri: item.localUri,
+        isLocalImport: true,
+        sizeMb: Number((item.sizeBytes / (1024 * 1024)).toFixed(1)),
+      }));
+      setDeviceLocalTracks(mapped);
+      showToast(
+        mapped.length > 0
+          ? `Found ${mapped.length} songs on your phone storage.`
+          : 'No local audio files found in phone storage.'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Allow Audio permission to scan phone music.');
+    }
+  }, [showToast]);
 
   const handleImportLocalFiles = useCallback(
     async (files: FileList) => {
@@ -1365,7 +1697,7 @@ function ApuMusicWorkspace() {
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (u) => {
-      setUser(u);
+      setFirebaseUser(u);
       setAuthReady(true);
       if (u && navigator.onLine) {
         try {
@@ -1925,12 +2257,37 @@ function ApuMusicWorkspace() {
   }, []);
 
   const handleSignIn = async () => {
+    if (hasNativeAndroidEngine()) {
+      try {
+        const account = await nativeSignInGoogle();
+        if (account) {
+          setNativeAccount(account);
+          showToast(`Signed in as ${account.displayName} · YouTube Music connected.`);
+        } else {
+          showToast('Google Sign-In was cancelled.');
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Google Sign-In failed.');
+      }
+      return;
+    }
     try {
       await signInWithGoogle();
       showToast('Signed in — cloud synchronization active.');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Google Sign-In was cancelled.');
     }
+  };
+
+  const handleSignOut = async () => {
+    if (hasNativeAndroidEngine()) {
+      await nativeSignOutGoogle();
+      setNativeAccount(null);
+    }
+    if (firebaseUser) {
+      await signOutAccount().catch(() => {});
+    }
+    showToast('Signed out.');
   };
 
   const navItems: Array<{ id: ActiveTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
@@ -2138,20 +2495,43 @@ function ApuMusicWorkspace() {
             </button>
           </form>
 
-          {/* BitChord Top-Right Settings / Account Trigger */}
-          <button
-            type="button"
-            onClick={() => setActiveTab('settings')}
-            className={`min-h-[40px] min-w-[40px] rounded-full border flex items-center justify-center transition-colors shrink-0 ${
-              activeTab === 'settings'
-                ? 'border-[#fa2d48] bg-[#fa2d48] text-white'
-                : 'border-zinc-200/90 dark:border-white/10 bg-zinc-200/60 dark:bg-white/[0.07] text-zinc-700 dark:text-zinc-200 hover:border-[#fa2d48]/60'
-            }`}
-            aria-label="Open Settings"
-            title="Settings"
-          >
-            <Settings className="w-4 h-4" />
-          </button>
+          {/* BitChord Top-Right Account Avatar & Settings */}
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => (user ? setActiveTab('settings') : void handleSignIn())}
+              className="min-h-[40px] min-w-[40px] rounded-full border border-zinc-200/90 dark:border-white/10 bg-zinc-200/60 dark:bg-white/[0.07] hover:border-[#fa2d48]/60 flex items-center justify-center overflow-hidden transition-colors shrink-0"
+              aria-label={user ? `Account: ${user.displayName || user.email}` : 'Sign in with Google'}
+              title={user ? user.displayName || user.email || 'Account' : 'Sign in with Google'}
+            >
+              {user?.photoURL ? (
+                <img
+                  src={user.photoURL}
+                  alt={user.displayName || 'Account'}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <span className="text-xs font-display font-bold text-[#fa2d48]">
+                  {user ? (user.displayName || 'G').slice(0, 1).toUpperCase() : 'G'}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('settings')}
+              className={`min-h-[40px] min-w-[40px] rounded-full border flex items-center justify-center transition-colors shrink-0 ${
+                activeTab === 'settings'
+                  ? 'border-[#fa2d48] bg-[#fa2d48] text-white'
+                  : 'border-zinc-200/90 dark:border-white/10 bg-zinc-200/60 dark:bg-white/[0.07] text-zinc-700 dark:text-zinc-200 hover:border-[#fa2d48]/60'
+              }`}
+              aria-label="Open Settings"
+              title="Settings"
+            >
+              <Settings className="w-4 h-4" />
+            </button>
+          </div>
         </header>
 
         {/* Connectivity / Offline Mode Banner */}
@@ -2276,8 +2656,8 @@ function ApuMusicWorkspace() {
                 sleepTimerFadeOut: sleepFadeOut,
               }}
               listenBrainzToken={listenBrainzToken}
-              downloadedCount={downloadedIds.size + importedTracks.length}
-              importedCount={importedTracks.length}
+              downloadedCount={downloadedIds.size + importedTracks.length + deviceLocalTracks.length}
+              importedCount={importedTracks.length + deviceLocalTracks.length}
               sleepRemainingSec={sleepRemainingSec}
               onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
               onUpdatePrefs={handleUpdateBitChordPrefs}
@@ -2291,6 +2671,9 @@ function ApuMusicWorkspace() {
                 setActiveTab('library');
               }}
               onImportLocalFiles={handleImportLocalFiles}
+              onScanPhoneMusic={() => void handleScanPhoneMusic()}
+              onSignIn={() => void handleSignIn()}
+              onSignOut={() => void handleSignOut()}
               onExportBackup={handleExportBackup}
               onImportBackup={(jsonText) => {
                 const file = new File([jsonText], 'apu-music-backup.json', {
@@ -2751,7 +3134,7 @@ function ApuMusicWorkspace() {
               listenBrainzToken={listenBrainzToken}
               autoScrobbleEnabled={autoScrobbleEnabled}
               onSignIn={() => void handleSignIn()}
-              onSignOut={() => void signOutAccount().then(() => showToast('Signed out of Cloud Sync.'))}
+              onSignOut={() => void handleSignOut()}
               onToggleOfflineMode={(val) => setSettings((prev) => ({ ...prev, offlineMode: val }))}
               onPushCurrentDevice={handlePushCurrentDevice}
               onHandoffFromDevice={handleHandoffFromDevice}

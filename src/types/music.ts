@@ -89,6 +89,7 @@ export interface Track {
   synth?: SynthRecipe;
   source?: 'studio' | 'local' | 'youtube';
   youtubeVideoId?: string;
+  localUri?: string;
   explicit?: boolean;
   isLocalImport?: boolean;
   sizeMb: number;

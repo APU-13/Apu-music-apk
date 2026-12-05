@@ -4,11 +4,6 @@ on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
-    inputs:
-      api_base_url:
-        description: 'Live APU Music Backend URL (for YouTube Music search, Home & Lyrics)'
-        required: false
-        default: 'https://ais-pre-dudlcuwi2l72xooio2wlbr-468495435279.asia-northeast1.run.app'
 
 permissions:
   contents: write
@@ -35,9 +30,7 @@ jobs:
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
-      - name: Build web bundle for Android APK
-        env:
-          VITE_API_BASE_URL: ${{ github.event.inputs.api_base_url || vars.VITE_API_BASE_URL || 'https://ais-pre-dudlcuwi2l72xooio2wlbr-468495435279.asia-northeast1.run.app' }}
+      - name: Build web UI bundle
         run: npm run build
 
       - name: Initialize Capacitor Android project
@@ -65,73 +58,8 @@ jobs:
           fi
           node -e 'require("fs").writeFileSync("android/app/src/main/res/values/ic_launcher_background.xml", "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <color name=\"ic_launcher_background\">#000000</color>\n</resources>\n");'
 
-      - name: Configure Android WebView for instant unblocked audio & YouTube playback
-        run: |
-          node -e '
-            const fs = require("fs");
-            const path = require("path");
-
-            // 1. Patch AndroidManifest.xml with audio/network/wakelock permissions & hardware acceleration
-            const manifestPath = "android/app/src/main/AndroidManifest.xml";
-            let manifest = fs.readFileSync(manifestPath, "utf8");
-            const perms = [
-              "android.permission.INTERNET",
-              "android.permission.ACCESS_NETWORK_STATE",
-              "android.permission.WAKE_LOCK",
-              "android.permission.MODIFY_AUDIO_SETTINGS"
-            ];
-            for (const p of perms) {
-              if (!manifest.includes(p)) {
-                manifest = manifest.replace(
-                  "<application",
-                  `    <uses-permission android:name="${p}" />\n\n    <application`
-                );
-              }
-            }
-            if (!manifest.includes("android:usesCleartextTraffic")) {
-              manifest = manifest.replace(
-                "<application",
-                "<application android:usesCleartextTraffic=\"true\" android:hardwareAccelerated=\"true\""
-              );
-            }
-            fs.writeFileSync(manifestPath, manifest);
-
-            // 2. Patch MainActivity.java to disable WebView media autoplay block and enable DOM storage & mixed content
-            const mainActPath = "android/app/src/main/java/com/apumusic/app/MainActivity.java";
-            const javaSrc = `package com.apumusic.app;
-
-          import android.graphics.Color;
-          import android.os.Bundle;
-          import android.webkit.WebSettings;
-          import android.webkit.WebView;
-          import com.getcapacitor.BridgeActivity;
-
-          public class MainActivity extends BridgeActivity {
-              @Override
-              public void onCreate(Bundle savedInstanceState) {
-                  super.onCreate(savedInstanceState);
-                  getWindow().setStatusBarColor(Color.BLACK);
-                  getWindow().setNavigationBarColor(Color.BLACK);
-              }
-
-              @Override
-              public void onStart() {
-                  super.onStart();
-                  if (getBridge() != null && getBridge().getWebView() != null) {
-                      WebView webView = getBridge().getWebView();
-                      webView.setBackgroundColor(Color.BLACK);
-                      WebSettings settings = webView.getSettings();
-                      settings.setMediaPlaybackRequiresUserGesture(false);
-                      settings.setJavaScriptEnabled(true);
-                      settings.setDomStorageEnabled(true);
-                      settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-                  }
-              }
-          }
-          `;
-            fs.mkdirSync(path.dirname(mainActPath), { recursive: true });
-            fs.writeFileSync(mainActPath, javaSrc);
-          '
+      - name: Integrate APU Music Native Android Engine (Media3 + NewPipe + OkHttp + Google Login)
+        run: node scripts/patch-android-native.mjs
 
       - name: Compile & Sign Release APK
         run: |
@@ -139,13 +67,11 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
 
-          # Locate Android build-tools for zipalign & apksigner
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
           UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
           ALIGNED_APK="app/build/outputs/apk/release/app-release-aligned.apk"
           SIGNED_APK="../APU-Music.apk"
 
-          # Generate release signing keystore
           keytool -genkeypair -v \
             -keystore release-key.jks \
             -alias apumusic \
@@ -174,10 +100,14 @@ jobs:
       - name: Publish APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.${{ github.run_number }}
-          name: APU Music v1.0.${{ github.run_number }} (Android APK)
+          tag_name: v2.0.${{ github.run_number }}
+          name: APU Music v2.0.${{ github.run_number }} (Full Native Engine APK)
           body: |
-            Standalone signed Android APK for **APU Music (BitChord Edition)**.
-            Download **APU-Music.apk** below and install directly on your Android phone.
+            Standalone signed Android APK for **APU Music v2.0 (BitChord Native Engine)**.
+            - Direct On-Device YouTube Music Search, Home, Explore, Artist/Album & Synced Lyrics (no external server required)
+            - Native AndroidX Media3 (ExoPlayer) Foreground Service with lock-screen & background audio playback
+            - NewPipeExtractor high-bitrate audio streaming & real offline downloads to phone storage
+            - Native Google / YouTube Music Sign-In with personalized feeds
+            - Android Hardware Equalizer, Bass Boost, Skip Silence & Local Phone Music Scanner
           files: APU-Music.apk
           make_latest: true
