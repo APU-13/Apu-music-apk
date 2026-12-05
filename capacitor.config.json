@@ -1,0 +1,25 @@
+{
+  "appId": "com.apumusic.app",
+  "appName": "APU Music",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "server": {
+    "androidScheme": "https",
+    "cleartext": true,
+    "allowNavigation": [
+      "*.youtube.com",
+      "*.ytimg.com",
+      "*.googlevideo.com",
+      "*.googleusercontent.com",
+      "*.run.app",
+      "*.firebaseapp.com",
+      "*.googleapis.com"
+    ]
+  },
+  "android": {
+    "allowMixedContent": true,
+    "backgroundColor": "#000000",
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  }
+}

@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <script>
+      (function () {
+        try {
+          var desc = Object.getOwnPropertyDescriptor(window, 'fetch');
+          if (desc && desc.configurable && typeof desc.get === 'function' && !desc.set) {
+            Object.defineProperty(window, 'fetch', {
+              configurable: true,
+              enumerable: desc.enumerable,
+              get: desc.get,
+              set: function () {}
+            });
+          }
+        } catch (e) {}
+        function isExtensionFetchNoise(filename, message, stack) {
+          var f = String(filename || '');
+          var m = String(message || '');
+          var s = String(stack || '');
+          if (
+            f.indexOf('chrome-extension://') === 0 ||
+            f.indexOf('moz-extension://') === 0 ||
+            f.indexOf('safari-extension://') === 0 ||
+            s.indexOf('chrome-extension://') !== -1 ||
+            s.indexOf('moz-extension://') !== -1
+          ) {
+            return true;
+          }
+          if (m.indexOf('Cannot set property fetch of #<Window>') !== -1) {
+            return true;
+          }
+          return false;
+        }
+        window.addEventListener(
+          'error',
+          function (event) {
+            var stack = event && event.error && event.error.stack;
+            if (isExtensionFetchNoise(event && event.filename, event && event.message, stack)) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+        window.addEventListener(
+          'unhandledrejection',
+          function (event) {
+            var reason = event && event.reason;
+            var msg = reason && (reason.message || String(reason));
+            var stack = reason && reason.stack;
+            if (isExtensionFetchNoise('', msg, stack)) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+      })();
+    </script>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>APU Music — High-Resolution Liquid Glass Audio Player</title>
+    <meta name="description" content="High-resolution music player with Liquid Glass design, 15-band parametric EQ, synced lyrics, offline playback vault, AI mood playlists, voice control, and real-time cloud sync." />
+    <meta property="og:title" content="APU Music" />
+    <meta property="og:description" content="High-resolution music player with Liquid Glass design, 15-band parametric EQ, synced lyrics, offline playback vault, AI mood playlists, voice control, and real-time cloud sync." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#fa243c" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="APU Music" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
+  </head>
+  <body class="bg-[#f5f5f7] dark:bg-[#000000] text-[#1d1d1f] dark:text-[#f5f5f7] antialiased selection:bg-[#fa243c]/30">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

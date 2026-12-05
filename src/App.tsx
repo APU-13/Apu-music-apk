@@ -1,0 +1,3101 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  Clock,
+  Cloud,
+  CloudOff,
+  Compass,
+  Disc3,
+  Download,
+  Heart,
+  LayoutGrid,
+  Library,
+  ListMusic,
+  ListPlus,
+  Loader2,
+  MessageSquareQuote,
+  Mic,
+  Moon,
+  Pause,
+  Play,
+  Plus,
+  Radio,
+  Search,
+  Settings,
+  Share2,
+  SkipBack,
+  SkipForward,
+  Sliders,
+  Sun,
+  Volume2,
+  VolumeX,
+  Wand2,
+  WifiOff,
+  Sparkles,
+  Maximize2,
+  Trash2,
+  Youtube,
+} from 'lucide-react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { audioEngine } from './audio/audioEngine';
+import { youtubeEngine } from './audio/youtubeEngine';
+import { synthesizeTrackWav } from './audio/trackSynthesizer';
+import { EQ_PRESETS, INITIAL_TRACKS } from './data/catalog';
+import { auth, signInWithGoogle, signOutAccount } from './firebase';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
+import { usePWAInstall } from './hooks/usePWAInstall';
+import {
+  clearOfflineSyncItem,
+  deleteImportedTrack,
+  enqueueOfflineSync,
+  getImportedTracks,
+  getOfflineAudioBlob,
+  getOfflineSyncQueue,
+  listOfflineTrackMeta,
+  removeOfflineAudioBlob,
+  saveImportedTrack,
+  saveOfflineAudioBlob,
+} from './services/offlineVault';
+import {
+  createJamRoom,
+  deleteUserPlaylistFromCloud,
+  endJamRoom,
+  getOrCreateDeviceInfo,
+  loadUserPlaylistsFromCloud,
+  loadUserSyncProfile,
+  pushDeviceSession,
+  saveUserPlaylistToCloud,
+  saveUserSyncProfile,
+  sendJamMessage,
+  subscribeJamMessages,
+  subscribeJamRoom,
+  subscribeUserDevices,
+  updateJamPlayback,
+} from './services/cloudSync';
+import type {
+  ActiveTab,
+  AdaptiveEnvMode,
+  BitChordPreferences,
+  DeviceSession,
+  JamMessage,
+  JamRoom,
+  LyricLine,
+  LyricStyle,
+  ScrobbleEntry,
+  ThemeMode,
+  Track,
+  UserPlaylist,
+  UserSyncSettings,
+} from './types/music';
+import { BitChordExploreView } from './components/BitChordExploreView';
+import { BitChordHomeView } from './components/BitChordHomeView';
+import { BitChordHistoryView, BitChordReplayView } from './components/BitChordReplayView';
+import {
+  BitChordSearchView,
+  type BitChordSearchFilter,
+  type StructuredSearchData,
+} from './components/BitChordSearchView';
+import { BitChordSettingsView } from './components/BitChordSettingsView';
+import { EqualizerPanel } from './components/EqualizerPanel';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { JamRoomView } from './components/JamRoomView';
+import { MoodGeneratorView } from './components/MoodGeneratorView';
+import { NowPlayingView, type NowPlayingPanelMode } from './components/NowPlayingView';
+import { ShareModal } from './components/ShareModal';
+import { SleepTimerModal } from './components/SleepTimerModal';
+import { SyncAndDevicesView } from './components/SyncAndDevicesView';
+import { VoiceControlModal, type VoiceActionResult } from './components/VoiceControlModal';
+import { YouTubeStreamView, ytItemToTrack } from './components/YouTubeStreamView';
+import { apiUrl } from './utils/apiBase';
+
+const LOCAL_SETTINGS_KEY = 'apu_music_settings_v1';
+const LOCAL_PLAYLISTS_KEY = 'apu_music_playlists_v1';
+const LOCAL_YT_TRACKS_KEY = 'apu_music_yt_tracks_v1';
+const LOCAL_HISTORY_KEY = 'apu_music_history_v1';
+const LOCAL_BITCHORD_PREFS_KEY = 'apu_music_bitchord_v1';
+const LOCAL_LB_TOKEN_KEY = 'apu_music_lb_token_v1';
+const SPEED_CYCLE = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 0.5];
+
+function extractMainYtVideoId(input: string): string | null {
+  const trimmed = input.trim();
+  if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) return trimmed;
+  try {
+    const u = new URL(trimmed);
+    const v = u.searchParams.get('v');
+    if (v && /^[a-zA-Z0-9_-]{11}$/.test(v)) return v;
+    if (u.hostname.includes('youtu.be')) {
+      const seg = u.pathname.replace(/^\/+/, '').split('/')[0];
+      if (/^[a-zA-Z0-9_-]{11}$/.test(seg)) return seg;
+    }
+    const embedMatch = u.pathname.match(/\/(?:embed|shorts|live)\/([a-zA-Z0-9_-]{11})/);
+    if (embedMatch) return embedMatch[1];
+  } catch {
+    // Plain search query
+  }
+  return null;
+}
+
+const DEFAULT_SETTINGS: UserSyncSettings = {
+  theme: 'dark',
+  offlineMode: false,
+  eqPreset: 'Flat Reference',
+  eqGains: new Array(15).fill(0),
+  adaptiveEnv: 'off',
+  crossfadeSec: 3,
+  replayGain: true,
+  lyricStyle: 'flow',
+  downloadedTrackIds: [],
+  likedTrackIds: ['trk-glass-rain', 'trk-fjord-mist'],
+};
+
+function fmtTime(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec || 0));
+  return `${Math.floor(safe / 60)}:${String(safe % 60).padStart(2, '0')}`;
+}
+
+function loadLocalSettings(): UserSyncSettings {
+  try {
+    const raw = localStorage.getItem(LOCAL_SETTINGS_KEY);
+    if (!raw) return DEFAULT_SETTINGS;
+    const parsed = JSON.parse(raw);
+    return {
+      ...DEFAULT_SETTINGS,
+      ...parsed,
+      eqGains:
+        Array.isArray(parsed.eqGains) && parsed.eqGains.length === 15
+          ? parsed.eqGains
+          : DEFAULT_SETTINGS.eqGains,
+    };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
+function loadLocalPlaylists(): UserPlaylist[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_PLAYLISTS_KEY);
+    return raw ? (JSON.parse(raw) as UserPlaylist[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadLocalYouTubeTracks(): Track[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_YT_TRACKS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? (parsed as Track[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadLocalHistory(): ScrobbleEntry[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_HISTORY_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? (parsed as ScrobbleEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+const DEFAULT_BITCHORD_PREFS: BitChordPreferences = {
+  playbackSpeed: 1.0,
+  skipSilence: false,
+  automixBeta: false,
+  autoScrobbleEnabled: true,
+  scrobblePrimaryArtistOnly: false,
+  audioQualityWifi: 'lossless',
+  audioQualityCellular: 'high',
+  downloadQuality: 'lossless',
+  wifiOnlyDownloads: true,
+  autoplay: true,
+  playerTheme: 'default',
+  liquidGlass: true,
+  syncedLyricsEnabled: true,
+  hideLyricsPreview: false,
+  lyricsBlur: true,
+  showListenTogetherButton: true,
+  reduceAnimation: false,
+  hideTopPicks: false,
+  hideHomeMoods: false,
+  hideRecents: false,
+  preferMusicOnly: false,
+  sleepTimerFadeOut: true,
+};
+
+function loadBitChordPrefs(): BitChordPreferences {
+  try {
+    const raw = localStorage.getItem(LOCAL_BITCHORD_PREFS_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return {
+      ...DEFAULT_BITCHORD_PREFS,
+      ...parsed,
+      playbackSpeed:
+        typeof parsed.playbackSpeed === 'number' && parsed.playbackSpeed >= 0.5 && parsed.playbackSpeed <= 2
+          ? parsed.playbackSpeed
+          : 1.0,
+    };
+  } catch {
+    return DEFAULT_BITCHORD_PREFS;
+  }
+}
+
+function ApuMusicWorkspace() {
+  const isOnline = useOnlineStatus();
+  const { isInstallable, isInstalled, install } = usePWAInstall();
+  const deviceInfo = useMemo(() => getOrCreateDeviceInfo(), []);
+  const initialBitChordPrefs = useMemo(() => loadBitChordPrefs(), []);
+
+  // Auth & Cloud Sync state
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [devices, setDevices] = useState<DeviceSession[]>([]);
+  const [pendingSyncCount, setPendingSyncCount] = useState(0);
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
+  const [isSyncing, setIsSyncing] = useState(false);
+
+  // Settings & Library state
+  const [settings, setSettings] = useState<UserSyncSettings>(loadLocalSettings);
+  const [importedTracks, setImportedTracks] = useState<Track[]>([]);
+  const [youtubeTracks, setYoutubeTracks] = useState<Track[]>(loadLocalYouTubeTracks);
+  const [lyricsByTrackId, setLyricsByTrackId] = useState<
+    Record<string, { lyrics: LyricLine[]; source: string }>
+  >({});
+  const [isLoadingLyrics, setIsLoadingLyrics] = useState(false);
+  const [playlists, setPlaylists] = useState<UserPlaylist[]>(loadLocalPlaylists);
+  const [downloadedIds, setDownloadedIds] = useState<Set<string>>(new Set());
+  const [downloadingIds, setDownloadingIds] = useState<Set<string>>(new Set());
+  const [offlineStorageBytes, setOfflineStorageBytes] = useState(0);
+  const [isBatchDownloading, setIsBatchDownloading] = useState(false);
+
+  // BitChord Audiophile, Scrobbling, Preferences & Video Canvas state (stored locally)
+  const [bitChordPrefs, setBitChordPrefs] = useState<BitChordPreferences>(initialBitChordPrefs);
+  const [playbackSpeed, setPlaybackSpeed] = useState<number>(initialBitChordPrefs.playbackSpeed);
+  const [skipSilence, setSkipSilence] = useState<boolean>(initialBitChordPrefs.skipSilence);
+  const [automixBeta, setAutomixBeta] = useState<boolean>(initialBitChordPrefs.automixBeta);
+  const [showVideoCanvas, setShowVideoCanvas] = useState<boolean>(false);
+  const [ytStageRect, setYtStageRect] = useState<{
+    top: number;
+    left: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [scrobbleHistory, setScrobbleHistory] = useState<ScrobbleEntry[]>(loadLocalHistory);
+  const [listenBrainzToken, setListenBrainzToken] = useState<string>(() => {
+    try {
+      return localStorage.getItem(LOCAL_LB_TOKEN_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
+  const [autoScrobbleEnabled, setAutoScrobbleEnabled] = useState<boolean>(
+    initialBitChordPrefs.autoScrobbleEnabled
+  );
+
+  // Navigation & UI state
+  const [activeTab, setActiveTab] = useState<ActiveTab>('home');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchSourceFilter, setSearchSourceFilter] = useState<BitChordSearchFilter>('all');
+  const [mainSearchData, setMainSearchData] = useState<StructuredSearchData>({
+    topResult: null,
+    songs: [],
+    videos: [],
+    artists: [],
+    albums: [],
+  });
+  const [mainYtLoading, setMainYtLoading] = useState(false);
+  const [mainYtError, setMainYtError] = useState<string | null>(null);
+  const [youtubeQuerySeed, setYoutubeQuerySeed] = useState('');
+  const [libraryFilter, setLibraryFilter] = useState<'all' | 'offline' | 'liked' | 'playlists'>('all');
+  const [moodPromptSeed, setMoodPromptSeed] = useState('');
+  const [toast, setToast] = useState<string | null>(null);
+
+  // Modals & Fullscreen Now Playing
+  const [nowPlayingOpen, setNowPlayingOpen] = useState(false);
+  const [nowPlayingInitialPanel, setNowPlayingInitialPanel] = useState<NowPlayingPanelMode>('player');
+  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [sleepModalOpen, setSleepModalOpen] = useState(false);
+  const [shareTarget, setShareTarget] = useState<{
+    type: 'track' | 'playlist' | 'jam';
+    track?: Track;
+    playlist?: UserPlaylist;
+    jamCode?: string;
+    jamTitle?: string;
+  } | null>(null);
+
+  // Playback state
+  const allTracks = useMemo(() => {
+    const merged = [...INITIAL_TRACKS, ...importedTracks, ...youtubeTracks];
+    return merged.map((t) => {
+      const fetched = lyricsByTrackId[t.id];
+      return fetched ? { ...t, lyrics: fetched.lyrics, lyricsSource: fetched.source } : t;
+    });
+  }, [importedTracks, youtubeTracks, lyricsByTrackId]);
+
+  const trackMap = useMemo(() => new Map(allTracks.map((t) => [t.id, t])), [allTracks]);
+
+  const [queueIds, setQueueIds] = useState<string[]>(() => INITIAL_TRACKS.map((t) => t.id));
+  const [currentTrackId, setCurrentTrackId] = useState<string>(INITIAL_TRACKS[0].id);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(INITIAL_TRACKS[0].duration);
+  const [volume, setVolume] = useState(0.85);
+  const [muted, setMuted] = useState(false);
+  const [shuffle, setShuffle] = useState(false);
+  const [repeatMode, setRepeatMode] = useState<'off' | 'all' | 'one'>('all');
+
+  // Sleep Timer state
+  const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
+  const [stopAtTrackEnd, setStopAtTrackEnd] = useState(false);
+  const [sleepFadeOut, setSleepFadeOut] = useState(true);
+
+  // APU Jam state
+  const [activeJamId, setActiveJamId] = useState<string | null>(null);
+  const [activeJamRoom, setActiveJamRoom] = useState<JamRoom | null>(null);
+  const [jamMessages, setJamMessages] = useState<JamMessage[]>([]);
+
+  const blobUrlCacheRef = useRef<Map<string, string>>(new Map());
+  const loadedTrackIdRef = useRef<string | null>(null);
+  const loadedYtTrackIdRef = useRef<string | null>(null);
+  const playSessionRef = useRef<number>(0);
+  const scrobbledSessionRef = useRef<string | null>(null);
+  const attemptedLyricsRef = useRef<Set<string>>(new Set());
+  const isRemoteJamSyncRef = useRef(false);
+  const settingsSyncTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const currentTrack = trackMap.get(currentTrackId) ?? allTracks[0];
+  const effectiveOfflineMode = settings.offlineMode || !isOnline;
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  // Sync Tailwind dark mode + Apple Music Crimson accent CSS variables
+  useEffect(() => {
+    const root = document.documentElement;
+    if (settings.theme === 'dark') {
+      root.classList.add('dark');
+      root.style.setProperty('--apu-accent', '#fa243c');
+    } else {
+      root.classList.remove('dark');
+      root.style.setProperty('--apu-accent', '#fa233b');
+    }
+    root.style.setProperty('--apu-accent-rgb', '250, 36, 60');
+    localStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(settings));
+  }, [settings]);
+
+  // Unified Main Search (BitChord / Spotify style): live debounced YouTube Music query with official artists, albums, songs, and videos
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    const emptyData: StructuredSearchData = {
+      topResult: null,
+      songs: [],
+      videos: [],
+      artists: [],
+      albums: [],
+    };
+    if (trimmed.length < 2) {
+      setMainSearchData(emptyData);
+      setMainYtLoading(false);
+      setMainYtError(null);
+      return;
+    }
+    if (searchSourceFilter === 'library') {
+      setMainYtLoading(false);
+      return;
+    }
+    if (!isOnline || effectiveOfflineMode) {
+      setMainSearchData(emptyData);
+      setMainYtLoading(false);
+      setMainYtError(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    setMainYtLoading(true);
+    setMainYtError(null);
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const directId = extractMainYtVideoId(trimmed);
+        if (directId) {
+          const resp = await fetch(apiUrl(`/api/youtube/track/${encodeURIComponent(directId)}`), {
+            signal: controller.signal,
+          });
+          const data = await resp.json();
+          if (!resp.ok || !data.videoId) {
+            throw new Error(data.error || 'Could not load that YouTube track.');
+          }
+          const directTrack = ytItemToTrack(data);
+          setMainSearchData({
+            topResult: {
+              type: 'song',
+              title: data.title,
+              subtitle: `Song · ${data.artist}`,
+              thumbnail: data.thumbnail,
+              videoId: data.videoId,
+              artist: data.artist,
+              durationSec: data.durationSec,
+            },
+            songs: [directTrack],
+            videos: [],
+            artists: [],
+            albums: [],
+          });
+        } else {
+          const effectiveFilter =
+            searchSourceFilter === 'all' && bitChordPrefs.preferMusicOnly ? 'songs' : searchSourceFilter;
+          const resp = await fetch(
+            apiUrl(
+              `/api/youtube/search?q=${encodeURIComponent(trimmed)}&filter=${encodeURIComponent(effectiveFilter)}`
+            ),
+            { signal: controller.signal }
+          );
+          const data = await resp.json();
+          if (!resp.ok) {
+            throw new Error(data.error || 'YouTube Music search is currently unavailable.');
+          }
+          setMainSearchData({
+            topResult: data.topResult ?? null,
+            songs: Array.isArray(data.songs) ? data.songs.map(ytItemToTrack) : [],
+            videos: Array.isArray(data.videos) ? data.videos.map(ytItemToTrack) : [],
+            artists: Array.isArray(data.artists) ? data.artists : [],
+            albums: Array.isArray(data.albums) ? data.albums : [],
+          });
+        }
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') return;
+        setMainSearchData(emptyData);
+        setMainYtError(err instanceof Error ? err.message : 'Unable to reach YouTube Music search.');
+      } finally {
+        if (!controller.signal.aborted) {
+          setMainYtLoading(false);
+        }
+      }
+    }, 320);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [searchQuery, searchSourceFilter, isOnline, effectiveOfflineMode]);
+
+  useEffect(() => {
+    localStorage.setItem(LOCAL_PLAYLISTS_KEY, JSON.stringify(playlists));
+  }, [playlists]);
+
+  useEffect(() => {
+    localStorage.setItem(LOCAL_YT_TRACKS_KEY, JSON.stringify(youtubeTracks.slice(0, 120)));
+  }, [youtubeTracks]);
+
+  useEffect(() => {
+    localStorage.setItem(LOCAL_HISTORY_KEY, JSON.stringify(scrobbleHistory.slice(0, 100)));
+  }, [scrobbleHistory]);
+
+  useEffect(() => {
+    localStorage.setItem(
+      LOCAL_BITCHORD_PREFS_KEY,
+      JSON.stringify({
+        ...bitChordPrefs,
+        playbackSpeed,
+        skipSilence,
+        automixBeta,
+        autoScrobbleEnabled,
+        sleepTimerFadeOut: sleepFadeOut,
+      })
+    );
+  }, [bitChordPrefs, playbackSpeed, skipSilence, automixBeta, autoScrobbleEnabled, sleepFadeOut]);
+
+  // Apply Web Audio EQ, Adaptive Env, Volume, Playback Speed, Skip Silence, and ReplayGain
+  useEffect(() => {
+    audioEngine.setUserEqGains(settings.eqGains);
+    audioEngine.setAdaptiveMode(settings.adaptiveEnv);
+    audioEngine.setReplayGain(settings.replayGain, currentTrack.replayGainDb);
+  }, [settings.eqGains, settings.adaptiveEnv, settings.replayGain, currentTrack.replayGainDb]);
+
+  useEffect(() => {
+    const effectiveVol = muted ? 0 : volume;
+    audioEngine.setVolume(effectiveVol);
+    youtubeEngine.setVolume(effectiveVol);
+  }, [volume, muted]);
+
+  useEffect(() => {
+    audioEngine.setPlaybackRate(playbackSpeed);
+    youtubeEngine.setPlaybackRate(playbackSpeed);
+  }, [playbackSpeed]);
+
+  useEffect(() => {
+    audioEngine.setSkipSilence(skipSilence);
+  }, [skipSilence]);
+
+  // Keep persistent YouTube Motion Video Canvas aligned with Now Playing stage anchor
+  useEffect(() => {
+    if (!(nowPlayingOpen && showVideoCanvas && currentTrack.source === 'youtube')) {
+      setYtStageRect(null);
+      return;
+    }
+
+    const syncRect = () => {
+      const anchor = document.getElementById('apu-yt-stage-anchor');
+      if (!anchor) return;
+      const r = anchor.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        setYtStageRect({ top: r.top, left: r.left, width: r.width, height: r.height });
+      }
+    };
+
+    syncRect();
+    const raf = window.requestAnimationFrame(syncRect);
+    const anchorEl = document.getElementById('apu-yt-stage-anchor');
+    const ro = typeof ResizeObserver !== 'undefined' && anchorEl ? new ResizeObserver(syncRect) : null;
+    if (ro && anchorEl) ro.observe(anchorEl);
+    window.addEventListener('resize', syncRect);
+    window.addEventListener('scroll', syncRect, true);
+
+    return () => {
+      window.cancelAnimationFrame(raf);
+      ro?.disconnect();
+      window.removeEventListener('resize', syncRect);
+      window.removeEventListener('scroll', syncRect, true);
+    };
+  }, [nowPlayingOpen, showVideoCanvas, currentTrack.source, currentTrack.id]);
+
+  // Load Offline Vault metadata & imported tracks on startup
+  const refreshOfflineVault = useCallback(async () => {
+    try {
+      const [meta, imported, queue] = await Promise.all([
+        listOfflineTrackMeta(),
+        getImportedTracks(),
+        getOfflineSyncQueue(),
+      ]);
+      setDownloadedIds(new Set(meta.trackIds));
+      setOfflineStorageBytes(meta.totalBytes);
+      setImportedTracks(imported);
+      setPendingSyncCount(queue.length);
+    } catch (err) {
+      console.error('Offline vault read failed:', err);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshOfflineVault();
+  }, [refreshOfflineVault]);
+
+  // Parse deep-link query params (?track=..., ?jam=..., ?mood=...) on startup
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const trackParam = params.get('track');
+    const jamParam = params.get('jam');
+    const moodParam = params.get('mood');
+
+    if (trackParam && INITIAL_TRACKS.some((t) => t.id === trackParam)) {
+      setCurrentTrackId(trackParam);
+      setNowPlayingOpen(true);
+    }
+    if (jamParam) {
+      setActiveJamId(jamParam.toUpperCase());
+      setActiveTab('jam');
+    }
+    if (moodParam) {
+      setMoodPromptSeed(moodParam);
+      setActiveTab('mood');
+    }
+  }, []);
+
+  // Resolve playable audio URL for a track (IndexedDB offline vault first, else synthesize studio WAV)
+  const resolveTrackBlobUrl = useCallback(async (track: Track): Promise<string> => {
+    const cached = blobUrlCacheRef.current.get(track.id);
+    if (cached) return cached;
+
+    let blob = await getOfflineAudioBlob(track.id);
+    if (!blob) {
+      if (track.isLocalImport) {
+        throw new Error('Local imported audio file is missing from offline storage.');
+      }
+      blob = synthesizeTrackWav(track);
+    }
+    const url = URL.createObjectURL(blob);
+    blobUrlCacheRef.current.set(track.id, url);
+    return url;
+  }, []);
+
+  // Live LRCLIB Synchronized Lyrics Fetcher (BitChord Feature)
+  const fetchLiveLyricsForTrack = useCallback(
+    async (target: Track, manual = false) => {
+      if (!isOnline) {
+        if (manual) showToast('Connect to the internet to search LRCLIB live lyrics.');
+        return;
+      }
+      setIsLoadingLyrics(true);
+      try {
+        const params = new URLSearchParams({
+          title: target.title,
+          artist: target.artist,
+          duration: String(Math.round(target.duration || 0)),
+        });
+        const resp = await fetch(apiUrl(`/api/lyrics/lrclib?${params.toString()}`));
+        const data = await resp.json();
+        if (resp.ok && Array.isArray(data.lines) && data.lines.length > 0) {
+          setLyricsByTrackId((prev) => ({
+            ...prev,
+            [target.id]: {
+              lyrics: data.lines as LyricLine[],
+              source: typeof data.source === 'string' ? data.source : 'LRCLIB Synced',
+            },
+          }));
+          if (manual) showToast(`Loaded ${data.lines.length} live lyric lines from LRCLIB.`);
+        } else if (manual) {
+          showToast('No synced lyrics found on LRCLIB for this track.');
+        }
+      } catch {
+        if (manual) showToast('Unable to reach LRCLIB right now.');
+      } finally {
+        setIsLoadingLyrics(false);
+      }
+    },
+    [isOnline, showToast]
+  );
+
+  // Auto-fetch live LRCLIB lyrics when switching to a track without embedded lyrics
+  useEffect(() => {
+    if (
+      isOnline &&
+      currentTrack.lyrics.length === 0 &&
+      !attemptedLyricsRef.current.has(currentTrack.id)
+    ) {
+      attemptedLyricsRef.current.add(currentTrack.id);
+      void fetchLiveLyricsForTrack(currentTrack, false);
+    }
+  }, [currentTrack, isOnline, fetchLiveLyricsForTrack]);
+
+  // Load & Play Track (Routes cleanly between Web Audio Engine and YouTube IFrame Engine)
+  const playTrackById = useCallback(
+    async (trackId: string, startSec = 0, autoPlay = true, overrideTrack?: Track) => {
+      const target = overrideTrack ?? trackMap.get(trackId);
+      if (!target) return;
+
+      const isYouTube = target.source === 'youtube' && Boolean(target.youtubeVideoId);
+
+      if (isYouTube) {
+        if (effectiveOfflineMode) {
+          showToast('YouTube streams require an internet connection — disable Offline Mode first.');
+          return;
+        }
+        const el = audioEngine.ensureAudioElement();
+        el.pause();
+        loadedTrackIdRef.current = null;
+
+        playSessionRef.current += 1;
+        setCurrentTrackId(target.id);
+        setDuration(target.duration);
+        setCurrentTime(startSec);
+
+        try {
+          loadedYtTrackIdRef.current = target.id;
+          youtubeEngine.setVolume(muted ? 0 : volume);
+          youtubeEngine.setPlaybackRate(playbackSpeed);
+          const loadPromise = youtubeEngine.loadAndPlay(target.youtubeVideoId!, startSec, autoPlay);
+          if (autoPlay && youtubeEngine.isReady()) {
+            setIsPlaying(true);
+          } else if (!autoPlay) {
+            setIsPlaying(false);
+          }
+          await loadPromise;
+
+          if (
+            !isRemoteJamSyncRef.current &&
+            user &&
+            activeJamRoom &&
+            activeJamRoom.hostId === user.uid &&
+            activeJamRoom.status === 'active'
+          ) {
+            void updateJamPlayback(activeJamRoom.roomId, target.id, startSec, autoPlay);
+          }
+        } catch (err) {
+          console.error('YouTube playback error:', err);
+          setIsPlaying(false);
+          showToast('Could not start YouTube stream — try another result.');
+        }
+        return;
+      }
+
+      if (effectiveOfflineMode && !downloadedIds.has(trackId) && !target.isLocalImport) {
+        showToast('Offline Mode is on — download this track first or disable Offline Mode.');
+        return;
+      }
+
+      // Stop YouTube engine when playing Studio or Local audio
+      youtubeEngine.stop();
+      loadedYtTrackIdRef.current = null;
+      playSessionRef.current += 1;
+
+      setCurrentTrackId(trackId);
+      setDuration(target.duration);
+      const el = audioEngine.ensureAudioElement();
+      audioEngine.initGraph();
+
+      try {
+        if (loadedTrackIdRef.current !== trackId) {
+          const url = await resolveTrackBlobUrl(target);
+          el.src = url;
+          loadedTrackIdRef.current = trackId;
+        }
+        el.currentTime = Math.max(0, Math.min(Math.max(0, target.duration - 0.5), startSec));
+        setCurrentTime(el.currentTime);
+        audioEngine.setReplayGain(settings.replayGain, target.replayGainDb);
+        audioEngine.setPlaybackRate(playbackSpeed);
+        audioEngine.applyAutomixTempoRatio(1);
+        audioEngine.setFadeMultiplier(1);
+
+        if (autoPlay) {
+          el.muted = false;
+          await audioEngine.resumeContext();
+          await el.play();
+          await audioEngine.resumeContext();
+          setIsPlaying(true);
+        } else {
+          el.pause();
+          setIsPlaying(false);
+        }
+
+        // If hosting a live APU Jam room, broadcast track change
+        if (
+          !isRemoteJamSyncRef.current &&
+          user &&
+          activeJamRoom &&
+          activeJamRoom.hostId === user.uid &&
+          activeJamRoom.status === 'active'
+        ) {
+          void updateJamPlayback(activeJamRoom.roomId, trackId, startSec, autoPlay);
+        }
+      } catch (err) {
+        console.error('Playback error:', err);
+        showToast('Tap Play again to start audio output.');
+      }
+    },
+    [
+      trackMap,
+      effectiveOfflineMode,
+      downloadedIds,
+      resolveTrackBlobUrl,
+      settings.replayGain,
+      playbackSpeed,
+      muted,
+      volume,
+      user,
+      activeJamRoom,
+      showToast,
+    ]
+  );
+
+  const handleTogglePlay = useCallback(async () => {
+    if (currentTrack.source === 'youtube' && currentTrack.youtubeVideoId) {
+      if (loadedYtTrackIdRef.current !== currentTrack.id) {
+        await playTrackById(currentTrack.id, currentTime, true, currentTrack);
+        return;
+      }
+      if (isPlaying) {
+        youtubeEngine.pause();
+        setIsPlaying(false);
+        if (user && activeJamRoom && activeJamRoom.hostId === user.uid && activeJamRoom.status === 'active') {
+          void updateJamPlayback(activeJamRoom.roomId, currentTrack.id, currentTime, false);
+        }
+      } else {
+        youtubeEngine.setVolume(muted ? 0 : volume);
+        youtubeEngine.play();
+        setIsPlaying(true);
+        if (user && activeJamRoom && activeJamRoom.hostId === user.uid && activeJamRoom.status === 'active') {
+          void updateJamPlayback(activeJamRoom.roomId, currentTrack.id, currentTime, true);
+        }
+      }
+      return;
+    }
+
+    const el = audioEngine.ensureAudioElement();
+    audioEngine.initGraph();
+
+    if (loadedTrackIdRef.current !== currentTrack.id) {
+      await playTrackById(currentTrack.id, currentTime, true);
+      return;
+    }
+
+    if (isPlaying) {
+      el.pause();
+      setIsPlaying(false);
+      if (user && activeJamRoom && activeJamRoom.hostId === user.uid && activeJamRoom.status === 'active') {
+        void updateJamPlayback(activeJamRoom.roomId, currentTrack.id, el.currentTime, false);
+      }
+    } else {
+      try {
+        el.muted = false;
+        audioEngine.setFadeMultiplier(1);
+        await audioEngine.resumeContext();
+        await el.play();
+        await audioEngine.resumeContext();
+        setIsPlaying(true);
+        if (user && activeJamRoom && activeJamRoom.hostId === user.uid && activeJamRoom.status === 'active') {
+          void updateJamPlayback(activeJamRoom.roomId, currentTrack.id, el.currentTime, true);
+        }
+      } catch {
+        setIsPlaying(false);
+        showToast('Audio playback blocked until interaction.');
+      }
+    }
+  }, [currentTrack, currentTime, isPlaying, muted, volume, playTrackById, user, activeJamRoom, showToast]);
+
+  const handleNext = useCallback(() => {
+    const playableIds = effectiveOfflineMode
+      ? queueIds.filter((id) => downloadedIds.has(id) || trackMap.get(id)?.isLocalImport)
+      : queueIds;
+    if (playableIds.length === 0) return;
+
+    const currentIdx = playableIds.indexOf(currentTrackId);
+    let nextId: string;
+    if (shuffle && playableIds.length > 1) {
+      const others = playableIds.filter((id) => id !== currentTrackId);
+      nextId = others[Math.floor(Math.random() * others.length)];
+    } else {
+      const nextIdx = (currentIdx + 1) % playableIds.length;
+      nextId = playableIds[nextIdx];
+    }
+    void playTrackById(nextId, 0, true);
+  }, [effectiveOfflineMode, queueIds, downloadedIds, trackMap, currentTrackId, shuffle, playTrackById]);
+
+  const handlePrev = useCallback(() => {
+    if (currentTime > 3) {
+      if (currentTrack.source === 'youtube') {
+        youtubeEngine.seekTo(0);
+      } else {
+        audioEngine.ensureAudioElement().currentTime = 0;
+      }
+      setCurrentTime(0);
+      return;
+    }
+    const playableIds = effectiveOfflineMode
+      ? queueIds.filter((id) => downloadedIds.has(id) || trackMap.get(id)?.isLocalImport)
+      : queueIds;
+    if (playableIds.length === 0) return;
+    const idx = playableIds.indexOf(currentTrackId);
+    const prevIdx = (idx - 1 + playableIds.length) % playableIds.length;
+    void playTrackById(playableIds[prevIdx], 0, true);
+  }, [currentTime, currentTrack.source, effectiveOfflineMode, queueIds, downloadedIds, trackMap, currentTrackId, playTrackById]);
+
+  const handleSeek = useCallback(
+    (sec: number) => {
+      const clamped = Math.max(0, Math.min(duration, sec));
+      if (currentTrack.source === 'youtube') {
+        youtubeEngine.seekTo(clamped);
+      } else {
+        const el = audioEngine.ensureAudioElement();
+        if (loadedTrackIdRef.current === currentTrack.id) {
+          el.currentTime = clamped;
+        }
+      }
+      setCurrentTime(clamped);
+      if (user && activeJamRoom && activeJamRoom.hostId === user.uid && activeJamRoom.status === 'active') {
+        void updateJamPlayback(activeJamRoom.roomId, currentTrack.id, clamped, isPlaying);
+      }
+    },
+    [duration, currentTrack.id, currentTrack.source, user, activeJamRoom, isPlaying]
+  );
+
+  // Keep latest callbacks in refs for stable YouTube engine subscriptions
+  const ytHandlersRef = useRef({
+    stopAtTrackEnd,
+    repeatMode,
+    queueIds,
+    currentTrackId,
+    playTrackById,
+    handleNext,
+    showToast,
+  });
+  ytHandlersRef.current = {
+    stopAtTrackEnd,
+    repeatMode,
+    queueIds,
+    currentTrackId,
+    playTrackById,
+    handleNext,
+    showToast,
+  };
+
+  // Pre-warm the YouTube IFrame engine on mount so the first tap plays synchronously inside Android Chrome's user gesture
+  useEffect(() => {
+    if (isOnline && !effectiveOfflineMode) {
+      youtubeEngine.preload();
+    }
+  }, [isOnline, effectiveOfflineMode]);
+
+  const ytFallbackTriedRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const unsubState = youtubeEngine.subscribeState((ev) => {
+      if (!loadedYtTrackIdRef.current) return;
+      if (ev.state === 'playing') {
+        setIsPlaying(true);
+      } else if (ev.state === 'paused') {
+        setIsPlaying(false);
+      } else if (ev.state === 'blocked') {
+        setIsPlaying(false);
+        ytHandlersRef.current.showToast('Tap Play once more to start audio on mobile.');
+      } else if (ev.state === 'error') {
+        setIsPlaying(false);
+        const h = ytHandlersRef.current;
+        const activeId = loadedYtTrackIdRef.current;
+        const failedTrack = trackMap.get(activeId);
+        // Auto-recover if a label Art Track blocks iframe embedding (error 101 / 150)
+        if (
+          failedTrack &&
+          (ev.errorCode === 101 || ev.errorCode === 150 || ev.errorCode === 100) &&
+          !ytFallbackTriedRef.current.has(activeId)
+        ) {
+          ytFallbackTriedRef.current.add(activeId);
+          const q = `${failedTrack.title} ${failedTrack.artist} official video`;
+          void fetch(apiUrl(`/api/youtube/search?q=${encodeURIComponent(q)}&filter=videos`))
+            .then((r) => r.json())
+            .then((data) => {
+              const candidates = [
+                ...(Array.isArray(data.videos) ? data.videos : []),
+                ...(Array.isArray(data.songs) ? data.songs : []),
+              ];
+              const alt = candidates.find(
+                (c: { videoId?: string }) => c.videoId && c.videoId !== failedTrack.youtubeVideoId
+              );
+              if (alt?.videoId && loadedYtTrackIdRef.current === activeId) {
+                void youtubeEngine.loadAndPlay(alt.videoId, 0, true);
+              } else {
+                h.showToast('This stream is restricted — try another track.');
+              }
+            })
+            .catch(() => {
+              h.showToast('This YouTube stream cannot be played embedded — try another result.');
+            });
+          return;
+        }
+        h.showToast('This YouTube video cannot be played embedded — try another stream.');
+      } else if (ev.state === 'ended') {
+        const h = ytHandlersRef.current;
+        if (h.stopAtTrackEnd) {
+          setStopAtTrackEnd(false);
+          setIsPlaying(false);
+          h.showToast('Sleep timer paused playback at end of track.');
+          return;
+        }
+        if (h.repeatMode === 'one') {
+          void h.playTrackById(h.currentTrackId, 0, true);
+          return;
+        }
+        if (h.repeatMode === 'all' || h.queueIds.indexOf(h.currentTrackId) < h.queueIds.length - 1) {
+          h.handleNext();
+        } else {
+          setIsPlaying(false);
+        }
+      }
+    });
+
+    const unsubTime = youtubeEngine.subscribeTime((t, d) => {
+      if (!loadedYtTrackIdRef.current) return;
+      setCurrentTime(t);
+      if (d > 0) setDuration(d);
+    });
+
+    return () => {
+      unsubState();
+      unsubTime();
+    };
+  }, [trackMap]);
+
+  // Wire HTML5 audio timeupdate & ended events (plus Gapless Crossfade, AutoMix Beta tempo glide & End-of-Track Sleep Timer)
+  useEffect(() => {
+    const el = audioEngine.ensureAudioElement();
+
+    const onTimeUpdate = () => {
+      if (loadedYtTrackIdRef.current) return;
+      const t = el.currentTime || 0;
+      const d = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : currentTrack.duration;
+      setCurrentTime(t);
+      setDuration(d);
+
+      // Smooth Gapless Crossfade volume ramp + AutoMix DJ Beta BPM tempo glide near end of track
+      if (settings.crossfadeSec > 0 && d - t <= settings.crossfadeSec && d - t > 0) {
+        const remainingFrac = (d - t) / settings.crossfadeSec;
+        const ratio = Math.max(0.15, remainingFrac);
+        audioEngine.setFadeMultiplier(ratio);
+
+        if (automixBeta && currentTrack.bpm > 0) {
+          const idx = queueIds.indexOf(currentTrack.id);
+          const nextId = queueIds[(idx + 1) % Math.max(1, queueIds.length)];
+          const nextTrack = nextId ? trackMap.get(nextId) : undefined;
+          if (nextTrack && nextTrack.bpm > 0) {
+            const targetRatio = Math.max(0.88, Math.min(1.12, nextTrack.bpm / currentTrack.bpm));
+            const glideProgress = 1 - remainingFrac;
+            audioEngine.applyAutomixTempoRatio(1 + (targetRatio - 1) * glideProgress);
+          }
+        }
+      } else {
+        audioEngine.applyAutomixTempoRatio(1);
+        if (sleepRemainingSec === null || sleepRemainingSec > 10) {
+          audioEngine.setFadeMultiplier(1);
+        }
+      }
+    };
+
+    const onEnded = () => {
+      if (loadedYtTrackIdRef.current) return;
+      audioEngine.applyAutomixTempoRatio(1);
+      if (stopAtTrackEnd) {
+        setStopAtTrackEnd(false);
+        setIsPlaying(false);
+        showToast('Sleep timer paused playback at end of track.');
+        return;
+      }
+      if (repeatMode === 'one') {
+        void playTrackById(currentTrack.id, 0, true);
+        return;
+      }
+      if (repeatMode === 'all' || queueIds.indexOf(currentTrack.id) < queueIds.length - 1) {
+        handleNext();
+      } else {
+        setIsPlaying(false);
+      }
+    };
+
+    el.addEventListener('timeupdate', onTimeUpdate);
+    el.addEventListener('ended', onEnded);
+    return () => {
+      el.removeEventListener('timeupdate', onTimeUpdate);
+      el.removeEventListener('ended', onEnded);
+    };
+  }, [
+    currentTrack.duration,
+    currentTrack.id,
+    currentTrack.bpm,
+    settings.crossfadeSec,
+    automixBeta,
+    sleepRemainingSec,
+    stopAtTrackEnd,
+    repeatMode,
+    queueIds,
+    trackMap,
+    playTrackById,
+    handleNext,
+    showToast,
+  ]);
+
+  // Listening History & ListenBrainz Auto-Scrobbler (triggers once per play session after 25s or 45%)
+  useEffect(() => {
+    if (!isPlaying) return;
+    const threshold = Math.min(25, Math.max(8, duration * 0.45));
+    if (currentTime < threshold) return;
+
+    const sessionKey = `${currentTrack.id}-${playSessionRef.current}`;
+    if (scrobbledSessionRef.current === sessionKey) return;
+    scrobbledSessionRef.current = sessionKey;
+
+    const entryId = `scr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+    const sourceKind: 'studio' | 'local' | 'youtube' =
+      currentTrack.source === 'youtube'
+        ? 'youtube'
+        : currentTrack.isLocalImport
+        ? 'local'
+        : 'studio';
+
+    const newEntry: ScrobbleEntry = {
+      id: entryId,
+      trackId: currentTrack.id,
+      title: currentTrack.title,
+      artist: currentTrack.artist,
+      album: currentTrack.album,
+      coverUrl: currentTrack.coverUrl,
+      playedAt: Date.now(),
+      source: sourceKind,
+      scrobbledToListenBrainz: false,
+    };
+
+    setScrobbleHistory((prev) => [newEntry, ...prev].slice(0, 100));
+
+    if (autoScrobbleEnabled && listenBrainzToken && isOnline) {
+      void fetch(apiUrl('/api/scrobble/listenbrainz'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          token: listenBrainzToken,
+          artist: currentTrack.artist,
+          track: currentTrack.title,
+          album: currentTrack.album,
+        }),
+      })
+        .then((r) => {
+          if (r.ok) {
+            setScrobbleHistory((prev) =>
+              prev.map((item) =>
+                item.id === entryId ? { ...item, scrobbledToListenBrainz: true } : item
+              )
+            );
+          }
+        })
+        .catch(() => {
+          // Local history remains safely recorded even if remote scrobble is unreachable
+        });
+    }
+  }, [
+    isPlaying,
+    currentTime,
+    duration,
+    currentTrack,
+    autoScrobbleEnabled,
+    listenBrainzToken,
+    isOnline,
+  ]);
+
+  // Sleep Timer countdown interval with smooth 10-second audio fade-out across both engines
+  useEffect(() => {
+    if (sleepRemainingSec === null) return;
+    const id = window.setInterval(() => {
+      setSleepRemainingSec((prev) => {
+        if (prev === null) return null;
+        if (prev <= 1) {
+          audioEngine.ensureAudioElement().pause();
+          youtubeEngine.pause();
+          setIsPlaying(false);
+          audioEngine.setFadeMultiplier(1);
+          youtubeEngine.setVolume(muted ? 0 : volume);
+          showToast('Sleep timer completed — playback paused.');
+          return null;
+        }
+        const next = prev - 1;
+        if (sleepFadeOut && next <= 10) {
+          const mult = Math.max(0.05, next / 10);
+          audioEngine.setFadeMultiplier(mult);
+          youtubeEngine.setVolume((muted ? 0 : volume) * mult);
+        }
+        return next;
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [sleepRemainingSec, sleepFadeOut, muted, volume, showToast]);
+
+  // Offline Download & Cache Management
+  const handleToggleDownload = useCallback(
+    async (trackId: string) => {
+      const target = trackMap.get(trackId);
+      if (!target) return;
+
+      if (target.source === 'youtube') {
+        showToast('YouTube tracks stream online — Studio and imported audio files can be cached offline.');
+        return;
+      }
+
+      if (downloadedIds.has(trackId)) {
+        if (target.isLocalImport) {
+          await deleteImportedTrack(trackId);
+          showToast(`Removed imported track "${target.title}".`);
+        } else {
+          await removeOfflineAudioBlob(trackId);
+          showToast(`Removed "${target.title}" from offline vault.`);
+        }
+        await refreshOfflineVault();
+        setSettings((prev) => ({
+          ...prev,
+          downloadedTrackIds: prev.downloadedTrackIds.filter((id) => id !== trackId),
+        }));
+        return;
+      }
+
+      setDownloadingIds((prev) => new Set(prev).add(trackId));
+      try {
+        const wavBlob = synthesizeTrackWav(target);
+        await saveOfflineAudioBlob(trackId, wavBlob);
+        await refreshOfflineVault();
+        setSettings((prev) => ({
+          ...prev,
+          downloadedTrackIds: Array.from(new Set([...prev.downloadedTrackIds, trackId])),
+        }));
+        showToast(`Downloaded "${target.title}" for offline playback.`);
+      } finally {
+        setDownloadingIds((prev) => {
+          const next = new Set(prev);
+          next.delete(trackId);
+          return next;
+        });
+      }
+    },
+    [trackMap, downloadedIds, refreshOfflineVault, showToast]
+  );
+
+  const handleDownloadTracksBatch = useCallback(
+    async (trackIds: string[]) => {
+      setIsBatchDownloading(true);
+      try {
+        let added = 0;
+        const downloadableIds: string[] = [];
+        for (const id of trackIds) {
+          const t = trackMap.get(id);
+          if (!t || t.source === 'youtube' || downloadedIds.has(id)) continue;
+          const blob = synthesizeTrackWav(t);
+          await saveOfflineAudioBlob(id, blob);
+          downloadableIds.push(id);
+          added++;
+        }
+        await refreshOfflineVault();
+        setSettings((prev) => ({
+          ...prev,
+          downloadedTrackIds: Array.from(new Set([...prev.downloadedTrackIds, ...downloadableIds])),
+        }));
+        showToast(
+          added > 0
+            ? `Saved ${added} tracks to offline vault.`
+            : 'All offline-eligible tracks in this selection are already cached.'
+        );
+      } finally {
+        setIsBatchDownloading(false);
+      }
+    },
+    [trackMap, downloadedIds, refreshOfflineVault, showToast]
+  );
+
+  const handleClearOfflineVault = useCallback(async () => {
+    for (const id of Array.from(downloadedIds)) {
+      const t = trackMap.get(id);
+      if (t && !t.isLocalImport) {
+        await removeOfflineAudioBlob(id);
+      }
+    }
+    await refreshOfflineVault();
+    setSettings((prev) => ({ ...prev, downloadedTrackIds: [] }));
+    showToast('Cleared cached offline tracks.');
+  }, [downloadedIds, trackMap, refreshOfflineVault, showToast]);
+
+  const handleImportLocalFiles = useCallback(
+    async (files: FileList) => {
+      let count = 0;
+      for (const file of Array.from(files)) {
+        const cleanTitle = file.name.replace(/\.[^/.]+$/, '').slice(0, 80);
+        const id = `loc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+        // Probe audio duration quickly
+        const tempUrl = URL.createObjectURL(file);
+        const probedDuration = await new Promise<number>((resolve) => {
+          const a = new Audio();
+          a.preload = 'metadata';
+          a.onloadedmetadata = () => {
+            resolve(Number.isFinite(a.duration) && a.duration > 1 ? Math.round(a.duration) : 180);
+            URL.revokeObjectURL(tempUrl);
+          };
+          a.onerror = () => {
+            resolve(180);
+            URL.revokeObjectURL(tempUrl);
+          };
+          a.src = tempUrl;
+        });
+
+        const importedTrack: Track = {
+          id,
+          title: cleanTitle || 'Local Audio Track',
+          artist: 'Local Library',
+          album: 'Imported Offline',
+          duration: probedDuration,
+          coverUrl: INITIAL_TRACKS[count % INITIAL_TRACKS.length].coverUrl,
+          accentHex: '#fa243c',
+          accentRgb: '250, 36, 60',
+          genre: 'Local File',
+          mood: 'Personal Library',
+          bpm: 100,
+          energy: 0.6,
+          formatLabel: file.type ? file.type.replace('audio/', '').toUpperCase() : 'LOCAL AUDIO',
+          replayGainDb: 0,
+          sizeMb: Number((file.size / (1024 * 1024)).toFixed(1)),
+          lyrics: [],
+          isLocalImport: true,
+        };
+        await saveImportedTrack(importedTrack, file);
+        count++;
+      }
+      await refreshOfflineVault();
+      showToast(`Imported ${count} local audio file${count > 1 ? 's' : ''} into your offline vault.`);
+    },
+    [refreshOfflineVault, showToast]
+  );
+
+  // Firebase Auth & Cloud Sync Subscription
+  const flushOfflineSyncQueue = useCallback(
+    async (activeUser?: User | null) => {
+      const targetUser = activeUser ?? user;
+      if (!targetUser || !navigator.onLine) return;
+      setIsSyncing(true);
+      try {
+        const queued = await getOfflineSyncQueue();
+        for (const item of queued) {
+          if (item.type === 'settings') {
+            await saveUserSyncProfile(
+              targetUser.uid,
+              targetUser.displayName || 'APU Listener',
+              targetUser.photoURL || '',
+              item.payload as UserSyncSettings
+            );
+          } else if (item.type === 'playlist_save') {
+            await saveUserPlaylistToCloud(targetUser.uid, item.payload as UserPlaylist);
+          } else if (item.type === 'playlist_delete') {
+            await deleteUserPlaylistFromCloud(targetUser.uid, String(item.payload));
+          }
+          await clearOfflineSyncItem(item.id);
+        }
+        // Also ensure latest settings are synced
+        await saveUserSyncProfile(
+          targetUser.uid,
+          targetUser.displayName || 'APU Listener',
+          targetUser.photoURL || '',
+          settings
+        );
+        setLastSyncedAt(Date.now());
+        const remaining = await getOfflineSyncQueue();
+        setPendingSyncCount(remaining.length);
+      } catch (err) {
+        console.error('Sync flush notice:', err);
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [user, settings]
+  );
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (u) => {
+      setUser(u);
+      setAuthReady(true);
+      if (u && navigator.onLine) {
+        try {
+          const [remoteSettings, remotePlaylists] = await Promise.all([
+            loadUserSyncProfile(u.uid),
+            loadUserPlaylistsFromCloud(u.uid),
+          ]);
+          if (remoteSettings) {
+            setSettings((prev) => ({
+              ...prev,
+              ...remoteSettings,
+            }));
+          } else {
+            await saveUserSyncProfile(
+              u.uid,
+              u.displayName || 'APU Listener',
+              u.photoURL || '',
+              loadLocalSettings()
+            );
+          }
+          if (remotePlaylists.length > 0) {
+            setPlaylists(remotePlaylists);
+          }
+          setLastSyncedAt(Date.now());
+        } catch (err) {
+          console.error('Initial cloud hydrate warning:', err);
+        }
+      }
+    });
+    return unsub;
+  }, []);
+
+  // Auto-flush offline sync queue when reconnecting to the network
+  useEffect(() => {
+    if (isOnline && user && pendingSyncCount > 0) {
+      void flushOfflineSyncQueue(user);
+      showToast('Back online — synced queued offline changes to cloud.');
+    }
+  }, [isOnline, user, pendingSyncCount, flushOfflineSyncQueue, showToast]);
+
+  // Subscribe to user's devices when signed in for Seamless Device Switching
+  useEffect(() => {
+    if (!authReady || !user) {
+      setDevices([]);
+      return;
+    }
+    return subscribeUserDevices(user.uid, (devs) => setDevices(devs));
+  }, [authReady, user]);
+
+  // Debounced cloud sync whenever settings mutate (or queue offline if disconnected!)
+  useEffect(() => {
+    if (!authReady || !user) return;
+    if (settingsSyncTimerRef.current) window.clearTimeout(settingsSyncTimerRef.current);
+    settingsSyncTimerRef.current = window.setTimeout(async () => {
+      if (!navigator.onLine || settings.offlineMode) {
+        await enqueueOfflineSync({
+          id: 'settings-latest',
+          type: 'settings',
+          payload: settings,
+          createdAt: Date.now(),
+        });
+        const q = await getOfflineSyncQueue();
+        setPendingSyncCount(q.length);
+        return;
+      }
+      try {
+        await saveUserSyncProfile(
+          user.uid,
+          user.displayName || 'APU Listener',
+          user.photoURL || '',
+          settings
+        );
+        setLastSyncedAt(Date.now());
+      } catch (err) {
+        console.error('Debounced settings sync failed:', err);
+      }
+    }, 1500);
+
+    return () => {
+      if (settingsSyncTimerRef.current) window.clearTimeout(settingsSyncTimerRef.current);
+    };
+  }, [settings, authReady, user]);
+
+  // Subscribe to active APU Jam room & messages
+  useEffect(() => {
+    if (!authReady || !user || !activeJamId) {
+      setActiveJamRoom(null);
+      setJamMessages([]);
+      return;
+    }
+
+    const unsubRoom = subscribeJamRoom(
+      activeJamId,
+      (room) => {
+        setActiveJamRoom(room);
+        if (!room) {
+          showToast(`Jam room ${activeJamId} not found.`);
+          setActiveJamId(null);
+          return;
+        }
+        // If we are a guest listener (not host), mirror host track & playback state!
+        if (room.hostId !== user.uid && room.status === 'active') {
+          isRemoteJamSyncRef.current = true;
+          const drift = Math.abs(currentTime - room.positionSec);
+          if (room.currentTrackId !== currentTrackId || drift > 3.5) {
+            void playTrackById(room.currentTrackId, room.positionSec, room.isPlaying).finally(() => {
+              isRemoteJamSyncRef.current = false;
+            });
+          } else {
+            const el = audioEngine.ensureAudioElement();
+            if (room.isPlaying && el.paused) {
+              void el.play().then(() => setIsPlaying(true));
+            } else if (!room.isPlaying && !el.paused) {
+              el.pause();
+              setIsPlaying(false);
+            }
+            isRemoteJamSyncRef.current = false;
+          }
+        }
+      },
+      (err) => {
+        showToast(err.message || 'Could not join Jam room.');
+      }
+    );
+
+    const unsubMsgs = subscribeJamMessages(activeJamId, (msgs) => setJamMessages(msgs));
+
+    return () => {
+      unsubRoom();
+      unsubMsgs();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authReady, user, activeJamId]);
+
+  const handlePushCurrentDevice = useCallback(async () => {
+    if (!user) return;
+    await pushDeviceSession(user.uid, {
+      deviceId: deviceInfo.deviceId,
+      deviceName: deviceInfo.deviceName,
+      platform: deviceInfo.platform,
+      currentTrackId: currentTrack.id,
+      currentTrackTitle: currentTrack.title,
+      currentTrackArtist: currentTrack.artist,
+      positionSec: currentTime,
+      isPlaying,
+      isActive: true,
+    });
+    setLastSyncedAt(Date.now());
+    showToast('Pushed playback state to cloud for seamless handoff.');
+  }, [user, deviceInfo, currentTrack, currentTime, isPlaying, showToast]);
+
+  const handleHandoffFromDevice = useCallback(
+    (dev: DeviceSession) => {
+      void playTrackById(dev.currentTrackId, dev.positionSec, true);
+      showToast(`Continuing "${dev.currentTrackTitle}" at ${fmtTime(dev.positionSec)} from ${dev.deviceName}.`);
+    },
+    [playTrackById, showToast]
+  );
+
+  const handleSavePlaylist = useCallback(
+    async (playlist: UserPlaylist) => {
+      setPlaylists((prev) => [playlist, ...prev.filter((p) => p.id !== playlist.id)]);
+      if (user) {
+        if (!navigator.onLine || settings.offlineMode) {
+          await enqueueOfflineSync({
+            id: `pl-${playlist.id}`,
+            type: 'playlist_save',
+            payload: playlist,
+            createdAt: Date.now(),
+          });
+          const q = await getOfflineSyncQueue();
+          setPendingSyncCount(q.length);
+          showToast(`Saved "${playlist.name}" locally (queued for cloud sync).`);
+        } else {
+          await saveUserPlaylistToCloud(user.uid, playlist);
+          setLastSyncedAt(Date.now());
+          showToast(`Saved "${playlist.name}" to your library & cloud.`);
+        }
+      } else {
+        showToast(`Saved "${playlist.name}" to your library.`);
+      }
+    },
+    [user, settings.offlineMode, showToast]
+  );
+
+  const handleDeletePlaylist = useCallback(
+    async (playlistId: string) => {
+      setPlaylists((prev) => prev.filter((p) => p.id !== playlistId));
+      if (user) {
+        if (!navigator.onLine || settings.offlineMode) {
+          await enqueueOfflineSync({
+            id: `pl-del-${playlistId}`,
+            type: 'playlist_delete',
+            payload: playlistId,
+            createdAt: Date.now(),
+          });
+          const q = await getOfflineSyncQueue();
+          setPendingSyncCount(q.length);
+        } else {
+          await deleteUserPlaylistFromCloud(user.uid, playlistId);
+        }
+      }
+      showToast('Playlist removed.');
+    },
+    [user, settings.offlineMode, showToast]
+  );
+
+  const handleToggleLike = useCallback((trackId: string) => {
+    setSettings((prev) => {
+      const exists = prev.likedTrackIds.includes(trackId);
+      return {
+        ...prev,
+        likedTrackIds: exists
+          ? prev.likedTrackIds.filter((id) => id !== trackId)
+          : [...prev.likedTrackIds, trackId],
+      };
+    });
+  }, []);
+
+  const handleExecuteVoiceAction = useCallback(
+    (res: VoiceActionResult) => {
+      showToast(res.confirmation);
+      switch (res.action) {
+        case 'play':
+          if (!isPlaying) void handleTogglePlay();
+          setVoiceOpen(false);
+          break;
+        case 'pause':
+          if (isPlaying) void handleTogglePlay();
+          setVoiceOpen(false);
+          break;
+        case 'next':
+          handleNext();
+          setVoiceOpen(false);
+          break;
+        case 'previous':
+          handlePrev();
+          setVoiceOpen(false);
+          break;
+        case 'volume_up':
+          setMuted(false);
+          setVolume((v) => Math.min(1, Number((v + 0.15).toFixed(2))));
+          break;
+        case 'volume_down':
+          setVolume((v) => Math.max(0.05, Number((v - 0.15).toFixed(2))));
+          break;
+        case 'mute':
+          setMuted(true);
+          break;
+        case 'offline_on':
+          setSettings((prev) => ({ ...prev, offlineMode: true }));
+          setVoiceOpen(false);
+          break;
+        case 'offline_off':
+          setSettings((prev) => ({ ...prev, offlineMode: false }));
+          setVoiceOpen(false);
+          break;
+        case 'theme_dark':
+          setSettings((prev) => ({ ...prev, theme: 'dark' }));
+          setVoiceOpen(false);
+          break;
+        case 'theme_light':
+          setSettings((prev) => ({ ...prev, theme: 'light' }));
+          setVoiceOpen(false);
+          break;
+        case 'sleep_timer':
+          if (res.sleepMinutes > 0) {
+            setStopAtTrackEnd(false);
+            setSleepRemainingSec(res.sleepMinutes * 60);
+          }
+          setVoiceOpen(false);
+          break;
+        case 'open_eq':
+          setActiveTab('equalizer');
+          setVoiceOpen(false);
+          break;
+        case 'open_lyrics':
+          setNowPlayingInitialPanel('lyrics');
+          setNowPlayingOpen(true);
+          setVoiceOpen(false);
+          break;
+        case 'open_jam':
+          setActiveTab('jam');
+          setVoiceOpen(false);
+          break;
+        case 'open_youtube':
+          setActiveTab('youtube');
+          setVoiceOpen(false);
+          break;
+        case 'youtube_search': {
+          const ytQ = res.youtubeQuery || res.moodQuery;
+          if (ytQ) {
+            setYoutubeQuerySeed(ytQ);
+            setSearchQuery(ytQ);
+            setSearchSourceFilter('all');
+          }
+          setActiveTab('search');
+          setVoiceOpen(false);
+          break;
+        }
+        case 'generate_mood':
+          setMoodPromptSeed(res.moodQuery || '');
+          setActiveTab('mood');
+          setVoiceOpen(false);
+          break;
+        case 'play_track':
+          if (res.trackIds.length > 0) {
+            setQueueIds(res.trackIds);
+            void playTrackById(res.trackIds[0], 0, true);
+            setVoiceOpen(false);
+          }
+          break;
+        default:
+          if (res.trackIds.length > 0) {
+            const first = trackMap.get(res.trackIds[0]);
+            if (first) setSearchQuery(first.genre);
+            setActiveTab('search');
+            setVoiceOpen(false);
+          }
+          break;
+      }
+    },
+    [isPlaying, handleTogglePlay, handleNext, handlePrev, playTrackById, trackMap, showToast]
+  );
+
+  // Save ListenBrainz token strictly on-device
+  const handleSaveListenBrainzToken = useCallback(
+    (token: string) => {
+      setListenBrainzToken(token);
+      try {
+        if (token) {
+          localStorage.setItem(LOCAL_LB_TOKEN_KEY, token);
+          showToast('Saved ListenBrainz token on this device.');
+        } else {
+          localStorage.removeItem(LOCAL_LB_TOKEN_KEY);
+          showToast('Cleared ListenBrainz token.');
+        }
+      } catch {
+        showToast('Could not persist token in browser storage.');
+      }
+    },
+    [showToast]
+  );
+
+  // Full Library Backup & Restore (BitChord Feature — excludes sensitive tokens)
+  const handleExportBackup = useCallback(() => {
+    const backup = {
+      version: 1,
+      app: 'APU Music',
+      exportedAt: new Date().toISOString(),
+      settings,
+      playlists,
+      youtubeTracks,
+      scrobbleHistory,
+      playbackPrefs: {
+        playbackSpeed,
+        skipSilence,
+        automixBeta,
+        autoScrobbleEnabled,
+      },
+    };
+    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `apu-music-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast('Exported complete APU Music library backup.');
+  }, [settings, playlists, youtubeTracks, scrobbleHistory, playbackSpeed, skipSilence, automixBeta, autoScrobbleEnabled, showToast]);
+
+  const handleImportBackup = useCallback(
+    async (file: File) => {
+      try {
+        if (file.size > 5 * 1024 * 1024) {
+          showToast('Backup file exceeds 5 MB limit.');
+          return;
+        }
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        if (!parsed || typeof parsed !== 'object') {
+          throw new Error('Invalid backup JSON');
+        }
+        if (parsed.settings && typeof parsed.settings === 'object') {
+          setSettings((prev) => ({
+            ...prev,
+            ...parsed.settings,
+            eqGains:
+              Array.isArray(parsed.settings.eqGains) && parsed.settings.eqGains.length === 15
+                ? parsed.settings.eqGains.map((n: unknown) => Math.max(-12, Math.min(12, Number(n) || 0)))
+                : prev.eqGains,
+          }));
+        }
+        if (Array.isArray(parsed.playlists)) {
+          setPlaylists(parsed.playlists.slice(0, 100) as UserPlaylist[]);
+        }
+        if (Array.isArray(parsed.youtubeTracks)) {
+          const safeYt = (parsed.youtubeTracks as Track[]).filter(
+            (t) =>
+              t &&
+              typeof t.id === 'string' &&
+              typeof t.youtubeVideoId === 'string' &&
+              /^[a-zA-Z0-9_-]{11}$/.test(t.youtubeVideoId)
+          );
+          setYoutubeTracks(safeYt.slice(0, 120));
+        }
+        if (Array.isArray(parsed.scrobbleHistory)) {
+          setScrobbleHistory((parsed.scrobbleHistory as ScrobbleEntry[]).slice(0, 100));
+        }
+        if (parsed.playbackPrefs && typeof parsed.playbackPrefs === 'object') {
+          const sp = Number(parsed.playbackPrefs.playbackSpeed);
+          if (Number.isFinite(sp) && sp >= 0.5 && sp <= 2) setPlaybackSpeed(sp);
+          if (typeof parsed.playbackPrefs.skipSilence === 'boolean') setSkipSilence(parsed.playbackPrefs.skipSilence);
+          if (typeof parsed.playbackPrefs.automixBeta === 'boolean') setAutomixBeta(parsed.playbackPrefs.automixBeta);
+          if (typeof parsed.playbackPrefs.autoScrobbleEnabled === 'boolean') {
+            setAutoScrobbleEnabled(parsed.playbackPrefs.autoScrobbleEnabled);
+          }
+        }
+        showToast('Restored library, playlists, EQ, and history from backup.');
+      } catch {
+        showToast('Invalid backup file — please select a valid APU Music JSON backup.');
+      }
+    },
+    [showToast]
+  );
+
+  // Filtered tracks for Library Search
+  const visibleTracks = useMemo(() => {
+    return allTracks.filter((t) => {
+      if (effectiveOfflineMode && !downloadedIds.has(t.id) && !t.isLocalImport) return false;
+      if (searchQuery.trim()) {
+        const q = searchQuery.toLowerCase();
+        return (
+          t.title.toLowerCase().includes(q) ||
+          t.artist.toLowerCase().includes(q) ||
+          t.album.toLowerCase().includes(q) ||
+          t.genre.toLowerCase().includes(q) ||
+          t.mood.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [allTracks, effectiveOfflineMode, downloadedIds, searchQuery]);
+
+  const libraryTracks = useMemo(() => {
+    if (libraryFilter === 'offline') {
+      return allTracks.filter((t) => downloadedIds.has(t.id) || t.isLocalImport);
+    }
+    if (libraryFilter === 'liked') {
+      return allTracks.filter((t) => settings.likedTrackIds.includes(t.id));
+    }
+    return allTracks;
+  }, [allTracks, libraryFilter, downloadedIds, settings.likedTrackIds]);
+
+  // BitChord Player & Queue Helpers
+  const queueTracks = useMemo(
+    () => queueIds.map((id) => trackMap.get(id)).filter((t): t is Track => Boolean(t)),
+    [queueIds, trackMap]
+  );
+
+  const savedTrackIdSet = useMemo(
+    () => new Set(allTracks.map((t) => t.id)),
+    [allTracks]
+  );
+
+  const openNowPlaying = useCallback((panel: NowPlayingPanelMode = 'player') => {
+    setNowPlayingInitialPanel(panel);
+    setNowPlayingOpen(true);
+  }, []);
+
+  const mergeYouTubeTracks = useCallback((tracks: Track[]) => {
+    const ytOnly = tracks.filter((t) => t.source === 'youtube');
+    if (ytOnly.length === 0) return;
+    setYoutubeTracks((prev) => {
+      const byId = new Map(prev.map((t) => [t.id, t]));
+      ytOnly.forEach((t) => byId.set(t.id, t));
+      return Array.from(byId.values());
+    });
+  }, []);
+
+  const handlePlayFromSearch = useCallback(
+    (track: Track, queueList: Track[], openVideoCanvas = false) => {
+      const batch = queueList.length > 0 ? queueList : [track];
+      mergeYouTubeTracks(batch.some((t) => t.id === track.id) ? batch : [track, ...batch]);
+      const ids = Array.from(new Set([track.id, ...batch.map((t) => t.id)]));
+      setQueueIds(ids);
+      if (openVideoCanvas && track.source === 'youtube') {
+        setShowVideoCanvas(true);
+        openNowPlaying('player');
+      }
+      void playTrackById(track.id, 0, true, track);
+    },
+    [mergeYouTubeTracks, openNowPlaying, playTrackById]
+  );
+
+  const handlePlayNext = useCallback(
+    (track: Track) => {
+      mergeYouTubeTracks([track]);
+      setQueueIds((prev) => {
+        const filtered = prev.filter((id) => id !== track.id);
+        const currIdx = filtered.indexOf(currentTrackId);
+        if (currIdx === -1) return [track.id, ...filtered];
+        const next = [...filtered];
+        next.splice(currIdx + 1, 0, track.id);
+        return next;
+      });
+      showToast(`"${track.title}" will play next.`);
+    },
+    [mergeYouTubeTracks, currentTrackId, showToast]
+  );
+
+  const handleAddToQueue = useCallback(
+    (track: Track) => {
+      mergeYouTubeTracks([track]);
+      setQueueIds((prev) => (prev.includes(track.id) ? prev : [...prev, track.id]));
+      showToast(`Added "${track.title}" to Up Next queue.`);
+    },
+    [mergeYouTubeTracks, showToast]
+  );
+
+  const handleAddYouTubeToLibrary = useCallback(
+    (track: Track) => {
+      setYoutubeTracks((prev) => (prev.some((t) => t.id === track.id) ? prev : [track, ...prev]));
+      showToast(`Added "${track.title}" to your APU Music Library.`);
+    },
+    [showToast]
+  );
+
+  const handleOpenLyricsForTrack = useCallback(
+    (track: Track, queueList: Track[]) => {
+      if (track.id !== currentTrackId) {
+        handlePlayFromSearch(track, queueList, false);
+      }
+      openNowPlaying('lyrics');
+    },
+    [currentTrackId, handlePlayFromSearch, openNowPlaying]
+  );
+
+  const handleRemoveFromQueue = useCallback(
+    (trackId: string) => {
+      if (trackId === currentTrackId) return;
+      setQueueIds((prev) => prev.filter((id) => id !== trackId));
+    },
+    [currentTrackId]
+  );
+
+  const handleMoveQueueItem = useCallback((fromIdx: number, toIdx: number) => {
+    setQueueIds((prev) => {
+      if (fromIdx < 0 || toIdx < 0 || fromIdx >= prev.length || toIdx >= prev.length) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      return next;
+    });
+  }, []);
+
+  const handleSignIn = async () => {
+    try {
+      await signInWithGoogle();
+      showToast('Signed in — cloud synchronization active.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Google Sign-In was cancelled.');
+    }
+  };
+
+  const navItems: Array<{ id: ActiveTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+    { id: 'home', label: 'Home', icon: Compass },
+    { id: 'explore', label: 'Explore', icon: LayoutGrid },
+    { id: 'library', label: 'Library', icon: Library },
+    { id: 'search', label: 'Search', icon: Search },
+    { id: 'replay', label: 'Replay', icon: Disc3 },
+    { id: 'history', label: 'History', icon: Clock },
+    { id: 'equalizer', label: 'Equalizer', icon: Sliders },
+    { id: 'jam', label: 'Listen Together', icon: Radio },
+    { id: 'settings', label: 'Settings', icon: Settings },
+  ];
+
+  const handleUpdateBitChordPrefs = useCallback((patch: Partial<BitChordPreferences>) => {
+    setBitChordPrefs((prev) => ({ ...prev, ...patch }));
+    if (patch.playbackSpeed !== undefined) setPlaybackSpeed(patch.playbackSpeed);
+    if (patch.skipSilence !== undefined) setSkipSilence(patch.skipSilence);
+    if (patch.automixBeta !== undefined) setAutomixBeta(patch.automixBeta);
+    if (patch.autoScrobbleEnabled !== undefined) setAutoScrobbleEnabled(patch.autoScrobbleEnabled);
+    if (patch.sleepTimerFadeOut !== undefined) setSleepFadeOut(patch.sleepTimerFadeOut);
+  }, []);
+
+  const isCurrentLiked = settings.likedTrackIds.includes(currentTrack.id);
+  const isCurrentDownloaded = downloadedIds.has(currentTrack.id) || Boolean(currentTrack.isLocalImport);
+
+  return (
+    <div className="min-h-screen flex flex-col md:flex-row bg-[#f5f5f7] dark:bg-[#000000] text-[#1d1d1f] dark:text-[#f5f5f7] relative selection:bg-[#fa243c]/30">
+      {/* Subtle Apple Music Crimson Ambient Top Glow */}
+      <div
+        className="fixed inset-0 pointer-events-none transition-all duration-1000 opacity-45 dark:opacity-90"
+        style={{
+          background:
+            'radial-gradient(ellipse 65% 42% at 72% 0%, rgba(250, 36, 60, 0.13), transparent 72%)',
+        }}
+        aria-hidden="true"
+      />
+
+      {/* Desktop Left Sidebar (Apple Music / BitChord Glass Navigation) */}
+      <aside className="hidden md:flex md:w-64 lg:w-68 shrink-0 flex-col border-r border-zinc-200/80 dark:border-white/[0.08] bg-white/85 dark:bg-[#121214]/92 backdrop-blur-2xl z-20 sticky top-0 h-screen">
+        <div className="px-6 py-6 flex items-center justify-between">
+          <button
+            type="button"
+            onClick={() => setActiveTab('home')}
+            className="flex items-center gap-3 text-left"
+          >
+            <img
+              src="/pwa-192x192.png"
+              alt="APU Music"
+              className="w-9 h-9 rounded-xl shrink-0 shadow-sm object-cover"
+            />
+            <span className="font-display font-bold text-lg tracking-tight whitespace-nowrap">
+              APU Music
+            </span>
+          </button>
+        </div>
+
+        <nav className="flex-1 px-3 space-y-1 overflow-y-auto">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`w-full min-h-[44px] px-3.5 rounded-xl flex items-center gap-3 text-sm transition-colors whitespace-nowrap ${
+                  active
+                    ? 'bg-[#fa243c]/12 text-[#fa233b] dark:bg-[#fa243c]/20 dark:text-[#ff375f] font-semibold'
+                    : 'font-medium text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-white/[0.06]'
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+
+          {playlists.length > 0 && (
+            <div className="pt-6 px-3 space-y-2">
+              <p className="text-xs font-medium text-zinc-400 dark:text-zinc-500">Your Playlists</p>
+              {playlists.slice(0, 5).map((pl) => (
+                <button
+                  key={pl.id}
+                  type="button"
+                  onClick={() => {
+                    if (pl.trackIds.length > 0) {
+                      setQueueIds(pl.trackIds);
+                      void playTrackById(pl.trackIds[0], 0, true);
+                    }
+                  }}
+                  className="w-full py-1.5 text-left text-xs text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-white flex items-center gap-2 truncate"
+                >
+                  <ListMusic className="w-3.5 h-3.5 shrink-0 text-[#fa243c]" />
+                  <span className="truncate">{pl.name}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </nav>
+
+        {/* Sidebar Footer Controls: PWA Install, Theme, Offline Switch */}
+        <div className="p-4 border-t border-zinc-200/80 dark:border-white/[0.08] space-y-2.5 pb-28">
+          {!isInstalled && isInstallable && (
+            <button
+              type="button"
+              onClick={() => void install()}
+              className="w-full min-h-[40px] px-3.5 rounded-xl bg-[#fa243c]/12 text-[#fa233b] dark:bg-[#fa243c]/20 dark:text-[#ff375f] text-xs font-semibold flex items-center justify-center gap-2 hover:bg-[#fa243c]/25 transition-colors whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Install App
+            </button>
+          )}
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                setSettings((prev) => ({
+                  ...prev,
+                  theme: prev.theme === 'dark' ? 'light' : 'dark',
+                }))
+              }
+              className="flex-1 min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-white/10 text-xs font-medium flex items-center justify-center gap-1.5 hover:bg-zinc-100 dark:hover:bg-white/[0.06] whitespace-nowrap"
+            >
+              {settings.theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+              {settings.theme === 'dark' ? 'Light' : 'Dark'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setSettings((prev) => ({ ...prev, offlineMode: !prev.offlineMode }))
+              }
+              className={`flex-1 min-h-[40px] px-3 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
+                effectiveOfflineMode
+                  ? 'border-[#fa243c]/50 bg-[#fa243c]/15 text-[#fa233b] dark:text-[#ff375f]'
+                  : 'border-zinc-200 dark:border-white/10 hover:bg-zinc-100 dark:hover:bg-white/[0.06]'
+              }`}
+            >
+              {effectiveOfflineMode ? <WifiOff className="w-3.5 h-3.5" /> : <Cloud className="w-3.5 h-3.5" />}
+              {effectiveOfflineMode ? 'Offline' : 'Online'}
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Content Shell */}
+      <div className="flex-1 flex flex-col min-w-0 relative z-10">
+        {/* Clean Apple Music / BitChord Top Header (Search + Voice only — no Sleep or Cloud Sync clutter) */}
+        <header className="sticky top-0 z-30 liquid-glass border-b border-zinc-200/80 dark:border-white/[0.08] px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+          {/* Mobile Brand Mark */}
+          <button
+            type="button"
+            onClick={() => setActiveTab('home')}
+            className="flex md:hidden items-center gap-2 shrink-0"
+          >
+            <img
+              src="/pwa-192x192.png"
+              alt="APU Music"
+              className="w-8 h-8 rounded-xl shadow-sm object-cover"
+            />
+            <span className="font-display font-bold text-base tracking-tight whitespace-nowrap">
+              APU Music
+            </span>
+          </button>
+
+          {/* Unified BitChord Search & Voice Trigger */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              setActiveTab('search');
+            }}
+            className="flex-1 max-w-2xl flex items-center gap-2"
+          >
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={searchQuery}
+                onFocus={() => {
+                  if (activeTab !== 'search') setActiveTab('search');
+                }}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  if (e.target.value.trim().length > 0 && activeTab !== 'search') {
+                    setActiveTab('search');
+                  }
+                }}
+                placeholder="Search songs, artists, albums, or stream from YouTube..."
+                className="w-full h-10 pl-10 pr-9 rounded-xl border border-zinc-200/90 dark:border-white/10 bg-zinc-200/60 dark:bg-white/[0.07] text-sm focus:outline-none focus:border-[#fa243c] transition-colors"
+              />
+              {mainYtLoading && (
+                <Loader2 className="w-4 h-4 animate-spin text-[#fa243c] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setVoiceOpen(true)}
+              className="min-h-[40px] min-w-[40px] px-3 rounded-xl border border-zinc-200/90 dark:border-white/10 bg-zinc-200/60 dark:bg-white/[0.07] hover:border-[#fa2d48]/60 flex items-center justify-center gap-1.5 text-xs font-medium transition-colors shrink-0"
+              aria-label="Open voice control and search"
+            >
+              <Mic className="w-4 h-4 text-[#fa2d48]" />
+              <span className="hidden sm:inline whitespace-nowrap">Voice</span>
+            </button>
+          </form>
+
+          {/* BitChord Top-Right Settings / Account Trigger */}
+          <button
+            type="button"
+            onClick={() => setActiveTab('settings')}
+            className={`min-h-[40px] min-w-[40px] rounded-full border flex items-center justify-center transition-colors shrink-0 ${
+              activeTab === 'settings'
+                ? 'border-[#fa2d48] bg-[#fa2d48] text-white'
+                : 'border-zinc-200/90 dark:border-white/10 bg-zinc-200/60 dark:bg-white/[0.07] text-zinc-700 dark:text-zinc-200 hover:border-[#fa2d48]/60'
+            }`}
+            aria-label="Open Settings"
+            title="Settings"
+          >
+            <Settings className="w-4 h-4" />
+          </button>
+        </header>
+
+        {/* Connectivity / Offline Mode Banner */}
+        {effectiveOfflineMode && (
+          <div className="bg-[#fa243c]/12 border-b border-[#fa243c]/25 px-4 sm:px-8 py-2 flex items-center justify-between gap-4 text-xs">
+            <span className="font-medium text-[#fa233b] dark:text-[#ff6b81]">
+              {!isOnline
+                ? 'No internet connection — playing from your offline audio vault.'
+                : `Offline Listening Mode active · Showing ${downloadedIds.size + importedTracks.length} downloaded tracks.`}
+            </span>
+            {isOnline && (
+              <button
+                type="button"
+                onClick={() => setSettings((prev) => ({ ...prev, offlineMode: false }))}
+                className="font-semibold underline text-[#fa233b] dark:text-[#ff6b81] whitespace-nowrap shrink-0"
+              >
+                Go Online
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Scrollable Primary Viewport */}
+        <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 pb-48 md:pb-36 max-w-7xl w-full mx-auto">
+          {/* BITCHORD / APPLE MUSIC HOME TAB */}
+          {activeTab === 'home' && (
+            <BitChordHomeView
+              allTracks={allTracks}
+              trackMap={trackMap}
+              scrobbleHistory={scrobbleHistory}
+              likedTrackIds={settings.likedTrackIds}
+              downloadedIds={downloadedIds}
+              downloadingIds={downloadingIds}
+              savedTrackIds={savedTrackIdSet}
+              currentTrack={currentTrack}
+              isPlaying={isPlaying}
+              isOnline={isOnline}
+              effectiveOfflineMode={effectiveOfflineMode}
+              onPlayTrack={(track, list) => handlePlayFromSearch(track, list, false)}
+              onTogglePlay={() => void handleTogglePlay()}
+              onPlayNext={handlePlayNext}
+              onAddToLibrary={handleAddYouTubeToLibrary}
+              onToggleLike={handleToggleLike}
+              onToggleDownload={(id) => void handleToggleDownload(id)}
+              onOpenMoodMix={() => setActiveTab('mood')}
+              onOpenReplay={() => setActiveTab('replay')}
+              onDisableOfflineMode={() =>
+                setSettings((prev) => ({ ...prev, offlineMode: false }))
+              }
+              hideTopPicks={bitChordPrefs.hideTopPicks}
+              hideHomeMoods={bitChordPrefs.hideHomeMoods}
+              hideRecents={bitChordPrefs.hideRecents}
+            />
+          )}
+
+          {/* BITCHORD EXPLORE TAB (Moods, Moments & Genres) */}
+          {activeTab === 'explore' && (
+            <BitChordExploreView
+              currentTrackId={currentTrack.id}
+              isPlaying={isPlaying}
+              isOnline={isOnline}
+              effectiveOfflineMode={effectiveOfflineMode}
+              savedTrackIds={savedTrackIdSet}
+              onPlayTrack={(track, list) => handlePlayFromSearch(track, list, false)}
+              onTogglePlay={() => void handleTogglePlay()}
+              onPlayNext={handlePlayNext}
+              onAddToLibrary={handleAddYouTubeToLibrary}
+              onOpenMoodMix={() => setActiveTab('mood')}
+              onDisableOfflineMode={() =>
+                setSettings((prev) => ({ ...prev, offlineMode: false }))
+              }
+            />
+          )}
+
+          {/* BITCHORD REPLAY SCREEN */}
+          {activeTab === 'replay' && (
+            <BitChordReplayView
+              scrobbleHistory={scrobbleHistory}
+              trackMap={trackMap}
+              currentTrackId={currentTrack.id}
+              isPlaying={isPlaying}
+              onPlayTrack={(track, list) => handlePlayFromSearch(track, list, false)}
+              onTogglePlay={() => void handleTogglePlay()}
+              onBack={() => setActiveTab('home')}
+              onCopySummary={(summary) => {
+                void navigator.clipboard?.writeText(summary).catch(() => {});
+                showToast('Replay summary copied to clipboard.');
+              }}
+            />
+          )}
+
+          {/* BITCHORD LISTENING HISTORY SCREEN */}
+          {activeTab === 'history' && (
+            <BitChordHistoryView
+              scrobbleHistory={scrobbleHistory}
+              trackMap={trackMap}
+              savedTrackIds={savedTrackIdSet}
+              currentTrackId={currentTrack.id}
+              isPlaying={isPlaying}
+              onPlayTrack={(track, list) => handlePlayFromSearch(track, list, false)}
+              onTogglePlay={() => void handleTogglePlay()}
+              onAddToLibrary={handleAddYouTubeToLibrary}
+              onClearHistory={() => {
+                setScrobbleHistory([]);
+                showToast('Cleared local listening history.');
+              }}
+              onBack={() => setActiveTab('library')}
+            />
+          )}
+
+          {/* BITCHORD FULL SETTINGS HUB */}
+          {activeTab === 'settings' && (
+            <BitChordSettingsView
+              user={user}
+              settings={settings}
+              prefs={{
+                ...bitChordPrefs,
+                playbackSpeed,
+                skipSilence,
+                automixBeta,
+                autoScrobbleEnabled,
+                sleepTimerFadeOut: sleepFadeOut,
+              }}
+              listenBrainzToken={listenBrainzToken}
+              downloadedCount={downloadedIds.size + importedTracks.length}
+              importedCount={importedTracks.length}
+              sleepRemainingSec={sleepRemainingSec}
+              onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
+              onUpdatePrefs={handleUpdateBitChordPrefs}
+              onChangeListenBrainzToken={handleSaveListenBrainzToken}
+              onOpenEqualizer={() => setActiveTab('equalizer')}
+              onOpenCloudSync={() => setActiveTab('sync')}
+              onOpenJamRoom={() => setActiveTab('jam')}
+              onOpenSleepTimer={() => setSleepModalOpen(true)}
+              onOpenLibraryOffline={() => {
+                setLibraryFilter('offline');
+                setActiveTab('library');
+              }}
+              onImportLocalFiles={handleImportLocalFiles}
+              onExportBackup={handleExportBackup}
+              onImportBackup={(jsonText) => {
+                const file = new File([jsonText], 'apu-music-backup.json', {
+                  type: 'application/json',
+                });
+                void handleImportBackup(file);
+              }}
+              onClearHistory={() => {
+                setScrobbleHistory([]);
+                showToast('Cleared local listening history.');
+              }}
+              onNotify={showToast}
+            />
+          )}
+
+          {/* FULL BITCHORD / SPOTIFY SEARCH TAB (Official YouTube Music Artists, Albums, Songs, Videos & Library) */}
+          {activeTab === 'search' && (
+            <BitChordSearchView
+              query={searchQuery}
+              filter={searchSourceFilter}
+              searchData={mainSearchData}
+              ytLoading={mainYtLoading}
+              ytError={mainYtError}
+              libraryMatches={visibleTracks}
+              allLibraryTracks={allTracks}
+              savedTrackIds={savedTrackIdSet}
+              downloadedIds={downloadedIds}
+              likedTrackIds={settings.likedTrackIds}
+              currentTrackId={currentTrack.id}
+              isPlaying={isPlaying}
+              isOnline={isOnline}
+              offlineMode={effectiveOfflineMode}
+              onChangeQuery={setSearchQuery}
+              onChangeFilter={setSearchSourceFilter}
+              onPlayTrack={handlePlayFromSearch}
+              onTogglePlay={() => void handleTogglePlay()}
+              onPlayNext={handlePlayNext}
+              onAddToQueue={handleAddToQueue}
+              onAddToLibrary={handleAddYouTubeToLibrary}
+              onToggleLike={handleToggleLike}
+              onToggleDownload={(id) => void handleToggleDownload(id)}
+              onOpenLyrics={handleOpenLyricsForTrack}
+              onShareTrack={(t) => setShareTarget({ type: 'track', track: t })}
+              onOpenVoice={() => setVoiceOpen(true)}
+            />
+          )}
+
+          {/* LIBRARY & OFFLINE DOWNLOADS TAB */}
+          {activeTab === 'library' && (
+            <div className="space-y-6">
+              <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+                <div>
+                  <h2 className="text-2xl sm:text-3xl font-display font-bold tracking-tight">
+                    Library
+                  </h2>
+                  <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-1">
+                    {downloadedIds.size + importedTracks.length} offline · {settings.likedTrackIds.length} favorites · {playlists.length} playlists
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('history')}
+                    className="min-h-[38px] px-3.5 rounded-xl bg-zinc-200/75 dark:bg-[#1c1c1e] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    <Clock className="w-3.5 h-3.5 text-[#fa2d48]" />
+                    History
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('replay')}
+                    className="min-h-[38px] px-3.5 rounded-xl bg-zinc-200/75 dark:bg-[#1c1c1e] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    <Disc3 className="w-3.5 h-3.5 text-[#fa2d48]" />
+                    Replay
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('equalizer')}
+                    className="min-h-[38px] px-3.5 rounded-xl bg-zinc-200/75 dark:bg-[#1c1c1e] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    <Sliders className="w-3.5 h-3.5 text-[#fa2d48]" />
+                    Equalizer
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-4">
+
+                <div className="flex items-center gap-1 p-1 rounded-xl bg-zinc-200/75 dark:bg-[#1c1c1e] self-start sm:self-auto">
+                  {(
+                    [
+                      { id: 'all', label: 'All Tracks' },
+                      { id: 'offline', label: 'Offline Vault' },
+                      { id: 'liked', label: 'Favorites' },
+                      { id: 'playlists', label: 'Playlists' },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setLibraryFilter(tab.id)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                        libraryFilter === tab.id
+                          ? 'bg-white dark:bg-[#2c2c2e] text-zinc-950 dark:text-white shadow-sm'
+                          : 'text-zinc-600 dark:text-zinc-400'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {libraryFilter === 'playlists' ? (
+                playlists.length === 0 ? (
+                  <div className="rounded-3xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#1c1c1e] p-10 text-center space-y-4">
+                    <p className="font-display font-semibold">No saved playlists yet</p>
+                    <p className="text-sm text-zinc-500 dark:text-zinc-400">
+                      Create a personalized mix based on your mood and save it across all your devices.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('mood')}
+                      className="min-h-[44px] px-5 rounded-xl bg-[#fa243c] hover:bg-[#e61e35] text-white font-semibold text-sm transition-colors"
+                    >
+                      Open Mood Generator
+                    </button>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    {playlists.map((pl) => (
+                      <div
+                        key={pl.id}
+                        className="rounded-3xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#1c1c1e] p-5 flex flex-col justify-between gap-4"
+                      >
+                        <div>
+                          <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                            {pl.mood} · {pl.trackIds.length} tracks · EQ: {pl.recommendedEqPreset}
+                          </p>
+                          <h3 className="text-lg font-display font-bold mt-1">{pl.name}</h3>
+                          <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1 line-clamp-2">
+                            {pl.description}
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (pl.trackIds.length > 0) {
+                                setQueueIds(pl.trackIds);
+                                void playTrackById(pl.trackIds[0], 0, true);
+                              }
+                            }}
+                            className="min-h-[40px] px-4 rounded-xl bg-[#fa243c] hover:bg-[#e61e35] text-white font-semibold text-xs flex items-center gap-1.5 transition-colors"
+                          >
+                            <Play className="w-3.5 h-3.5 fill-current" />
+                            Play
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDownloadTracksBatch(pl.trackIds)}
+                            className="min-h-[40px] px-3.5 rounded-xl border border-zinc-200 dark:border-white/10 text-xs font-medium flex items-center gap-1.5 hover:border-[#fa243c]/60"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            Offline
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setShareTarget({ type: 'playlist', playlist: pl })}
+                            className="min-h-[40px] px-3.5 rounded-xl border border-zinc-200 dark:border-white/10 text-xs font-medium flex items-center gap-1.5 hover:border-[#fa243c]/60"
+                          >
+                            <Share2 className="w-3.5 h-3.5" />
+                            Share
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeletePlaylist(pl.id)}
+                            className="min-h-[40px] min-w-[40px] ml-auto flex items-center justify-center rounded-xl text-zinc-400 hover:text-red-500"
+                            aria-label={`Delete ${pl.name}`}
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )
+              ) : libraryTracks.length === 0 ? (
+                <div className="rounded-3xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#1c1c1e] p-10 text-center space-y-4">
+                  <p className="font-display font-semibold">
+                    {libraryFilter === 'offline'
+                      ? 'Your Offline Audio Vault is empty'
+                      : 'No favorite tracks saved yet'}
+                  </p>
+                  <p className="text-sm text-zinc-500 dark:text-zinc-400">
+                    {libraryFilter === 'offline'
+                      ? 'Download tracks to listen anywhere with zero internet connection.'
+                      : 'Tap the heart icon on any song to build your favorites collection.'}
+                  </p>
+                  {libraryFilter === 'offline' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleDownloadTracksBatch(INITIAL_TRACKS.slice(0, 6).map((t) => t.id))}
+                      className="min-h-[44px] px-5 rounded-xl bg-[#fa243c] hover:bg-[#e61e35] text-white font-semibold text-sm transition-colors"
+                    >
+                      Download Top 6 Tracks Offline
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="rounded-3xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
+                  {libraryTracks.map((t) => {
+                    const isDl = downloadedIds.has(t.id) || Boolean(t.isLocalImport);
+                    const liked = settings.likedTrackIds.includes(t.id);
+                    return (
+                      <div
+                        key={t.id}
+                        className="px-4 sm:px-6 py-3.5 flex items-center gap-4 hover:bg-zinc-50 dark:hover:bg-white/[0.03]"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setQueueIds(libraryTracks.map((x) => x.id));
+                            void playTrackById(t.id, 0, true);
+                          }}
+                          className="flex items-center gap-3.5 flex-1 min-w-0 text-left"
+                        >
+                          <img
+                            src={t.coverUrl}
+                            alt={t.title}
+                            referrerPolicy="no-referrer"
+                            className="w-11 h-11 rounded-xl object-cover shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <p className="font-medium text-sm truncate">{t.title}</p>
+                            <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
+                              {t.artist} · {t.formatLabel} · {t.sizeMb} MB
+                            </p>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handlePlayNext(t)}
+                          className="hidden sm:flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl text-zinc-400 hover:text-zinc-900 dark:hover:text-white"
+                          aria-label={`Play ${t.title} next`}
+                          title="Play Next"
+                        >
+                          <ListPlus className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleLike(t.id)}
+                          className={`min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl ${
+                            liked ? 'text-[#fa243c]' : 'text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
+                          }`}
+                          aria-label="Toggle favorite"
+                        >
+                          <Heart className={`w-4 h-4 ${liked ? 'fill-current' : ''}`} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleDownload(t.id)}
+                          className={`min-h-[38px] px-3 rounded-xl text-xs font-medium flex items-center gap-1.5 ${
+                            isDl
+                              ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                              : 'border border-zinc-200 dark:border-white/10'
+                          }`}
+                        >
+                          {isDl ? <Check className="w-3.5 h-3.5" /> : <Download className="w-3.5 h-3.5" />}
+                          {isDl ? 'Offline' : 'Save'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* MOOD GENERATOR TAB */}
+          {activeTab === 'mood' && (
+            <MoodGeneratorView
+              catalog={allTracks}
+              initialPrompt={moodPromptSeed}
+              onPlayPlaylist={(ids) => {
+                if (ids.length === 0) return;
+                setQueueIds(ids);
+                void playTrackById(ids[0], 0, true);
+              }}
+              onSavePlaylist={(pl) => void handleSavePlaylist(pl)}
+              onDownloadTracks={(ids) => void handleDownloadTracksBatch(ids)}
+              onApplyEqPreset={(name, gains) => {
+                setSettings((prev) => ({ ...prev, eqPreset: name, eqGains: [...gains] }));
+                showToast(`Applied ${name} 15-band EQ preset.`);
+              }}
+            />
+          )}
+
+          {/* APU JAM TAB */}
+          {activeTab === 'jam' && (
+            <JamRoomView
+              user={user}
+              activeRoom={activeJamRoom}
+              messages={jamMessages}
+              catalog={allTracks}
+              currentTrack={currentTrack}
+              onSignIn={() => void handleSignIn()}
+              onCreateRoom={async (title) => {
+                if (!user) return;
+                const roomId = await createJamRoom(
+                  user.uid,
+                  user.displayName || 'APU Host',
+                  title,
+                  currentTrack.id,
+                  currentTime,
+                  isPlaying
+                );
+                setActiveJamId(roomId);
+                showToast(`Live Jam Room ${roomId} started.`);
+              }}
+              onJoinRoom={(code) => {
+                setActiveJamId(code);
+              }}
+              onLeaveRoom={() => {
+                setActiveJamId(null);
+                setActiveJamRoom(null);
+              }}
+              onEndRoom={async () => {
+                if (!activeJamRoom) return;
+                await endJamRoom(activeJamRoom.roomId);
+                setActiveJamId(null);
+                setActiveJamRoom(null);
+                showToast('APU Jam session ended.');
+              }}
+              onSendMessage={async (text, trackId) => {
+                if (!user || !activeJamRoom) return;
+                await sendJamMessage(
+                  activeJamRoom.roomId,
+                  user.uid,
+                  user.displayName || 'Listener',
+                  text,
+                  trackId
+                );
+              }}
+              onHostSelectTrack={(trackId) => {
+                void playTrackById(trackId, 0, true);
+              }}
+              onShareRoom={(room) =>
+                setShareTarget({
+                  type: 'jam',
+                  jamCode: room.roomId,
+                  jamTitle: room.title,
+                })
+              }
+            />
+          )}
+
+          {/* YOUTUBE MUSIC STREAMING & PLAYLIST IMPORTER TAB */}
+          {activeTab === 'youtube' && (
+            <YouTubeStreamView
+              initialQuery={youtubeQuerySeed}
+              currentTrackId={currentTrack.id}
+              isPlaying={isPlaying}
+              isOnline={isOnline}
+              onPlayYouTubeTrack={(track, queueTracks) => {
+                const batch = queueTracks && queueTracks.length > 0 ? queueTracks : [track];
+                setYoutubeTracks((prev) => {
+                  const byId = new Map(prev.map((t) => [t.id, t]));
+                  batch.forEach((t) => byId.set(t.id, t));
+                  return Array.from(byId.values());
+                });
+                setQueueIds(batch.map((t) => t.id));
+                void playTrackById(track.id, 0, true, track);
+              }}
+              onAddYouTubeTrackToLibrary={(track) => {
+                setYoutubeTracks((prev) =>
+                  prev.some((t) => t.id === track.id) ? prev : [track, ...prev]
+                );
+                showToast(`Added "${track.title}" to your APU Music Library.`);
+              }}
+              onSaveImportedPlaylist={(playlist, tracks) => {
+                setYoutubeTracks((prev) => {
+                  const byId = new Map(prev.map((t) => [t.id, t]));
+                  tracks.forEach((t) => byId.set(t.id, t));
+                  return Array.from(byId.values());
+                });
+                void handleSavePlaylist(playlist);
+              }}
+            />
+          )}
+
+          {/* 15-BAND PARAMETRIC EQUALIZER TAB */}
+          {activeTab === 'equalizer' && (
+            <EqualizerPanel
+              gains={settings.eqGains}
+              activePreset={settings.eqPreset}
+              adaptiveEnv={settings.adaptiveEnv}
+              crossfadeSec={settings.crossfadeSec}
+              replayGain={settings.replayGain}
+              playbackSpeed={playbackSpeed}
+              skipSilence={skipSilence}
+              automixBeta={automixBeta}
+              isPlaying={isPlaying}
+              accentHex={currentTrack.accentHex}
+              onChangeBand={(idx, val) =>
+                setSettings((prev) => {
+                  const next = [...prev.eqGains];
+                  next[idx] = val;
+                  return { ...prev, eqPreset: 'Custom Curve', eqGains: next };
+                })
+              }
+              onSelectPreset={(name, gains) =>
+                setSettings((prev) => ({ ...prev, eqPreset: name, eqGains: [...gains] }))
+              }
+              onChangeAdaptiveEnv={(mode: AdaptiveEnvMode) =>
+                setSettings((prev) => ({ ...prev, adaptiveEnv: mode }))
+              }
+              onChangeCrossfade={(sec) =>
+                setSettings((prev) => ({ ...prev, crossfadeSec: sec }))
+              }
+              onToggleReplayGain={(enabled) =>
+                setSettings((prev) => ({ ...prev, replayGain: enabled }))
+              }
+              onChangePlaybackSpeed={(rate) => {
+                setPlaybackSpeed(rate);
+                showToast(`Playback speed set to ${rate}×`);
+              }}
+              onToggleSkipSilence={(enabled) => {
+                setSkipSilence(enabled);
+                showToast(enabled ? 'Skip Silence enabled.' : 'Skip Silence disabled.');
+              }}
+              onToggleAutomixBeta={(enabled) => {
+                setAutomixBeta(enabled);
+                showToast(enabled ? 'AutoMix DJ Transitions (Beta) enabled.' : 'AutoMix DJ disabled.');
+              }}
+            />
+          )}
+
+          {/* CLOUD SYNC, DEVICES, SCROBBLING & BACKUP TAB */}
+          {activeTab === 'sync' && (
+            <SyncAndDevicesView
+              user={user}
+              isOnline={isOnline}
+              offlineMode={settings.offlineMode}
+              currentDeviceId={deviceInfo.deviceId}
+              currentDeviceName={deviceInfo.deviceName}
+              devices={devices}
+              downloadedCount={downloadedIds.size + importedTracks.length}
+              offlineStorageBytes={offlineStorageBytes}
+              pendingSyncCount={pendingSyncCount}
+              lastSyncedAt={lastSyncedAt}
+              isSyncing={isSyncing}
+              isBatchDownloading={isBatchDownloading}
+              scrobbleHistory={scrobbleHistory}
+              listenBrainzToken={listenBrainzToken}
+              autoScrobbleEnabled={autoScrobbleEnabled}
+              onSignIn={() => void handleSignIn()}
+              onSignOut={() => void signOutAccount().then(() => showToast('Signed out of Cloud Sync.'))}
+              onToggleOfflineMode={(val) => setSettings((prev) => ({ ...prev, offlineMode: val }))}
+              onPushCurrentDevice={handlePushCurrentDevice}
+              onHandoffFromDevice={handleHandoffFromDevice}
+              onFlushOfflineSync={() => flushOfflineSyncQueue()}
+              onDownloadAllLibrary={() => handleDownloadTracksBatch(INITIAL_TRACKS.map((t) => t.id))}
+              onClearOfflineVault={handleClearOfflineVault}
+              onImportLocalFiles={handleImportLocalFiles}
+              onSaveListenBrainzToken={handleSaveListenBrainzToken}
+              onToggleAutoScrobble={setAutoScrobbleEnabled}
+              onExportBackup={handleExportBackup}
+              onImportBackup={handleImportBackup}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Floating BitChord / Apple Music Liquid Glass Mini Player */}
+      <div className="fixed bottom-[68px] md:bottom-3 left-2.5 right-2.5 md:left-[268px] md:right-4 z-40 rounded-2xl liquid-glass border border-zinc-200/80 dark:border-white/12 shadow-[0_12px_36px_rgba(0,0,0,0.18)] dark:shadow-[0_14px_44px_rgba(0,0,0,0.68)] overflow-hidden">
+        {/* Top 2px Real-Time Apple Music Crimson Progress Indicator */}
+        <div className="h-[2.5px] w-full bg-zinc-200/70 dark:bg-white/10">
+          <div
+            className="h-full bg-[#fa243c] transition-[width] duration-200 ease-linear"
+            style={{ width: `${Math.min(100, (currentTime / Math.max(1, duration)) * 100)}%` }}
+          />
+        </div>
+
+        <div className="px-3 sm:px-5 py-2.5 flex items-center justify-between gap-3 sm:gap-5">
+          {/* Active Track Summary (tap opens full-screen BitChord Now Playing) */}
+          <button
+            type="button"
+            onClick={() => openNowPlaying('player')}
+            className="flex items-center gap-3 min-w-0 flex-1 md:flex-none md:w-64 lg:w-72 text-left group"
+          >
+            <img
+              src={currentTrack.coverUrl}
+              alt={currentTrack.title}
+              referrerPolicy="no-referrer"
+              className="w-11 h-11 rounded-xl object-cover shrink-0 shadow-sm"
+            />
+            <div className="min-w-0">
+              <p className="font-display font-semibold text-sm truncate group-hover:text-[#fa243c] transition-colors">
+                {currentTrack.title}
+              </p>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
+                {currentTrack.artist}
+              </p>
+            </div>
+          </button>
+
+          {/* Center Transport & Scrubber */}
+          <div className="flex flex-col items-center gap-1 md:flex-1 md:max-w-lg">
+            <div className="flex items-center gap-1.5 sm:gap-3">
+              <button
+                type="button"
+                onClick={() => openNowPlaying('lyrics')}
+                className="flex md:hidden min-h-[38px] min-w-[38px] items-center justify-center rounded-full text-zinc-500 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-white/10 transition-colors"
+                aria-label="Open synced lyrics"
+              >
+                <MessageSquareQuote className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={handlePrev}
+                className="hidden sm:flex min-h-[38px] min-w-[38px] items-center justify-center rounded-full hover:bg-zinc-200/70 dark:hover:bg-white/10 transition-colors"
+                aria-label="Previous track"
+              >
+                <SkipBack className="w-4 h-4 fill-current" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleTogglePlay()}
+                className="w-10 h-10 rounded-full bg-[#fa243c] hover:bg-[#e61e35] flex items-center justify-center text-white shadow-md shadow-[#fa243c]/25 transition-transform active:scale-95"
+                aria-label={isPlaying ? 'Pause' : 'Play'}
+              >
+                {isPlaying ? (
+                  <Pause className="w-4 h-4 fill-current" />
+                ) : (
+                  <Play className="w-4 h-4 fill-current ml-0.5" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleNext}
+                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-full hover:bg-zinc-200/70 dark:hover:bg-white/10 transition-colors"
+                aria-label="Next track"
+              >
+                <SkipForward className="w-4 h-4 fill-current" />
+              </button>
+            </div>
+
+            <div className="hidden md:flex items-center gap-2.5 w-full">
+              <span className="text-[11px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400 w-9 text-right">
+                {fmtTime(currentTime)}
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={Math.max(1, duration)}
+                step={0.1}
+                value={Math.min(currentTime, duration || 1)}
+                onChange={(e) => handleSeek(Number(e.target.value))}
+                aria-label="Playback progress"
+                className="apu-range flex-1"
+              />
+              <span className="text-[11px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400 w-9">
+                -{fmtTime(Math.max(0, duration - currentTime))}
+              </span>
+            </div>
+          </div>
+
+          {/* Right BitChord Utility Controls: Like, Lyrics, Up Next Queue, Volume, Expand */}
+          <div className="hidden md:flex items-center justify-end gap-1 lg:w-72">
+            <button
+              type="button"
+              onClick={() => handleToggleLike(currentTrack.id)}
+              className={`min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl transition-colors ${
+                isCurrentLiked ? 'text-[#fa243c]' : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-white'
+              }`}
+              aria-label="Toggle favorite"
+            >
+              <Heart className={`w-4 h-4 ${isCurrentLiked ? 'fill-current' : ''}`} />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => openNowPlaying('lyrics')}
+              className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-zinc-500 hover:text-zinc-900 dark:hover:text-white transition-colors"
+              aria-label="Open synced lyrics"
+              title="Synced Lyrics"
+            >
+              <MessageSquareQuote className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => openNowPlaying('queue')}
+              className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-zinc-500 hover:text-zinc-900 dark:hover:text-white transition-colors"
+              aria-label="Open Up Next queue"
+              title="Up Next Queue"
+            >
+              <ListMusic className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setMuted((m) => !m)}
+              className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-zinc-500 hover:text-zinc-900 dark:hover:text-white transition-colors"
+              aria-label={muted ? 'Unmute' : 'Mute'}
+            >
+              {muted || volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+            </button>
+
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.02}
+              value={muted ? 0 : volume}
+              onChange={(e) => {
+                setMuted(false);
+                setVolume(Number(e.target.value));
+              }}
+              aria-label="Volume"
+              className="apu-range w-16 lg:w-20"
+            />
+
+            <button
+              type="button"
+              onClick={() => openNowPlaying('player')}
+              className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-zinc-500 hover:text-zinc-900 dark:hover:text-white transition-colors"
+              aria-label="Expand Now Playing"
+            >
+              <Maximize2 className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* BitChord Floating Liquid Glass Bottom Tab Bar (Mobile: Home, Explore, Library, Search) */}
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 liquid-glass border-t border-zinc-200/80 dark:border-white/10 grid grid-cols-4 items-center">
+        {(
+          [
+            { id: 'home', label: 'Home', icon: Compass },
+            { id: 'explore', label: 'Explore', icon: LayoutGrid },
+            { id: 'library', label: 'Library', icon: Library },
+            { id: 'search', label: 'Search', icon: Search },
+          ] as const
+        ).map((tab) => {
+          const Icon = tab.icon;
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setActiveTab(tab.id)}
+              className={`min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors ${
+                active ? 'text-[#fa2d48]' : 'text-zinc-500 dark:text-[#8e8e93]'
+              }`}
+            >
+              <Icon className="w-5 h-5" />
+              <span className="text-[10px] font-medium tracking-tight">{tab.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Persistent YouTube IFrame Host (kept inside viewport at 1% opacity so Android Chrome never suspends/blocks playback) */}
+      <div
+        id="apu-yt-host"
+        className={
+          nowPlayingOpen && showVideoCanvas && currentTrack.source === 'youtube' && ytStageRect
+            ? 'fixed z-[55] rounded-3xl overflow-hidden bg-black shadow-2xl opacity-100 pointer-events-auto'
+            : 'fixed bottom-2 right-2 w-[200px] h-[112px] opacity-[0.01] pointer-events-none z-0 overflow-hidden'
+        }
+        style={
+          nowPlayingOpen && showVideoCanvas && currentTrack.source === 'youtube' && ytStageRect
+            ? {
+                top: ytStageRect.top,
+                left: ytStageRect.left,
+                width: ytStageRect.width,
+                height: ytStageRect.height,
+              }
+            : undefined
+        }
+      >
+        <div id="apu-yt-player-slot" className="w-full h-full" />
+      </div>
+
+      {/* Full-Screen BitChord / Apple Music Now Playing, Synced Lyrics & Up Next Queue */}
+      <NowPlayingView
+        isOpen={nowPlayingOpen}
+        initialPanel={nowPlayingInitialPanel}
+        onClose={() => setNowPlayingOpen(false)}
+        track={currentTrack}
+        queueTracks={queueTracks}
+        scrobbleHistory={scrobbleHistory}
+        isPlaying={isPlaying}
+        currentTime={currentTime}
+        duration={duration}
+        volume={volume}
+        muted={muted}
+        isLiked={isCurrentLiked}
+        isDownloaded={isCurrentDownloaded}
+        isDownloading={downloadingIds.has(currentTrack.id)}
+        shuffle={shuffle}
+        repeatMode={repeatMode}
+        lyricStyle={settings.lyricStyle}
+        playbackSpeed={playbackSpeed}
+        showVideoCanvas={showVideoCanvas}
+        isLoadingLyrics={isLoadingLyrics}
+        sleepRemainingSec={sleepRemainingSec}
+        onTogglePlay={() => void handleTogglePlay()}
+        onNext={handleNext}
+        onPrev={handlePrev}
+        onSeek={handleSeek}
+        onChangeVolume={(v) => {
+          setMuted(false);
+          setVolume(v);
+        }}
+        onToggleMute={() => setMuted((m) => !m)}
+        onToggleLike={() => handleToggleLike(currentTrack.id)}
+        onToggleDownload={() => void handleToggleDownload(currentTrack.id)}
+        onToggleShuffle={() => setShuffle((s) => !s)}
+        onCycleRepeat={() =>
+          setRepeatMode((r) => (r === 'off' ? 'all' : r === 'all' ? 'one' : 'off'))
+        }
+        onChangeLyricStyle={(style: LyricStyle) =>
+          setSettings((prev) => ({ ...prev, lyricStyle: style }))
+        }
+        onCycleSpeed={() => {
+          const idx = SPEED_CYCLE.findIndex((r) => Math.abs(r - playbackSpeed) < 0.01);
+          const next = SPEED_CYCLE[(idx + 1) % SPEED_CYCLE.length];
+          setPlaybackSpeed(next);
+          showToast(`Playback speed: ${next}×`);
+        }}
+        onToggleVideoCanvas={() => setShowVideoCanvas((v) => !v)}
+        onFetchLiveLyrics={() => void fetchLiveLyricsForTrack(currentTrack, true)}
+        onPlayFromQueue={(id) => void playTrackById(id, 0, true)}
+        onRemoveFromQueue={handleRemoveFromQueue}
+        onMoveQueueItem={handleMoveQueueItem}
+        onOpenSleepTimer={() => setSleepModalOpen(true)}
+        onOpenEq={() => setActiveTab('equalizer')}
+        onOpenShare={() => setShareTarget({ type: 'track', track: currentTrack })}
+        onOpenVoice={() => setVoiceOpen(true)}
+      />
+
+      {/* Voice Control & Natural Language Search Modal */}
+      <VoiceControlModal
+        isOpen={voiceOpen}
+        onClose={() => setVoiceOpen(false)}
+        catalog={allTracks}
+        onExecuteAction={handleExecuteVoiceAction}
+      />
+
+      {/* Sleep Timer Modal */}
+      <SleepTimerModal
+        isOpen={sleepModalOpen}
+        onClose={() => setSleepModalOpen(false)}
+        remainingSec={sleepRemainingSec}
+        stopAtTrackEnd={stopAtTrackEnd}
+        fadeOutEnabled={sleepFadeOut}
+        onSetMinutes={(mins) => {
+          setStopAtTrackEnd(false);
+          setSleepRemainingSec(mins * 60);
+          showToast(`Sleep timer set for ${mins} minutes.`);
+        }}
+        onSetEndOfTrack={() => {
+          setSleepRemainingSec(null);
+          setStopAtTrackEnd(true);
+          showToast('Playback will pause after this track finishes.');
+        }}
+        onCancelTimer={() => {
+          setSleepRemainingSec(null);
+          setStopAtTrackEnd(false);
+          audioEngine.setFadeMultiplier(1);
+          youtubeEngine.setVolume(muted ? 0 : volume);
+          showToast('Sleep timer cancelled.');
+        }}
+        onToggleFadeOut={setSleepFadeOut}
+      />
+
+      {/* Social Media & Deep Link Share Modal */}
+      <ShareModal target={shareTarget} onClose={() => setShareTarget(null)} />
+
+      {/* Subtle Toast Notification */}
+      {toast && (
+        <div
+          role="status"
+          className="fixed top-20 right-4 sm:right-8 z-[65] max-w-sm rounded-2xl bg-zinc-950/92 dark:bg-white text-white dark:text-zinc-950 px-4 py-3 text-xs font-medium shadow-xl border border-white/10 dark:border-zinc-200"
+        >
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <ApuMusicWorkspace />
+    </ErrorBoundary>
+  );
+}

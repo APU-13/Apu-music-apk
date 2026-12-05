@@ -1,0 +1,321 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1: Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Hardened Global Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidStringArray(arr, maxLen) {
+      return arr is list
+        && arr.size() <= maxLen
+        && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 128));
+    }
+
+    function isValidEqGains(arr) {
+      return arr is list
+        && arr.size() == 15
+        && arr[0] is number && arr[0] >= -12 && arr[0] <= 12
+        && arr[14] is number && arr[14] >= -12 && arr[14] <= 12;
+    }
+
+    // --- Validation Blueprints (Anti-Update-Gap) ---
+
+    function isValidUserSyncProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'theme', 'offlineMode', 'eqPreset', 'eqGains',
+          'adaptiveEnv', 'crossfadeSec', 'replayGain', 'lyricStyle',
+          'downloadedTrackIds', 'likedTrackIds', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'photoURL', 'theme', 'offlineMode', 'eqPreset', 'eqGains',
+          'adaptiveEnv', 'crossfadeSec', 'replayGain', 'lyricStyle',
+          'downloadedTrackIds', 'likedTrackIds', 'createdAt', 'updatedAt'
+        ])
+        && data.uid is string && data.uid == userId && data.uid == request.auth.uid && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && data.theme in ['dark', 'light']
+        && data.offlineMode is bool
+        && data.eqPreset is string && data.eqPreset.size() >= 1 && data.eqPreset.size() <= 64
+        && isValidEqGains(data.eqGains)
+        && data.adaptiveEnv in ['off', 'quiet', 'commute', 'office', 'gym', 'auto']
+        && data.crossfadeSec is number && data.crossfadeSec >= 0 && data.crossfadeSec <= 12
+        && data.replayGain is bool
+        && data.lyricStyle in ['flow', 'halo', 'letter']
+        && isValidStringArray(data.downloadedTrackIds, 100)
+        && isValidStringArray(data.likedTrackIds, 200)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeviceSession(data, userId, deviceId) {
+      return data.keys().hasAll([
+          'deviceId', 'ownerId', 'deviceName', 'platform', 'currentTrackId',
+          'currentTrackTitle', 'currentTrackArtist', 'positionSec', 'isPlaying',
+          'isActive', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'deviceId', 'ownerId', 'deviceName', 'platform', 'currentTrackId',
+          'currentTrackTitle', 'currentTrackArtist', 'positionSec', 'isPlaying',
+          'isActive', 'createdAt', 'updatedAt'
+        ])
+        && data.deviceId is string && data.deviceId == deviceId && data.deviceId.size() <= 64 && isValidId(data.deviceId)
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 80
+        && data.platform in ['desktop', 'mobile', 'tablet']
+        && data.currentTrackId is string && data.currentTrackId.size() >= 1 && data.currentTrackId.size() <= 128
+        && data.currentTrackTitle is string && data.currentTrackTitle.size() >= 1 && data.currentTrackTitle.size() <= 120
+        && data.currentTrackArtist is string && data.currentTrackArtist.size() >= 1 && data.currentTrackArtist.size() <= 120
+        && data.positionSec is number && data.positionSec >= 0 && data.positionSec <= 86400
+        && data.isPlaying is bool
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPlaylist(data, userId, playlistId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'name', 'description', 'mood', 'accentColor',
+          'recommendedEqPreset', 'trackIds', 'isOfflineSynced', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'name', 'description', 'mood', 'accentColor',
+          'recommendedEqPreset', 'trackIds', 'isOfflineSynced', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id == playlistId && isValidId(data.id)
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.description is string && data.description.size() <= 300
+        && data.mood is string && data.mood.size() <= 64
+        && data.accentColor is string && data.accentColor.size() <= 32
+        && data.recommendedEqPreset is string && data.recommendedEqPreset.size() <= 64
+        && isValidStringArray(data.trackIds, 100)
+        && data.isOfflineSynced is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidJamRoom(data, roomId) {
+      return data.keys().hasAll([
+          'roomId', 'hostId', 'hostName', 'title', 'currentTrackId',
+          'positionSec', 'isPlaying', 'status', 'listenerCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'roomId', 'hostId', 'hostName', 'title', 'currentTrackId',
+          'positionSec', 'isPlaying', 'status', 'listenerCount', 'createdAt', 'updatedAt'
+        ])
+        && data.roomId is string && data.roomId == roomId && data.roomId.size() <= 32 && isValidId(data.roomId)
+        && data.hostId is string && isValidId(data.hostId)
+        && data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 80
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && data.currentTrackId is string && data.currentTrackId.size() >= 1 && data.currentTrackId.size() <= 128
+        && data.positionSec is number && data.positionSec >= 0 && data.positionSec <= 86400
+        && data.isPlaying is bool
+        && data.status in ['active', 'ended']
+        && data.listenerCount is number && data.listenerCount >= 1 && data.listenerCount <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidJamMessage(data, roomId, messageId) {
+      return data.keys().hasAll(['id', 'roomId', 'senderId', 'senderName', 'text', 'createdAt'])
+        && data.keys().hasOnly(['id', 'roomId', 'senderId', 'senderName', 'text', 'trackId', 'createdAt'])
+        && data.id is string && data.id == messageId && isValidId(data.id)
+        && data.roomId is string && data.roomId == roomId && data.roomId.size() <= 32 && isValidId(data.roomId)
+        && data.senderId is string && data.senderId == request.auth.uid && isValidId(data.senderId)
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 240
+        && (!('trackId' in data) || (data.trackId is string && data.trackId.size() >= 1 && data.trackId.size() <= 128))
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection 1: /users/{userId} (Owner-Only, PII Isolated) ---
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserSyncProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserSyncProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'photoURL', 'theme', 'offlineMode', 'eqPreset', 'eqGains',
+          'adaptiveEnv', 'crossfadeSec', 'replayGain', 'lyricStyle',
+          'downloadedTrackIds', 'likedTrackIds', 'updatedAt'
+        ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      // --- Collection 2: /users/{userId}/devices/{deviceId} ---
+      match /devices/{deviceId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(deviceId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(deviceId)
+          && isValidDeviceSession(incoming(), userId, deviceId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(deviceId)
+          && isValidDeviceSession(incoming(), userId, deviceId)
+          && incoming().deviceId == existing().deviceId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'deviceName', 'platform', 'currentTrackId', 'currentTrackTitle',
+            'currentTrackArtist', 'positionSec', 'isPlaying', 'isActive', 'updatedAt'
+          ])
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(deviceId);
+      }
+
+      // --- Collection 3: /users/{userId}/playlists/{playlistId} ---
+      match /playlists/{playlistId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(playlistId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(playlistId)
+          && isValidUserPlaylist(incoming(), userId, playlistId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(playlistId)
+          && isValidUserPlaylist(incoming(), userId, playlistId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'description', 'mood', 'accentColor',
+            'recommendedEqPreset', 'trackIds', 'isOfflineSynced', 'updatedAt'
+          ])
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(playlistId);
+      }
+    }
+
+    // --- Collection 4: /jamRooms/{roomId} (Shared Listening Rooms via Exact Invite Code) ---
+    match /jamRooms/{roomId} {
+      allow get: if isVerifiedUser() && isValidId(roomId);
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(roomId)
+        && isValidJamRoom(incoming(), roomId)
+        && incoming().hostId == request.auth.uid
+        && incoming().status == 'active'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(roomId)
+        && isValidJamRoom(incoming(), roomId)
+        && existing().hostId == request.auth.uid
+        && existing().status != 'ended'
+        && incoming().roomId == existing().roomId
+        && incoming().hostId == existing().hostId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Host Playback Synchronization
+          (incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'currentTrackId', 'positionSec', 'isPlaying', 'updatedAt'
+            ]))
+          ||
+          // Action: Host Terminate Session
+          (incoming().status == 'ended'
+            && incoming().isPlaying == false
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'isPlaying', 'updatedAt'
+            ]))
+        );
+
+      allow delete: if false;
+
+      // --- Collection 5: /jamRooms/{roomId}/messages/{messageId} ---
+      match /messages/{messageId} {
+        allow get: if isVerifiedUser()
+          && isValidId(roomId)
+          && isValidId(messageId)
+          && exists(/databases/$(database)/documents/jamRooms/$(roomId));
+
+        allow list: if isVerifiedUser()
+          && isValidId(roomId)
+          && resource.data.roomId == roomId
+          && exists(/databases/$(database)/documents/jamRooms/$(roomId));
+
+        allow create: if isVerifiedUser()
+          && isValidId(roomId)
+          && isValidId(messageId)
+          && isValidJamMessage(incoming(), roomId, messageId)
+          && incoming().createdAt == request.time
+          && get(/databases/$(database)/documents/jamRooms/$(roomId)).data.status == 'active';
+
+        allow update, delete: if false;
+      }
+    }
+  }
+}

@@ -1,0 +1,183 @@
+name: Build & Publish APU Music APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      api_base_url:
+        description: 'Live APU Music Backend URL (for YouTube Music search, Home & Lyrics)'
+        required: false
+        default: 'https://ais-pre-dudlcuwi2l72xooio2wlbr-468495435279.asia-northeast1.run.app'
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Java 17 (Android Gradle)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build web bundle for Android APK
+        env:
+          VITE_API_BASE_URL: ${{ github.event.inputs.api_base_url || vars.VITE_API_BASE_URL || 'https://ais-pre-dudlcuwi2l72xooio2wlbr-468495435279.asia-northeast1.run.app' }}
+        run: npm run build
+
+      - name: Initialize Capacitor Android project
+        run: |
+          npm install --no-save @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 --legacy-peer-deps
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Apply custom APU Music launcher icons & dark theme
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick > /dev/null
+          SRC_ICON="public/pwa-512x512.png"
+          if [ -f "$SRC_ICON" ]; then
+            declare -A SIZES=( ["mdpi"]=48 ["hdpi"]=72 ["xhdpi"]=96 ["xxhdpi"]=144 ["xxxhdpi"]=192 )
+            declare -A FG_SIZES=( ["mdpi"]=108 ["hdpi"]=162 ["xhdpi"]=216 ["xxhdpi"]=324 ["xxxhdpi"]=432 )
+            for DENSITY in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+              DIR="android/app/src/main/res/mipmap-$DENSITY"
+              mkdir -p "$DIR"
+              convert "$SRC_ICON" -resize "${SIZES[$DENSITY]}x${SIZES[$DENSITY]}" "$DIR/ic_launcher.png"
+              convert "$SRC_ICON" -resize "${SIZES[$DENSITY]}x${SIZES[$DENSITY]}" "$DIR/ic_launcher_round.png"
+              convert "$SRC_ICON" -resize "${FG_SIZES[$DENSITY]}x${FG_SIZES[$DENSITY]}" "$DIR/ic_launcher_foreground.png"
+            done
+          fi
+          node -e 'require("fs").writeFileSync("android/app/src/main/res/values/ic_launcher_background.xml", "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <color name=\"ic_launcher_background\">#000000</color>\n</resources>\n");'
+
+      - name: Configure Android WebView for instant unblocked audio & YouTube playback
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+
+            // 1. Patch AndroidManifest.xml with audio/network/wakelock permissions & hardware acceleration
+            const manifestPath = "android/app/src/main/AndroidManifest.xml";
+            let manifest = fs.readFileSync(manifestPath, "utf8");
+            const perms = [
+              "android.permission.INTERNET",
+              "android.permission.ACCESS_NETWORK_STATE",
+              "android.permission.WAKE_LOCK",
+              "android.permission.MODIFY_AUDIO_SETTINGS"
+            ];
+            for (const p of perms) {
+              if (!manifest.includes(p)) {
+                manifest = manifest.replace(
+                  "<application",
+                  `    <uses-permission android:name="${p}" />\n\n    <application`
+                );
+              }
+            }
+            if (!manifest.includes("android:usesCleartextTraffic")) {
+              manifest = manifest.replace(
+                "<application",
+                "<application android:usesCleartextTraffic=\"true\" android:hardwareAccelerated=\"true\""
+              );
+            }
+            fs.writeFileSync(manifestPath, manifest);
+
+            // 2. Patch MainActivity.java to disable WebView media autoplay block and enable DOM storage & mixed content
+            const mainActPath = "android/app/src/main/java/com/apumusic/app/MainActivity.java";
+            const javaSrc = `package com.apumusic.app;
+
+          import android.graphics.Color;
+          import android.os.Bundle;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().setStatusBarColor(Color.BLACK);
+                  getWindow().setNavigationBarColor(Color.BLACK);
+              }
+
+              @Override
+              public void onStart() {
+                  super.onStart();
+                  if (getBridge() != null && getBridge().getWebView() != null) {
+                      WebView webView = getBridge().getWebView();
+                      webView.setBackgroundColor(Color.BLACK);
+                      WebSettings settings = webView.getSettings();
+                      settings.setMediaPlaybackRequiresUserGesture(false);
+                      settings.setJavaScriptEnabled(true);
+                      settings.setDomStorageEnabled(true);
+                      settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+                  }
+              }
+          }
+          `;
+            fs.mkdirSync(path.dirname(mainActPath), { recursive: true });
+            fs.writeFileSync(mainActPath, javaSrc);
+          '
+
+      - name: Compile & Sign Release APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+          # Locate Android build-tools for zipalign & apksigner
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED_APK="app/build/outputs/apk/release/app-release-aligned.apk"
+          SIGNED_APK="../APU-Music.apk"
+
+          # Generate release signing keystore
+          keytool -genkeypair -v \
+            -keystore release-key.jks \
+            -alias apumusic \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass apumusic2026 -keypass apumusic2026 \
+            -dname "CN=APU Music, OU=Mobile, O=APU Music, L=India, ST=WB, C=IN"
+
+          "$BUILD_TOOLS/zipalign" -v -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks release-key.jks \
+            --ks-key-alias apumusic \
+            --ks-pass pass:apumusic2026 \
+            --key-pass pass:apumusic2026 \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+          "$BUILD_TOOLS/apksigner" verify "$SIGNED_APK"
+          ls -lh "$SIGNED_APK"
+
+      - name: Upload APK as Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: APU-Music-APK
+          path: APU-Music.apk
+          retention-days: 30
+
+      - name: Publish APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: APU Music v1.0.${{ github.run_number }} (Android APK)
+          body: |
+            Standalone signed Android APK for **APU Music (BitChord Edition)**.
+            Download **APU-Music.apk** below and install directly on your Android phone.
+          files: APU-Music.apk
+          make_latest: true

@@ -1,0 +1,174 @@
+{
+  "entities": {
+    "UserSyncProfile": {
+      "title": "UserSyncProfile",
+      "description": "User preferences, equalizer state, offline manifest, and liked tracks synchronized across devices.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 80 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "theme": { "type": "string", "enum": ["dark", "light"] },
+        "offlineMode": { "type": "boolean" },
+        "eqPreset": { "type": "string", "maxLength": 64 },
+        "eqGains": { "type": "array", "description": "15-band parametric EQ gains in dB (-12 to +12)." },
+        "adaptiveEnv": { "type": "string", "enum": ["off", "quiet", "commute", "office", "gym", "auto"] },
+        "crossfadeSec": { "type": "number" },
+        "replayGain": { "type": "boolean" },
+        "lyricStyle": { "type": "string", "enum": ["flow", "halo", "letter"] },
+        "downloadedTrackIds": { "type": "array", "description": "Track IDs marked for offline cloud sync (max 100)." },
+        "likedTrackIds": { "type": "array", "description": "Liked track IDs (max 200)." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "theme",
+        "offlineMode",
+        "eqPreset",
+        "eqGains",
+        "adaptiveEnv",
+        "crossfadeSec",
+        "replayGain",
+        "lyricStyle",
+        "downloadedTrackIds",
+        "likedTrackIds",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DeviceSession": {
+      "title": "DeviceSession",
+      "description": "Active playback state per device enabling seamless cross-device switching.",
+      "type": "object",
+      "properties": {
+        "deviceId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "deviceName": { "type": "string", "maxLength": 80 },
+        "platform": { "type": "string", "enum": ["desktop", "mobile", "tablet"] },
+        "currentTrackId": { "type": "string", "maxLength": 128 },
+        "currentTrackTitle": { "type": "string", "maxLength": 120 },
+        "currentTrackArtist": { "type": "string", "maxLength": 120 },
+        "positionSec": { "type": "number" },
+        "isPlaying": { "type": "boolean" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "deviceId",
+        "ownerId",
+        "deviceName",
+        "platform",
+        "currentTrackId",
+        "currentTrackTitle",
+        "currentTrackArtist",
+        "positionSec",
+        "isPlaying",
+        "isActive",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserPlaylist": {
+      "title": "UserPlaylist",
+      "description": "Personalized mood or user-curated playlist synchronized to the cloud.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 100 },
+        "description": { "type": "string", "maxLength": 300 },
+        "mood": { "type": "string", "maxLength": 64 },
+        "accentColor": { "type": "string", "maxLength": 32 },
+        "recommendedEqPreset": { "type": "string", "maxLength": 64 },
+        "trackIds": { "type": "array", "description": "Ordered track IDs (max 100)." },
+        "isOfflineSynced": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "name",
+        "description",
+        "mood",
+        "accentColor",
+        "recommendedEqPreset",
+        "trackIds",
+        "isOfflineSynced",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "JamRoom": {
+      "title": "JamRoom",
+      "description": "Real-time shared listening room (APU Jam) synchronized among friends.",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string", "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostName": { "type": "string", "maxLength": 80 },
+        "title": { "type": "string", "maxLength": 100 },
+        "currentTrackId": { "type": "string", "maxLength": 128 },
+        "positionSec": { "type": "number" },
+        "isPlaying": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["active", "ended"] },
+        "listenerCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "roomId",
+        "hostId",
+        "hostName",
+        "title",
+        "currentTrackId",
+        "positionSec",
+        "isPlaying",
+        "status",
+        "listenerCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "JamMessage": {
+      "title": "JamMessage",
+      "description": "Live chat message or track reaction inside an APU Jam room.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "roomId": { "type": "string", "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderName": { "type": "string", "maxLength": 80 },
+        "text": { "type": "string", "maxLength": 240 },
+        "trackId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "roomId", "senderId", "senderName", "text", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserSyncProfile" },
+      "description": "Owner-only user profile, EQ settings, and offline download manifest."
+    },
+    "/users/{userId}/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/DeviceSession" },
+      "description": "Owner-only device playback sessions for seamless handoff across mobile and desktop."
+    },
+    "/users/{userId}/playlists/{playlistId}": {
+      "schema": { "$ref": "#/entities/UserPlaylist" },
+      "description": "Owner-only synced playlists and AI-generated mood mixes."
+    },
+    "/jamRooms/{roomId}": {
+      "schema": { "$ref": "#/entities/JamRoom" },
+      "description": "Shared real-time listening rooms joined via invite code."
+    },
+    "/jamRooms/{roomId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/JamMessage" },
+      "description": "Live listening room chat and song recommendations."
+    }
+  }
+}

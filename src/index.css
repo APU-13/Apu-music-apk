@@ -1,0 +1,152 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif;
+  --font-sans: "DM Sans", -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  :root {
+    --apu-accent: #fa233b;
+    --apu-accent-rgb: 250, 35, 59;
+    --apu-surface-glow: rgba(250, 35, 59, 0.12);
+  }
+
+  .dark {
+    --apu-accent: #fa243c;
+    --apu-accent-rgb: 250, 36, 60;
+    --apu-surface-glow: rgba(250, 36, 60, 0.18);
+  }
+
+  html {
+    font-family: var(--font-sans);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Apple Music & BitChord Liquid Glass frosted material */
+.liquid-glass {
+  background: rgba(255, 255, 255, 0.82);
+  backdrop-filter: blur(32px) saturate(185%);
+  -webkit-backdrop-filter: blur(32px) saturate(185%);
+}
+
+.dark .liquid-glass {
+  background: rgba(28, 28, 30, 0.78);
+  backdrop-filter: blur(32px) saturate(190%);
+  -webkit-backdrop-filter: blur(32px) saturate(190%);
+}
+
+/* Subtle Apple Music / BitChord fluid backdrop motion */
+@keyframes apuMeshDrift {
+  0%, 100% {
+    transform: scale(1.18) translate3d(0, 0, 0) rotate(0deg);
+  }
+  50% {
+    transform: scale(1.26) translate3d(2%, -2%, 0) rotate(4deg);
+  }
+}
+
+.apu-fluid-mesh {
+  animation: apuMeshDrift 18s ease-in-out infinite;
+  will-change: transform;
+}
+
+/* Sleek scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(142, 142, 147, 0.28);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(142, 142, 147, 0.48);
+}
+
+/* Apple Music / BitChord range slider styling */
+input[type="range"].apu-range {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].apu-range::-webkit-slider-runnable-track {
+  height: 5px;
+  border-radius: 9999px;
+  background: rgba(142, 142, 147, 0.32);
+}
+
+input[type="range"].apu-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--apu-accent);
+  margin-top: -4.5px;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.38);
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+input[type="range"].apu-range:hover::-webkit-slider-thumb {
+  transform: scale(1.18);
+}
+
+/* White frosted slider specifically for immersive Now Playing backdrop */
+input[type="range"].apu-player-range {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].apu-player-range::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.24);
+}
+
+input[type="range"].apu-player-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #ffffff;
+  margin-top: -4px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+input[type="range"].apu-player-range:hover::-webkit-slider-thumb {
+  transform: scale(1.22);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .apu-fluid-mesh {
+    animation: none !important;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "APU Music",
+  "description": "High-resolution music player with Liquid Glass design, 15-band parametric EQ, synced lyrics, offline playback vault, AI mood playlists, voice control, and real-time cloud sync.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

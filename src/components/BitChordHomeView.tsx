@@ -1,0 +1,882 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  ArrowLeft,
+  Check,
+  ChevronRight,
+  Download,
+  Heart,
+  ListPlus,
+  Loader2,
+  Pause,
+  Play,
+  Plus,
+  Shuffle,
+  Sparkles,
+  WifiOff,
+} from 'lucide-react';
+import type { ScrobbleEntry, Track } from '../types/music';
+import { apiUrl } from '../utils/apiBase';
+import { ytItemToTrack, type YouTubeResultItem } from './YouTubeStreamView';
+
+interface HomeMoodChip {
+  label: string;
+  params: string;
+  selected?: boolean;
+}
+
+interface HomeCardItem {
+  id: string;
+  title: string;
+  subtitle: string;
+  thumbnail: string;
+  videoId?: string;
+  browseId?: string;
+  playlistId?: string;
+  kind: 'song' | 'album' | 'playlist' | 'artist' | 'video';
+}
+
+interface HomeShelf {
+  title: string;
+  kind: 'songs' | 'cards';
+  songs?: YouTubeResultItem[];
+  cards?: HomeCardItem[];
+}
+
+interface BrowseCollection {
+  title: string;
+  subtitle: string;
+  thumbnail: string;
+  kind: 'artist' | 'album' | 'playlist';
+  tracks: Track[];
+}
+
+interface BitChordHomeViewProps {
+  allTracks: Track[];
+  trackMap: Map<string, Track>;
+  scrobbleHistory: ScrobbleEntry[];
+  likedTrackIds: string[];
+  downloadedIds: Set<string>;
+  downloadingIds: Set<string>;
+  savedTrackIds: Set<string>;
+  currentTrack: Track;
+  isPlaying: boolean;
+  isOnline: boolean;
+  effectiveOfflineMode: boolean;
+  onPlayTrack: (track: Track, queueList: Track[]) => void;
+  onTogglePlay: () => void;
+  onPlayNext: (track: Track) => void;
+  onAddToLibrary: (track: Track) => void;
+  onToggleLike: (trackId: string) => void;
+  onToggleDownload: (trackId: string) => void;
+  onOpenMoodMix: () => void;
+  onOpenReplay: () => void;
+  onDisableOfflineMode: () => void;
+  hideTopPicks?: boolean;
+  hideHomeMoods?: boolean;
+  hideRecents?: boolean;
+}
+
+function getGreeting(): string {
+  const hr = new Date().getHours();
+  if (hr < 12) return 'Good Morning';
+  if (hr < 18) return 'Good Afternoon';
+  return 'Good Evening';
+}
+
+function fmtTime(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec || 0));
+  return `${Math.floor(safe / 60)}:${String(safe % 60).padStart(2, '0')}`;
+}
+
+export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
+  allTracks,
+  trackMap,
+  scrobbleHistory,
+  likedTrackIds,
+  downloadedIds,
+  downloadingIds,
+  savedTrackIds,
+  currentTrack,
+  isPlaying,
+  isOnline,
+  effectiveOfflineMode,
+  onPlayTrack,
+  onTogglePlay,
+  onPlayNext,
+  onAddToLibrary,
+  onToggleLike,
+  onToggleDownload,
+  onOpenMoodMix,
+  onOpenReplay,
+  onDisableOfflineMode,
+  hideTopPicks = false,
+  hideHomeMoods = false,
+  hideRecents = false,
+}) => {
+  const [chips, setChips] = useState<HomeMoodChip[]>([]);
+  const [activeMoodParams, setActiveMoodParams] = useState<string>('');
+  const [quickPicks, setQuickPicks] = useState<Track[]>([]);
+  const [shelves, setShelves] = useState<HomeShelf[]>([]);
+  const [loadingHome, setLoadingHome] = useState(false);
+  const [homeError, setHomeError] = useState<string | null>(null);
+
+  const [openedCollection, setOpenedCollection] = useState<BrowseCollection | null>(null);
+  const [collectionLoading, setCollectionLoading] = useState(false);
+
+  // Load real YouTube Music Home feed & Mood Chips (BitChord / Apple Music Home)
+  useEffect(() => {
+    if (!isOnline || effectiveOfflineMode) {
+      setLoadingHome(false);
+      return;
+    }
+    const controller = new AbortController();
+    setLoadingHome(true);
+    setHomeError(null);
+
+    const url = activeMoodParams
+      ? apiUrl(`/api/youtube/home?params=${encodeURIComponent(activeMoodParams)}`)
+      : apiUrl('/api/youtube/home');
+
+    void fetch(url, { signal: controller.signal })
+      .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
+      .then(({ ok, d }) => {
+        if (!ok) throw new Error(d.error || 'Could not load Home feed.');
+        if (Array.isArray(d.chips) && d.chips.length > 0 && chips.length === 0) {
+          setChips(d.chips as HomeMoodChip[]);
+        }
+        const picks = Array.isArray(d.quickPicks)
+          ? (d.quickPicks as YouTubeResultItem[]).map(ytItemToTrack)
+          : [];
+        setQuickPicks(picks);
+        setShelves(Array.isArray(d.shelves) ? (d.shelves as HomeShelf[]) : []);
+      })
+      .catch((err) => {
+        if ((err as Error).name === 'AbortError') return;
+        setHomeError(err instanceof Error ? err.message : 'Unable to reach YouTube Music Home.');
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoadingHome(false);
+      });
+
+    return () => controller.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeMoodParams, isOnline, effectiveOfflineMode]);
+
+  // "Listen Again" / Jump Back In tiles (real user listening history + favorites)
+  const listenAgainTracks = useMemo(() => {
+    const seen = new Set<string>();
+    const list: Track[] = [];
+    for (const entry of scrobbleHistory) {
+      const t = trackMap.get(entry.trackId);
+      if (t && !seen.has(t.id)) {
+        if (effectiveOfflineMode && !downloadedIds.has(t.id) && !t.isLocalImport) continue;
+        seen.add(t.id);
+        list.push(t);
+      }
+      if (list.length >= 6) break;
+    }
+    for (const id of likedTrackIds) {
+      if (list.length >= 6) break;
+      const t = trackMap.get(id);
+      if (t && !seen.has(t.id)) {
+        if (effectiveOfflineMode && !downloadedIds.has(t.id) && !t.isLocalImport) continue;
+        seen.add(t.id);
+        list.push(t);
+      }
+    }
+    for (const t of allTracks) {
+      if (list.length >= 6) break;
+      if (!seen.has(t.id)) {
+        if (effectiveOfflineMode && !downloadedIds.has(t.id) && !t.isLocalImport) continue;
+        seen.add(t.id);
+        list.push(t);
+      }
+    }
+    return list;
+  }, [scrobbleHistory, likedTrackIds, allTracks, trackMap, effectiveOfflineMode, downloadedIds]);
+
+  const offlineStudioTracks = useMemo(
+    () =>
+      allTracks.filter((t) => {
+        if (t.source === 'youtube') return false;
+        if (effectiveOfflineMode && !downloadedIds.has(t.id) && !t.isLocalImport) return false;
+        return true;
+      }),
+    [allTracks, effectiveOfflineMode, downloadedIds]
+  );
+
+  // Open a YouTube Music Home Carousel Card (Album / Playlist / Artist) or play a Song Card directly
+  const handleCardClick = async (card: HomeCardItem) => {
+    if (card.videoId && card.kind === 'song') {
+      const track = ytItemToTrack({
+        videoId: card.videoId,
+        title: card.title,
+        artist: card.subtitle || 'YouTube Music',
+        durationSec: 210,
+        thumbnail: card.thumbnail,
+      });
+      onPlayTrack(track, [track]);
+      return;
+    }
+
+    const targetBrowseId = card.browseId || (card.playlistId ? `VL${card.playlistId}` : '');
+    if (!targetBrowseId) return;
+
+    setCollectionLoading(true);
+    try {
+      const resp = await fetch(apiUrl(`/api/youtube/browse/${encodeURIComponent(targetBrowseId)}`));
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Could not open playlist.');
+      const mapped = Array.isArray(data.tracks)
+        ? (data.tracks as YouTubeResultItem[]).map(ytItemToTrack)
+        : [];
+      setOpenedCollection({
+        title: data.title || card.title,
+        subtitle: data.subtitle || card.subtitle,
+        thumbnail: data.thumbnail || card.thumbnail,
+        kind: data.kind || 'playlist',
+        tracks: mapped,
+      });
+    } catch {
+      // Fallback: if browse fails and card has videoId, play it directly
+      if (card.videoId) {
+        const track = ytItemToTrack({
+          videoId: card.videoId,
+          title: card.title,
+          artist: card.subtitle || 'YouTube Music',
+          durationSec: 210,
+          thumbnail: card.thumbnail,
+        });
+        onPlayTrack(track, [track]);
+      }
+    } finally {
+      setCollectionLoading(false);
+    }
+  };
+
+  // Loading an opened Home Playlist/Album Collection
+  if (collectionLoading) {
+    return (
+      <div className="py-24 flex flex-col items-center justify-center gap-3 text-zinc-500 dark:text-zinc-400">
+        <Loader2 className="w-7 h-7 animate-spin text-[#fa243c]" />
+        <p className="text-sm font-medium">Loading tracks...</p>
+      </div>
+    );
+  }
+
+  // Opened BitChord Editorial Playlist / Album Detail View
+  if (openedCollection) {
+    return (
+      <div className="space-y-8">
+        <button
+          type="button"
+          onClick={() => setOpenedCollection(null)}
+          className="inline-flex items-center gap-2 text-xs font-semibold text-[#fa233b] dark:text-[#ff375f] hover:underline"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          Back to Home
+        </button>
+
+        <section
+          className="rounded-3xl border border-zinc-200/80 dark:border-white/10 p-6 sm:p-8 flex flex-col sm:flex-row items-center sm:items-end gap-6"
+          style={{
+            background:
+              'linear-gradient(135deg, rgba(250, 36, 60, 0.2) 0%, rgba(28, 28, 30, 0.08) 72%)',
+          }}
+        >
+          <img
+            src={openedCollection.thumbnail}
+            alt={openedCollection.title}
+            referrerPolicy="no-referrer"
+            className={`w-36 h-36 sm:w-44 sm:h-44 object-cover shadow-2xl border border-white/15 shrink-0 ${
+              openedCollection.kind === 'artist' ? 'rounded-full' : 'rounded-2xl'
+            }`}
+          />
+          <div className="flex-1 min-w-0 text-center sm:text-left space-y-2.5">
+            <p className="text-xs font-semibold uppercase tracking-wider text-[#fa233b] dark:text-[#ff375f]">
+              {openedCollection.kind === 'artist'
+                ? 'Artist'
+                : openedCollection.kind === 'album'
+                ? 'Album'
+                : 'Curated Mix'}
+            </p>
+            <h2 className="text-3xl sm:text-4xl font-display font-bold tracking-tight [text-wrap:balance]">
+              {openedCollection.title}
+            </h2>
+            {openedCollection.subtitle && (
+              <p className="text-sm text-zinc-600 dark:text-zinc-300 line-clamp-2 max-w-2xl">
+                {openedCollection.subtitle}
+              </p>
+            )}
+            {openedCollection.tracks.length > 0 && (
+              <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={() => onPlayTrack(openedCollection.tracks[0], openedCollection.tracks)}
+                  className="min-h-[44px] px-6 rounded-xl bg-[#fa243c] hover:bg-[#e61e35] text-white font-semibold text-sm flex items-center gap-2 shadow-md shadow-[#fa243c]/25 whitespace-nowrap shrink-0"
+                >
+                  <Play className="w-4 h-4 fill-current" />
+                  Play All
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const shuf = [...openedCollection.tracks].sort(() => Math.random() - 0.5);
+                    onPlayTrack(shuf[0], shuf);
+                  }}
+                  className="min-h-[44px] px-5 rounded-xl bg-white/80 dark:bg-white/10 hover:bg-white dark:hover:bg-white/15 text-sm font-semibold flex items-center gap-2 whitespace-nowrap shrink-0"
+                >
+                  <Shuffle className="w-4 h-4 text-[#fa243c]" />
+                  Shuffle
+                </button>
+              </div>
+            )}
+          </div>
+        </section>
+
+        <div className="rounded-3xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
+          {openedCollection.tracks.map((track, idx) => {
+            const active = track.id === currentTrack.id;
+            const saved = savedTrackIds.has(track.id);
+            return (
+              <div
+                key={track.id}
+                className={`px-4 sm:px-5 py-3 flex items-center gap-3.5 hover:bg-zinc-50 dark:hover:bg-white/[0.04] transition-colors ${
+                  active ? 'bg-[#fa243c]/[0.08]' : ''
+                }`}
+              >
+                <span className="w-5 text-xs font-mono tabular-nums text-zinc-400 text-right hidden sm:inline shrink-0">
+                  {idx + 1}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (active) onTogglePlay();
+                    else onPlayTrack(track, openedCollection.tracks);
+                  }}
+                  className="flex items-center gap-3.5 flex-1 min-w-0 text-left"
+                >
+                  <img
+                    src={track.coverUrl}
+                    alt={track.title}
+                    referrerPolicy="no-referrer"
+                    className="w-11 h-11 rounded-xl object-cover shrink-0"
+                  />
+                  <div className="min-w-0">
+                    <p
+                      className={`font-medium text-sm truncate ${
+                        active ? 'text-[#fa233b] dark:text-[#ff375f]' : ''
+                      }`}
+                    >
+                      {track.title}
+                    </p>
+                    <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
+                      {track.artist}
+                      {track.album && track.album !== 'YouTube Music' ? ` · ${track.album}` : ''}
+                    </p>
+                  </div>
+                </button>
+                <span className="hidden md:inline text-xs font-mono tabular-nums text-zinc-400">
+                  {fmtTime(track.duration)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onPlayNext(track)}
+                  className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-xl text-zinc-400 hover:text-zinc-900 dark:hover:text-white"
+                  title="Play Next"
+                  aria-label={`Play ${track.title} next`}
+                >
+                  <ListPlus className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onAddToLibrary(track)}
+                  className={`min-h-[36px] min-w-[36px] flex items-center justify-center rounded-xl ${
+                    saved ? 'text-emerald-500' : 'text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
+                  }`}
+                  title={saved ? 'Saved in Library' : 'Add to Library'}
+                  aria-label="Add to library"
+                >
+                  {saved ? <Check className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-9">
+      {/* 1. BIT-CHORD / APPLE MUSIC HOME HEADER + LIVE MOOD FILTER CHIPS */}
+      <section className="space-y-4">
+        <div className="flex items-end justify-between gap-4">
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-wider text-[#fa233b] dark:text-[#ff375f]">
+              {getGreeting()}
+            </p>
+            <h1 className="text-3xl sm:text-4xl font-display font-bold tracking-tight mt-0.5">
+              Home
+            </h1>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenMoodMix}
+            className="min-h-[40px] px-4 rounded-xl bg-[#fa243c]/12 text-[#fa233b] dark:bg-[#fa243c]/20 dark:text-[#ff375f] font-semibold text-xs flex items-center gap-1.5 hover:bg-[#fa243c]/25 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            AI Mood Mix
+          </button>
+        </div>
+
+        {/* BitChord Horizontal Mood Filter Chips */}
+        {!hideHomeMoods && !effectiveOfflineMode && isOnline && chips.length > 0 && (
+          <div className="flex items-center gap-2 overflow-x-auto pb-1">
+            <button
+              type="button"
+              onClick={() => setActiveMoodParams('')}
+              className={`min-h-[36px] px-4 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                activeMoodParams === ''
+                  ? 'bg-[#fa2d48] text-white shadow-sm'
+                  : 'bg-zinc-200/75 dark:bg-[#1c1c1e] text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-[#2c2c2e]'
+              }`}
+            >
+              For You
+            </button>
+            {chips.map((chip) => {
+              const active = activeMoodParams === chip.params;
+              return (
+                <button
+                  key={chip.label}
+                  type="button"
+                  onClick={() => setActiveMoodParams(active ? '' : chip.params)}
+                  className={`min-h-[36px] px-4 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    active
+                      ? 'bg-[#fa2d48] text-white shadow-sm'
+                      : 'bg-zinc-200/75 dark:bg-[#1c1c1e] text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-[#2c2c2e]'
+                  }`}
+                >
+                  {chip.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* 1B. BITCHORD TOP PICKS FOR YOU (Signature 3:4 Editorial Cards fading into cover edge color) */}
+      {!hideTopPicks && !effectiveOfflineMode && isOnline && quickPicks.length > 0 && (
+        <section className="space-y-3.5">
+          <div className="flex items-center justify-between gap-4">
+            <h2 className="text-xl sm:text-2xl font-display font-bold tracking-tight">
+              Top Picks for You
+            </h2>
+            <button
+              type="button"
+              onClick={onOpenReplay}
+              className="min-h-[36px] px-3.5 rounded-xl bg-zinc-200/75 dark:bg-[#1c1c1e] text-xs font-semibold text-[#fa2d48] inline-flex items-center gap-1 hover:bg-zinc-200 dark:hover:bg-[#2c2c2e] transition-colors whitespace-nowrap shrink-0"
+            >
+              Replay {new Date().getFullYear()}
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="flex gap-4 overflow-x-auto pb-2 -mx-1 px-1">
+            {quickPicks.slice(0, 8).map((track) => {
+              const active = track.id === currentTrack.id;
+              return (
+                <button
+                  key={`top-pick-${track.id}`}
+                  type="button"
+                  onClick={() => (active ? onTogglePlay() : onPlayTrack(track, quickPicks))}
+                  className="group relative w-44 sm:w-52 aspect-[3/4] rounded-3xl overflow-hidden shrink-0 bg-[#1c1c1e] border border-zinc-200/60 dark:border-white/10 text-left shadow-md"
+                >
+                  <img
+                    src={track.coverUrl}
+                    alt={track.title}
+                    referrerPolicy="no-referrer"
+                    className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                  />
+                  <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/30 to-transparent" />
+                  <div className="absolute top-3 right-3 w-9 h-9 rounded-full bg-black/50 backdrop-blur-md text-white flex items-center justify-center opacity-90 group-hover:bg-[#fa2d48] transition-colors">
+                    {active && isPlaying ? (
+                      <Pause className="w-4 h-4 fill-current" />
+                    ) : (
+                      <Play className="w-4 h-4 fill-current ml-0.5" />
+                    )}
+                  </div>
+                  <div className="absolute inset-x-0 bottom-0 p-4 space-y-0.5">
+                    <p className="text-[11px] font-medium text-white/75 truncate">
+                      {track.album !== 'YouTube Music' ? track.album : 'Top Pick'}
+                    </p>
+                    <p className="font-display font-bold text-sm sm:text-[15px] text-white line-clamp-2 leading-snug">
+                      {track.title}
+                    </p>
+                    <p className="text-xs text-white/80 truncate">{track.artist}</p>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* 2. LISTEN AGAIN / JUMP BACK IN (BitChord Compact 2/3-Column Artwork Tiles) */}
+      {!hideRecents && listenAgainTracks.length > 0 && (
+        <section className="space-y-3.5">
+          <h2 className="text-lg sm:text-xl font-display font-bold tracking-tight">Listen Again</h2>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3.5">
+            {listenAgainTracks.map((track) => {
+              const active = track.id === currentTrack.id;
+              return (
+                <button
+                  key={`again-${track.id}`}
+                  type="button"
+                  onClick={() => {
+                    if (active) onTogglePlay();
+                    else onPlayTrack(track, listenAgainTracks);
+                  }}
+                  className="group text-left space-y-2"
+                >
+                  <div className="relative aspect-square rounded-2xl overflow-hidden bg-zinc-900 shadow-sm border border-zinc-200/60 dark:border-white/[0.08]">
+                    <img
+                      src={track.coverUrl}
+                      alt={track.title}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                    />
+                    <div
+                      className={`absolute inset-0 bg-black/35 flex items-center justify-center transition-opacity ${
+                        active ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                      }`}
+                    >
+                      <div className="w-10 h-10 rounded-full bg-[#fa243c] text-white flex items-center justify-center shadow-lg">
+                        {active && isPlaying ? (
+                          <Pause className="w-4 h-4 fill-current" />
+                        ) : (
+                          <Play className="w-4 h-4 fill-current ml-0.5" />
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="min-w-0">
+                    <p
+                      className={`font-display font-semibold text-xs sm:text-sm truncate ${
+                        active ? 'text-[#fa233b] dark:text-[#ff375f]' : ''
+                      }`}
+                    >
+                      {track.title}
+                    </p>
+                    <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
+                      {track.artist}
+                    </p>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* 3. QUICK PICKS (BitChord Signature Multi-Column Real YouTube Music Track Grid) */}
+      {!effectiveOfflineMode && isOnline && (
+        <section className="space-y-4">
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <p className="text-[11px] font-medium uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                Start Radio From A Song
+              </p>
+              <h2 className="text-xl sm:text-2xl font-display font-bold tracking-tight">
+                Quick Picks
+              </h2>
+            </div>
+            {quickPicks.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onPlayTrack(quickPicks[0], quickPicks)}
+                className="min-h-[36px] px-4 rounded-xl border border-zinc-200 dark:border-white/12 text-xs font-semibold hover:border-[#fa243c]/60 transition-colors whitespace-nowrap shrink-0"
+              >
+                Play All
+              </button>
+            )}
+          </div>
+
+          {loadingHome && quickPicks.length === 0 ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+              {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => (
+                <div
+                  key={n}
+                  className="p-2.5 rounded-2xl bg-white dark:bg-[#1c1c1e] border border-zinc-200/70 dark:border-white/[0.06] flex items-center gap-3 animate-pulse"
+                >
+                  <div className="w-12 h-12 rounded-xl bg-zinc-200 dark:bg-white/10 shrink-0" />
+                  <div className="flex-1 space-y-2">
+                    <div className="h-3.5 w-3/4 rounded bg-zinc-200 dark:bg-white/10" />
+                    <div className="h-3 w-1/2 rounded bg-zinc-200 dark:bg-white/10" />
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : homeError && quickPicks.length === 0 ? (
+            <div className="rounded-2xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#1c1c1e] p-6 text-sm text-zinc-500 dark:text-zinc-400">
+              {homeError}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {quickPicks.slice(0, 12).map((track) => {
+                const active = track.id === currentTrack.id;
+                const saved = savedTrackIds.has(track.id);
+                return (
+                  <div
+                    key={track.id}
+                    className={`group p-2.5 rounded-2xl border flex items-center gap-3 transition-colors ${
+                      active
+                        ? 'border-[#fa243c]/60 bg-[#fa243c]/[0.06] dark:bg-[#fa243c]/[0.12]'
+                        : 'border-zinc-200/70 dark:border-white/[0.06] bg-white dark:bg-[#1c1c1e] hover:bg-zinc-50 dark:hover:bg-[#242426]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (active) onTogglePlay();
+                        else onPlayTrack(track, quickPicks);
+                      }}
+                      className="flex items-center gap-3 flex-1 min-w-0 text-left"
+                    >
+                      <div className="relative w-12 h-12 rounded-xl overflow-hidden bg-zinc-900 shrink-0 shadow-sm">
+                        <img
+                          src={track.coverUrl}
+                          alt={track.title}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                        <div
+                          className={`absolute inset-0 bg-black/45 flex items-center justify-center transition-opacity ${
+                            active ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                          }`}
+                        >
+                          {active && isPlaying ? (
+                            <Pause className="w-4 h-4 text-white fill-current" />
+                          ) : (
+                            <Play className="w-4 h-4 text-white fill-current ml-0.5" />
+                          )}
+                        </div>
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p
+                          className={`font-semibold text-sm truncate ${
+                            active ? 'text-[#fa233b] dark:text-[#ff375f]' : ''
+                          }`}
+                        >
+                          {track.title}
+                        </p>
+                        <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate mt-0.5">
+                          {track.artist}
+                        </p>
+                      </div>
+                    </button>
+
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => onPlayNext(track)}
+                        className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-900 dark:hover:text-white transition-colors"
+                        title="Play Next"
+                        aria-label={`Play ${track.title} next`}
+                      >
+                        <ListPlus className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onAddToLibrary(track)}
+                        className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors ${
+                          saved
+                            ? 'text-emerald-500'
+                            : 'text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
+                        }`}
+                        title={saved ? 'Saved in Library' : 'Add to Library'}
+                        aria-label="Add to library"
+                      >
+                        {saved ? <Check className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* 4. REAL YOUTUBE MUSIC EDITORIAL SHELVES (Apple Music / BitChord Carousels!) */}
+      {!effectiveOfflineMode &&
+        isOnline &&
+        shelves
+          .filter((s) => s.kind === 'cards' && s.cards && s.cards.length > 0)
+          .slice(0, 4)
+          .map((shelf) => (
+            <section key={shelf.title} className="space-y-4">
+              <h2 className="text-xl sm:text-2xl font-display font-bold tracking-tight">
+                {shelf.title}
+              </h2>
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
+                {shelf.cards!.slice(0, 5).map((card) => (
+                  <button
+                    key={card.id}
+                    type="button"
+                    onClick={() => void handleCardClick(card)}
+                    className="group text-left space-y-2.5"
+                  >
+                    <div
+                      className={`relative aspect-square overflow-hidden bg-zinc-900 shadow-md border border-zinc-200/70 dark:border-white/[0.08] ${
+                        card.kind === 'artist' ? 'rounded-full' : 'rounded-2xl'
+                      }`}
+                    >
+                      <img
+                        src={card.thumbnail}
+                        alt={card.title}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                      />
+                      <div className="absolute bottom-2.5 right-2.5 w-10 h-10 rounded-full bg-[#fa243c] text-white flex items-center justify-center shadow-lg opacity-0 group-hover:opacity-100 transition-opacity">
+                        <Play className="w-4 h-4 fill-current ml-0.5" />
+                      </div>
+                    </div>
+                    <div className="min-w-0">
+                      <p className="font-display font-semibold text-sm truncate">{card.title}</p>
+                      <p className="text-xs text-zinc-500 dark:text-zinc-400 line-clamp-2 mt-0.5">
+                        {card.subtitle}
+                      </p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </section>
+          ))}
+
+      {/* 5. STUDIO MASTERS & OFFLINE-READY SHELF (Always works 100% Offline too!) */}
+      <section className="space-y-4">
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <p className="text-[11px] font-medium uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+              {effectiveOfflineMode ? 'Offline Audio Vault' : 'Lossless Offline-Ready'}
+            </p>
+            <h2 className="text-xl sm:text-2xl font-display font-bold tracking-tight">
+              Studio Masters
+            </h2>
+          </div>
+          {effectiveOfflineMode && isOnline && (
+            <button
+              type="button"
+              onClick={onDisableOfflineMode}
+              className="min-h-[36px] px-4 rounded-xl bg-[#fa243c] text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <WifiOff className="w-3.5 h-3.5" />
+              Go Online
+            </button>
+          )}
+        </div>
+
+        {offlineStudioTracks.length === 0 ? (
+          <div className="rounded-3xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#1c1c1e] p-10 text-center space-y-3">
+            <p className="font-display font-semibold">No offline tracks saved yet</p>
+            <p className="text-sm text-zinc-500 dark:text-zinc-400">
+              Turn off Offline Mode or download tracks in your Library for zero-connection playback.
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
+            {offlineStudioTracks.slice(0, 10).map((track) => {
+              const active = track.id === currentTrack.id;
+              const isDl = downloadedIds.has(track.id) || Boolean(track.isLocalImport);
+              const isDlBusy = downloadingIds.has(track.id);
+              const liked = likedTrackIds.includes(track.id);
+
+              return (
+                <div
+                  key={track.id}
+                  className={`group rounded-2xl border overflow-hidden flex flex-col transition-colors ${
+                    active
+                      ? 'border-[#fa243c]/70 bg-white dark:bg-[#1c1c1e]'
+                      : 'border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e]'
+                  }`}
+                >
+                  <div className="relative aspect-square overflow-hidden bg-zinc-900">
+                    <img
+                      src={track.coverUrl}
+                      alt={track.title}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                    />
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/65 via-transparent to-transparent opacity-0 group-hover:opacity-100 transition-opacity flex items-end justify-end p-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (active) onTogglePlay();
+                          else onPlayTrack(track, offlineStudioTracks);
+                        }}
+                        className="w-10 h-10 rounded-full bg-[#fa243c] text-white flex items-center justify-center shadow-lg hover:scale-105 transition-transform"
+                        aria-label={`Play ${track.title}`}
+                      >
+                        {active && isPlaying ? (
+                          <Pause className="w-4 h-4 fill-current" />
+                        ) : (
+                          <Play className="w-4 h-4 fill-current ml-0.5" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="p-3.5 flex-1 flex flex-col justify-between gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => onPlayTrack(track, offlineStudioTracks)}
+                      className="text-left min-w-0"
+                    >
+                      <p
+                        className={`font-display font-semibold text-sm truncate ${
+                          active ? 'text-[#fa233b] dark:text-[#ff375f]' : ''
+                        }`}
+                      >
+                        {track.title}
+                      </p>
+                      <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate mt-0.5">
+                        {track.artist}
+                      </p>
+                    </button>
+
+                    <div className="flex items-center justify-between pt-2 border-t border-zinc-100 dark:border-white/[0.06]">
+                      <button
+                        type="button"
+                        onClick={() => onToggleLike(track.id)}
+                        className={`w-8 h-8 rounded-lg flex items-center justify-center ${
+                          liked ? 'text-[#fa243c]' : 'text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
+                        }`}
+                        aria-label="Toggle favorite"
+                      >
+                        <Heart className={`w-4 h-4 ${liked ? 'fill-current' : ''}`} />
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isDlBusy}
+                        onClick={() => onToggleDownload(track.id)}
+                        className={`px-2 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap ${
+                          isDl
+                            ? 'text-emerald-600 dark:text-emerald-400 bg-emerald-500/10'
+                            : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-white'
+                        }`}
+                      >
+                        {isDl ? <Check className="w-3 h-3" /> : <Download className="w-3 h-3" />}
+                        {isDlBusy ? 'Saving' : isDl ? 'Offline' : 'Save'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+};
