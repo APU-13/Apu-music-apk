@@ -32,6 +32,7 @@ const appGradlePath = path.join(APP_DIR, 'build.gradle');
 let appGradle = fs.readFileSync(appGradlePath, 'utf8');
 
 if (!appGradle.includes('coreLibraryDesugaringEnabled true')) {
+  appGradle = appGradle.replace(/versionName\s+"[^"]*"/, 'versionName "1.9"');
   appGradle = appGradle.replace(
     /defaultConfig\s*\{/,
     'defaultConfig {\n        multiDexEnabled true'
@@ -53,7 +54,7 @@ if (!appGradle.includes('coreLibraryDesugaringEnabled true')) {
 }
 
 const nativeDepsBlock = `
-    // APU Music Full Native Engine (BitChord-class Media3 + NewPipeExtractor + Conscrypt + OkHttp)
+    // APU Music Native Engine (Media3 + NewPipeExtractor + Conscrypt + OkHttp)
     coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs_nio:2.1.2'
     implementation 'androidx.media3:media3-exoplayer:1.4.1'
     implementation 'androidx.media3:media3-exoplayer-dash:1.4.1'
@@ -86,7 +87,9 @@ let manifest = fs.readFileSync(manifestPath, 'utf8');
 const permissions = [
   '<uses-permission android:name="android.permission.INTERNET" />',
   '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
+  '<uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />',
   '<uses-permission android:name="android.permission.WAKE_LOCK" />',
+  '<uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />',
   '<uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />',
   '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
   '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />',

@@ -1,14 +1,26 @@
 package com.apumusic.app;
 
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.media.audiofx.BassBoost;
 import android.media.audiofx.Equalizer;
 import android.media.audiofx.LoudnessEnhancer;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.util.Log;
 import androidx.annotation.Nullable;
+import androidx.core.app.NotificationCompat;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
 import androidx.media3.common.ForwardingPlayer;
@@ -25,8 +37,11 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.session.MediaSession;
 import androidx.media3.session.MediaSessionService;
 import java.io.File;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import okhttp3.Request;
@@ -34,16 +49,51 @@ import okhttp3.Response;
 
 /**
  * Full-fledged AndroidX Media3 (ExoPlayer) Foreground Playback Service for APU Music.
- * Powers background & lock-screen playback, Android Media Notification + Bluetooth controls,
- * NewPipeExtractor YouTube audio playback, Offline file playback, Local MediaStore playback,
- * built-in Skip Silence, and Android Hardware Equalizer / BassBoost / LoudnessEnhancer!
+ * Powers uninterrupted background & screen-off playback (with explicit Foreground Media Notification,
+ * CPU Partial WakeLock, Wi-Fi Lock, and Native Queue auto-advance even when Android freezes WebView JS!),
+ * Android Media Notification + Bluetooth controls, NewPipeExtractor YouTube audio playback,
+ * Offline file playback, Local MediaStore playback, Skip Silence, and Android Hardware Equalizer.
  */
 @UnstableApi
 public class ApuPlaybackService extends MediaSessionService {
     private static final String TAG = "ApuPlaybackService";
+    private static final String CHANNEL_ID = "apu_music_playback_channel";
+    private static final int FOREGROUND_NOTIF_ID = 4201;
+
+    public static class QueueEntry {
+        public final String id;
+        public final String videoId;
+        public final String audioUrl;
+        public final String localUri;
+        public final String title;
+        public final String artist;
+        public final String album;
+        public final String coverUrl;
+
+        public QueueEntry(
+            String id,
+            String videoId,
+            String audioUrl,
+            String localUri,
+            String title,
+            String artist,
+            String album,
+            String coverUrl
+        ) {
+            this.id = id != null ? id : "";
+            this.videoId = videoId != null ? videoId : "";
+            this.audioUrl = audioUrl != null ? audioUrl : "";
+            this.localUri = localUri != null ? localUri : "";
+            this.title = title != null && !title.isEmpty() ? title : "APU Music";
+            this.artist = artist != null && !artist.isEmpty() ? artist : "Unknown Artist";
+            this.album = album != null && !album.isEmpty() ? album : "APU Music";
+            this.coverUrl = coverUrl != null ? coverUrl : "";
+        }
+    }
 
     public interface PlaybackEventListener {
         void onPlaybackUpdate(boolean isPlaying, boolean isBuffering, double positionSec, double durationSec, String trackId);
+        void onTrackChanged(String trackId);
         void onTrackEnded(String trackId);
         void onNextRequested();
         void onPrevRequested();
@@ -57,6 +107,10 @@ public class ApuPlaybackService extends MediaSessionService {
     private MediaSession mediaSession;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService ioExecutor = Executors.newCachedThreadPool();
+    private final Random random = new Random();
+
+    private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
 
     private Equalizer hardwareEq;
     private BassBoost bassBoost;
@@ -69,9 +123,20 @@ public class ApuPlaybackService extends MediaSessionService {
 
     private volatile String currentTrackId = "";
     private volatile String currentVideoId = "";
-    private volatile String currentQuality = "high";
+    private volatile String currentTitle = "APU Music";
+    private volatile String currentArtist = "Ready to play";
+    private volatile String currentQuality = "lossless";
+    private volatile Bitmap currentArtBitmap = null;
     private volatile boolean retriedOnceForTrack = false;
     private volatile int loadGeneration = 0;
+    private volatile boolean isInForeground = false;
+
+    // Native mirror of playback queue so screen-off track transitions NEVER stop when WebView JS sleeps!
+    private final Object queueLock = new Object();
+    private final List<QueueEntry> nativeQueue = new ArrayList<>();
+    private volatile String repeatMode = "all";
+    private volatile boolean shuffleEnabled = false;
+    private volatile boolean stopAtTrackEnd = false;
 
     private final Runnable progressTicker = new Runnable() {
         @Override
@@ -79,7 +144,7 @@ public class ApuPlaybackService extends MediaSessionService {
             if (exoPlayer != null) {
                 emitState();
             }
-            mainHandler.postDelayed(this, 500);
+            mainHandler.postDelayed(this, 600);
         }
     };
 
@@ -95,6 +160,9 @@ public class ApuPlaybackService extends MediaSessionService {
     public void onCreate() {
         super.onCreate();
         activeInstance = this;
+
+        ensureNotificationChannel();
+        initPowerLocks();
 
         Map<String, String> defaultHeaders = new HashMap<>();
         defaultHeaders.put("User-Agent", ApuHttpClient.CHROME_UA);
@@ -117,17 +185,30 @@ public class ApuPlaybackService extends MediaSessionService {
         exoPlayer.addListener(new Player.Listener() {
             @Override
             public void onIsPlayingChanged(boolean isPlaying) {
+                if (isPlaying) {
+                    acquirePowerLocks();
+                    promoteToForeground();
+                } else {
+                    if (exoPlayer == null || exoPlayer.getPlaybackState() != Player.STATE_BUFFERING) {
+                        releasePowerLocks();
+                    }
+                    updateForegroundNotificationIfActive();
+                }
                 emitState();
             }
 
             @Override
             public void onPlaybackStateChanged(int playbackState) {
+                if (playbackState == Player.STATE_BUFFERING) {
+                    acquirePowerLocks();
+                } else if (playbackState == Player.STATE_IDLE || playbackState == Player.STATE_ENDED) {
+                    if (exoPlayer == null || !exoPlayer.getPlayWhenReady()) {
+                        releasePowerLocks();
+                    }
+                }
                 emitState();
                 if (playbackState == Player.STATE_ENDED) {
-                    PlaybackEventListener l = listener;
-                    if (l != null && !currentTrackId.isEmpty()) {
-                        l.onTrackEnded(currentTrackId);
-                    }
+                    handleNativeTrackEnded();
                 }
             }
 
@@ -148,6 +229,7 @@ public class ApuPlaybackService extends MediaSessionService {
                     retryCurrentYouTubeStream();
                     return;
                 }
+                releasePowerLocks();
                 PlaybackEventListener l = listener;
                 if (l != null) {
                     l.onPlaybackError(currentTrackId, error.getMessage() != null ? error.getMessage() : "Playback error");
@@ -189,14 +271,15 @@ public class ApuPlaybackService extends MediaSessionService {
 
             @Override
             public void seekToNext() {
-                PlaybackEventListener l = listener;
-                if (l != null) l.onNextRequested();
+                if (!advanceNativeQueue(1)) {
+                    PlaybackEventListener l = listener;
+                    if (l != null) l.onNextRequested();
+                }
             }
 
             @Override
             public void seekToNextMediaItem() {
-                PlaybackEventListener l = listener;
-                if (l != null) l.onNextRequested();
+                seekToNext();
             }
 
             @Override
@@ -205,8 +288,10 @@ public class ApuPlaybackService extends MediaSessionService {
                     exoPlayer.seekTo(0);
                     return;
                 }
-                PlaybackEventListener l = listener;
-                if (l != null) l.onPrevRequested();
+                if (!advanceNativeQueue(-1)) {
+                    PlaybackEventListener l = listener;
+                    if (l != null) l.onPrevRequested();
+                }
             }
 
             @Override
@@ -219,6 +304,126 @@ public class ApuPlaybackService extends MediaSessionService {
         mainHandler.post(progressTicker);
     }
 
+    private void ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null && nm.getNotificationChannel(CHANNEL_ID) == null) {
+                NotificationChannel channel = new NotificationChannel(
+                    CHANNEL_ID,
+                    "APU Music Playback",
+                    NotificationManager.IMPORTANCE_LOW
+                );
+                channel.setDescription("Keeps APU Music playing continuously when the screen is off");
+                channel.setShowBadge(false);
+                channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                nm.createNotificationChannel(channel);
+            }
+        }
+    }
+
+    private void initPowerLocks() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ApuMusic::PlaybackWakeLock");
+                wakeLock.setReferenceCounted(false);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "WakeLock init failed: " + e.getMessage());
+        }
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm != null) {
+                int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                    ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                wifiLock = wm.createWifiLock(mode, "ApuMusic::PlaybackWifiLock");
+                wifiLock.setReferenceCounted(false);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "WifiLock init failed: " + e.getMessage());
+        }
+    }
+
+    private void acquirePowerLocks() {
+        try {
+            if (wakeLock != null && !wakeLock.isHeld()) {
+                // Max 6-hour safety timeout, re-acquired cleanly on every track transition
+                wakeLock.acquire(6 * 60 * 60 * 1000L);
+            }
+        } catch (Exception ignored) {}
+        try {
+            if (wifiLock != null && !wifiLock.isHeld()) {
+                wifiLock.acquire();
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void releasePowerLocks() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) {
+                wakeLock.release();
+            }
+        } catch (Exception ignored) {}
+        try {
+            if (wifiLock != null && wifiLock.isHeld()) {
+                wifiLock.release();
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private Notification buildForegroundNotification() {
+        Intent openIntent = new Intent(this, MainActivity.class);
+        openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            piFlags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        PendingIntent contentIntent = PendingIntent.getActivity(this, 0, openIntent, piFlags);
+
+        boolean playing = exoPlayer != null && (exoPlayer.isPlaying() || exoPlayer.getPlayWhenReady());
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(currentTitle)
+            .setContentText(currentArtist)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentIntent(contentIntent)
+            .setOngoing(playing)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setPriority(NotificationCompat.PRIORITY_LOW);
+
+        if (currentArtBitmap != null) {
+            builder.setLargeIcon(currentArtBitmap);
+        }
+        return builder.build();
+    }
+
+    private void promoteToForeground() {
+        try {
+            Notification notif = buildForegroundNotification();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(FOREGROUND_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+            } else {
+                startForeground(FOREGROUND_NOTIF_ID, notif);
+            }
+            isInForeground = true;
+        } catch (Exception e) {
+            Log.w(TAG, "startForeground warning: " + e.getMessage());
+        }
+    }
+
+    private void updateForegroundNotificationIfActive() {
+        if (!isInForeground) return;
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.notify(FOREGROUND_NOTIF_ID, buildForegroundNotification());
+            }
+        } catch (Exception ignored) {}
+    }
+
     @Nullable
     @Override
     public MediaSession onGetSession(MediaSession.ControllerInfo controllerInfo) {
@@ -228,7 +433,130 @@ public class ApuPlaybackService extends MediaSessionService {
     @Override
     public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
         super.onStartCommand(intent, flags, startId);
+        // Immediately satisfy startForegroundService() contract so Android never kills the service after 5s or 5m!
+        promoteToForeground();
         return START_STICKY;
+    }
+
+    @Override
+    public void onTaskRemoved(@Nullable Intent rootIntent) {
+        // Keep playing uninterrupted if user turns off screen or clears recents while music is playing!
+        if (exoPlayer == null || (!exoPlayer.isPlaying() && !exoPlayer.getPlayWhenReady())) {
+            releasePowerLocks();
+            stopSelf();
+        }
+    }
+
+    public void syncQueue(
+        List<QueueEntry> entries,
+        String newRepeatMode,
+        boolean newShuffle,
+        boolean newStopAtTrackEnd,
+        String quality
+    ) {
+        synchronized (queueLock) {
+            nativeQueue.clear();
+            if (entries != null) {
+                nativeQueue.addAll(entries);
+            }
+        }
+        if (newRepeatMode != null && !newRepeatMode.isEmpty()) {
+            repeatMode = newRepeatMode;
+        }
+        shuffleEnabled = newShuffle;
+        stopAtTrackEnd = newStopAtTrackEnd;
+        if (quality != null && !quality.isEmpty()) {
+            currentQuality = quality;
+        }
+    }
+
+    private void handleNativeTrackEnded() {
+        if (stopAtTrackEnd) {
+            stopAtTrackEnd = false;
+            releasePowerLocks();
+            PlaybackEventListener l = listener;
+            if (l != null && !currentTrackId.isEmpty()) {
+                l.onTrackEnded(currentTrackId);
+            }
+            return;
+        }
+
+        if ("one".equals(repeatMode) && exoPlayer != null) {
+            acquirePowerLocks();
+            exoPlayer.seekTo(0);
+            exoPlayer.play();
+            return;
+        }
+
+        // Advance natively in Java so screen-off playback NEVER stops when WebView JS is frozen!
+        if (advanceNativeQueue(1)) {
+            return;
+        }
+
+        // Fallback to JS handler if native queue is empty
+        PlaybackEventListener l = listener;
+        if (l != null && !currentTrackId.isEmpty()) {
+            l.onTrackEnded(currentTrackId);
+        }
+    }
+
+    private boolean advanceNativeQueue(int delta) {
+        QueueEntry nextEntry = null;
+        synchronized (queueLock) {
+            int size = nativeQueue.size();
+            if (size == 0) return false;
+
+            int currentIdx = -1;
+            for (int i = 0; i < size; i++) {
+                if (nativeQueue.get(i).id.equals(currentTrackId)) {
+                    currentIdx = i;
+                    break;
+                }
+            }
+
+            if (delta > 0 && shuffleEnabled && size > 1) {
+                int pick = currentIdx;
+                for (int tries = 0; tries < 6 && pick == currentIdx; tries++) {
+                    pick = random.nextInt(size);
+                }
+                nextEntry = nativeQueue.get(pick);
+            } else if (delta > 0) {
+                int nextIdx = currentIdx + 1;
+                if (nextIdx >= size) {
+                    if ("all".equals(repeatMode)) {
+                        nextIdx = 0;
+                    } else {
+                        return false;
+                    }
+                }
+                nextEntry = nativeQueue.get(nextIdx);
+            } else {
+                int prevIdx = (currentIdx <= 0 ? size - 1 : currentIdx - 1);
+                nextEntry = nativeQueue.get(prevIdx);
+            }
+        }
+
+        if (nextEntry == null) return false;
+
+        final QueueEntry target = nextEntry;
+        PlaybackEventListener l = listener;
+        if (l != null) {
+            l.onTrackChanged(target.id);
+        }
+        playTrack(
+            target.id,
+            target.videoId,
+            target.audioUrl,
+            target.localUri,
+            target.title,
+            target.artist,
+            target.album,
+            target.coverUrl,
+            0L,
+            true,
+            currentQuality
+        );
+        return true;
     }
 
     public void playTrack(
@@ -247,8 +575,13 @@ public class ApuPlaybackService extends MediaSessionService {
         final int gen = ++loadGeneration;
         currentTrackId = trackId == null ? "" : trackId;
         currentVideoId = videoId == null ? "" : videoId;
-        currentQuality = (quality == null || quality.isEmpty()) ? "high" : quality;
+        currentTitle = (title != null && !title.isEmpty()) ? title : "APU Music";
+        currentArtist = (artist != null && !artist.isEmpty()) ? artist : "Unknown Artist";
+        currentQuality = (quality == null || quality.isEmpty()) ? "lossless" : quality;
         retriedOnceForTrack = false;
+
+        acquirePowerLocks();
+        mainHandler.post(this::promoteToForeground);
 
         ioExecutor.execute(() -> {
             try {
@@ -286,15 +619,23 @@ public class ApuPlaybackService extends MediaSessionService {
 
                 // Load cover art bytes asynchronously for crisp Android lock-screen notification art
                 byte[] artBytes = fetchArtworkBytes(coverUrl);
+                Bitmap artBmp = null;
+                if (artBytes != null && artBytes.length > 0) {
+                    try {
+                        artBmp = BitmapFactory.decodeByteArray(artBytes, 0, artBytes.length);
+                    } catch (Throwable ignored) {}
+                }
 
                 if (gen != loadGeneration) return;
 
                 final Uri finalUri = playableUri;
+                final Bitmap finalBmp = artBmp;
                 mainHandler.post(() -> {
                     if (gen != loadGeneration || exoPlayer == null) return;
+                    currentArtBitmap = finalBmp;
                     MediaMetadata.Builder metaBuilder = new MediaMetadata.Builder()
-                        .setTitle(title != null ? title : "APU Music")
-                        .setArtist(artist != null ? artist : "Unknown Artist")
+                        .setTitle(currentTitle)
+                        .setArtist(currentArtist)
                         .setAlbumTitle(album != null ? album : "APU Music");
                     if (artBytes != null && artBytes.length > 0) {
                         metaBuilder.setArtworkData(artBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER);
@@ -314,6 +655,7 @@ public class ApuPlaybackService extends MediaSessionService {
                     }
                     exoPlayer.prepare();
                     exoPlayer.setPlayWhenReady(autoPlay);
+                    promoteToForeground();
                     emitState();
                 });
             } catch (Exception e) {
@@ -331,6 +673,7 @@ public class ApuPlaybackService extends MediaSessionService {
         final String vid = currentVideoId;
         final String tid = currentTrackId;
         final int gen = loadGeneration;
+        acquirePowerLocks();
         ioExecutor.execute(() -> {
             try {
                 ApuStreamExtractor.StreamResult res = ApuStreamExtractor.resolveAudioStream(this, vid, currentQuality);
@@ -349,8 +692,10 @@ public class ApuPlaybackService extends MediaSessionService {
                     exoPlayer.seekTo(pos);
                     exoPlayer.prepare();
                     exoPlayer.setPlayWhenReady(true);
+                    promoteToForeground();
                 });
             } catch (Exception e) {
+                releasePowerLocks();
                 PlaybackEventListener l = listener;
                 if (l != null) l.onPlaybackError(tid, e.getMessage() != null ? e.getMessage() : "Retry failed");
             }
@@ -375,6 +720,8 @@ public class ApuPlaybackService extends MediaSessionService {
         mainHandler.post(() -> {
             if (exoPlayer != null) {
                 exoPlayer.pause();
+                releasePowerLocks();
+                updateForegroundNotificationIfActive();
                 emitState();
             }
         });
@@ -383,6 +730,8 @@ public class ApuPlaybackService extends MediaSessionService {
     public void resume() {
         mainHandler.post(() -> {
             if (exoPlayer != null) {
+                acquirePowerLocks();
+                promoteToForeground();
                 exoPlayer.play();
                 emitState();
             }
@@ -395,6 +744,7 @@ public class ApuPlaybackService extends MediaSessionService {
                 exoPlayer.stop();
                 currentTrackId = "";
                 currentVideoId = "";
+                releasePowerLocks();
                 emitState();
             }
         });
@@ -523,6 +873,7 @@ public class ApuPlaybackService extends MediaSessionService {
     @Override
     public void onDestroy() {
         mainHandler.removeCallbacks(progressTicker);
+        releasePowerLocks();
         releaseAudioEffects();
         if (mediaSession != null) {
             mediaSession.release();

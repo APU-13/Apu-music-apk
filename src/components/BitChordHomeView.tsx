@@ -79,13 +79,116 @@ interface BitChordHomeViewProps {
   hideHomeMoods?: boolean;
   hideRecents?: boolean;
   hideHomeVideos?: boolean;
+  userName?: string | null;
 }
 
-function getGreeting(): string {
-  const hr = new Date().getHours();
-  if (hr < 12) return 'Good Morning';
-  if (hr < 18) return 'Good Afternoon';
-  return 'Good Evening';
+const MUSIC_QUOTES: readonly string[] = [
+  "Never be ashamed of trying. Effortlessness is a myth.",
+  "I'm intimidated by the fear of being average.",
+  "You are not the opinion of someone who doesn't know you.",
+  "Fearless is getting back up and fighting for what you want over and over again.",
+  "I've always strived to be successful, not famous.",
+  "People haven't always been there for me, but music always has.",
+  "Everything I learn, I synthesize into music.",
+  "Songwriting is the ultimate form of self-expression.",
+  "If you're horrible to me, I'm going to write a song about it, and you won't like it.",
+  "Music is art, and art is important and rare.",
+  "No matter what happens in life, be good to people.",
+  "A lot of the time, when we lose things, we gain things too.",
+  "You're always going to know more in the future than you know now.",
+  "People are going to judge you anyway, so you might as well do what you want.",
+  "Just be yourself, there is no one better.",
+  "I had a marvelous time ruining everything.",
+  "Long live all the magic we made.",
+  "Everything you lose is a step you take.",
+  "I don't dress for women, I don't dress for men, lately I've been dressing for revenge.",
+  "Step into the daylight and let it go.",
+];
+
+const QUOTE_STORAGE_KEY = 'apu_music_home_quote_v1';
+const QUOTE_ROTATE_MS = 10 * 60 * 1000; // 10 minutes
+
+interface QuoteDeckState {
+  order: number[];
+  cursor: number;
+  updatedAt: number;
+}
+
+function createShuffledOrder(excludeFirst?: number): number[] {
+  const arr = MUSIC_QUOTES.map((_, i) => i);
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = arr[i];
+    arr[i] = arr[j];
+    arr[j] = tmp;
+  }
+  if (excludeFirst !== undefined && arr[0] === excludeFirst && arr.length > 1) {
+    const tmp = arr[0];
+    arr[0] = arr[1];
+    arr[1] = tmp;
+  }
+  return arr;
+}
+
+function loadOrAdvanceQuoteDeck(forceAdvance = false): QuoteDeckState {
+  const now = Date.now();
+  try {
+    const raw = localStorage.getItem(QUOTE_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as QuoteDeckState;
+      if (
+        Array.isArray(parsed.order) &&
+        parsed.order.length === MUSIC_QUOTES.length &&
+        typeof parsed.cursor === 'number' &&
+        typeof parsed.updatedAt === 'number'
+      ) {
+        const elapsed = now - parsed.updatedAt;
+        if (!forceAdvance && elapsed >= 0 && elapsed < QUOTE_ROTATE_MS) {
+          return parsed;
+        }
+        const steps = forceAdvance ? 1 : Math.max(1, Math.floor(elapsed / QUOTE_ROTATE_MS));
+        const nextCursor = parsed.cursor + steps;
+        if (nextCursor < parsed.order.length) {
+          const nextState: QuoteDeckState = {
+            order: parsed.order,
+            cursor: nextCursor,
+            updatedAt: now,
+          };
+          localStorage.setItem(QUOTE_STORAGE_KEY, JSON.stringify(nextState));
+          return nextState;
+        }
+        const currentQuoteIdx = parsed.order[parsed.cursor % parsed.order.length];
+        const reshuffled: QuoteDeckState = {
+          order: createShuffledOrder(currentQuoteIdx),
+          cursor: 0,
+          updatedAt: now,
+        };
+        localStorage.setItem(QUOTE_STORAGE_KEY, JSON.stringify(reshuffled));
+        return reshuffled;
+      }
+    }
+  } catch {
+    // fallback to fresh deck
+  }
+  const fresh: QuoteDeckState = {
+    order: createShuffledOrder(),
+    cursor: 0,
+    updatedAt: now,
+  };
+  try {
+    localStorage.setItem(QUOTE_STORAGE_KEY, JSON.stringify(fresh));
+  } catch {
+    // ignore storage errors
+  }
+  return fresh;
+}
+
+function getGreeting(now: Date = new Date()): string {
+  const hr = now.getHours();
+  if (hr >= 5 && hr < 12) return 'Good Morning';
+  if (hr >= 12 && hr < 17) return 'Good Afternoon';
+  if (hr >= 17 && hr < 21) return 'Good Evening';
+  return 'Good Night';
 }
 
 function fmtTime(sec: number): string {
@@ -121,7 +224,10 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
   hideHomeMoods = false,
   hideRecents = false,
   hideHomeVideos = false,
+  userName,
 }) => {
+  const [greeting, setGreeting] = useState<string>(() => getGreeting());
+  const [quoteDeck, setQuoteDeck] = useState<QuoteDeckState>(() => loadOrAdvanceQuoteDeck(false));
   const [chips, setChips] = useState<HomeMoodChip[]>([]);
   const [activeMoodParams, setActiveMoodParams] = useState<string>('');
   const [quickPicks, setQuickPicks] = useState<Track[]>([]);
@@ -131,6 +237,35 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
 
   const [openedCollection, setOpenedCollection] = useState<BrowseCollection | null>(null);
   const [collectionLoading, setCollectionLoading] = useState(false);
+
+  // Keep greeting strictly synced with real local device clock & shuffle quote every 10 minutes
+  useEffect(() => {
+    const syncClockAndQuote = () => {
+      setGreeting(getGreeting(new Date()));
+      setQuoteDeck((prev) => {
+        if (Date.now() - prev.updatedAt >= QUOTE_ROTATE_MS) {
+          return loadOrAdvanceQuoteDeck(false);
+        }
+        return prev;
+      });
+    };
+
+    syncClockAndQuote();
+    const timer = window.setInterval(syncClockAndQuote, 30_000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') syncClockAndQuote();
+    };
+    window.addEventListener('focus', syncClockAndQuote);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', syncClockAndQuote);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
+
+  const activeQuote = MUSIC_QUOTES[quoteDeck.order[quoteDeck.cursor] ?? 0] ?? MUSIC_QUOTES[0];
+  const firstName = userName?.trim().split(/\s+/)[0] || '';
 
   // Load real YouTube Music Home feed & Mood Chips (BitChord / Apple Music Home)
   useEffect(() => {
@@ -461,36 +596,49 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
 
   return (
     <div className="space-y-9">
-      {/* 1. BIT-CHORD / APPLE MUSIC HOME HEADER + LIVE MOOD FILTER CHIPS */}
+      {/* 1. HOME GREETING, SHUFFLING MUSIC QUOTE & LIVE MOOD FILTER CHIPS */}
       <section className="space-y-4">
-        <div className="flex items-end justify-between gap-4">
-          <div>
-            <p className="text-xs font-semibold uppercase tracking-wider text-[#fa233b] dark:text-[#ff375f]">
-              {getGreeting()}
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0 space-y-1.5">
+            <p className="text-xs font-semibold uppercase tracking-wider apu-accent-text">
+              {firstName ? `${greeting}, ${firstName}` : greeting}
             </p>
-            <h1 className="text-3xl sm:text-4xl font-display font-bold tracking-tight mt-0.5">
+            <h1 className="text-3xl sm:text-4xl font-display font-bold tracking-tight">
               Home
             </h1>
+            <button
+              type="button"
+              onClick={() => setQuoteDeck(loadOrAdvanceQuoteDeck(true))}
+              title="Shuffles every 10 minutes · Tap for next quote"
+              className="group text-left block pt-0.5 max-w-2xl"
+            >
+              <p
+                className="text-xs sm:text-sm italic text-zinc-600 dark:text-zinc-300/90 leading-relaxed pl-3 border-l-2 transition-all duration-500 group-hover:text-zinc-900 dark:group-hover:text-white"
+                style={{ borderColor: 'var(--apu-accent)' }}
+              >
+                &ldquo;{activeQuote}&rdquo;
+              </p>
+            </button>
           </div>
           <button
             type="button"
             onClick={onOpenMoodMix}
-            className="min-h-[40px] px-4 rounded-xl bg-[#fa243c]/12 text-[#fa233b] dark:bg-[#fa243c]/20 dark:text-[#ff375f] font-semibold text-xs flex items-center gap-1.5 hover:bg-[#fa243c]/25 transition-colors whitespace-nowrap shrink-0"
+            className="min-h-[40px] px-3.5 sm:px-4 rounded-xl apu-accent-soft font-semibold text-xs flex items-center gap-1.5 hover:opacity-90 transition-all whitespace-nowrap shrink-0 mt-1"
           >
             <Sparkles className="w-3.5 h-3.5" />
             AI Mood Mix
           </button>
         </div>
 
-        {/* BitChord Horizontal Mood Filter Chips */}
+        {/* Horizontal Mood Filter Chips */}
         {!hideHomeMoods && !effectiveOfflineMode && isOnline && chips.length > 0 && (
           <div className="flex items-center gap-2 overflow-x-auto pb-1">
             <button
               type="button"
               onClick={() => setActiveMoodParams('')}
-              className={`min-h-[36px] px-4 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+              className={`min-h-[36px] px-4 rounded-xl text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
                 activeMoodParams === ''
-                  ? 'bg-[#fa2d48] text-white shadow-sm'
+                  ? 'apu-accent-bg text-white shadow-sm'
                   : 'bg-zinc-200/75 dark:bg-[#1c1c1e] text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-[#2c2c2e]'
               }`}
             >
@@ -503,9 +651,9 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
                   key={chip.label}
                   type="button"
                   onClick={() => setActiveMoodParams(active ? '' : chip.params)}
-                  className={`min-h-[36px] px-4 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  className={`min-h-[36px] px-4 rounded-xl text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
                     active
-                      ? 'bg-[#fa2d48] text-white shadow-sm'
+                      ? 'apu-accent-bg text-white shadow-sm'
                       : 'bg-zinc-200/75 dark:bg-[#1c1c1e] text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-[#2c2c2e]'
                   }`}
                 >

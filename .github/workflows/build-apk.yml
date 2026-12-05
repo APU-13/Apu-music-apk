@@ -70,14 +70,14 @@ jobs:
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
           UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
           ALIGNED_APK="app/build/outputs/apk/release/app-release-aligned.apk"
-          SIGNED_APK="../APU-Music.apk"
+          SIGNED_APK="../APU-Music-1.9.apk"
 
           keytool -genkeypair -v \
             -keystore release-key.jks \
             -alias apumusic \
             -keyalg RSA -keysize 2048 -validity 10000 \
             -storepass apumusic2026 -keypass apumusic2026 \
-            -dname "CN=APU Music, OU=Mobile, O=APU Music, L=India, ST=WB, C=IN"
+            -dname "CN=APU Music, OU=Mobile, O=APU, L=India, ST=WB, C=IN"
 
           "$BUILD_TOOLS/zipalign" -v -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
           "$BUILD_TOOLS/apksigner" sign \
@@ -94,20 +94,21 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: APU-Music-APK
-          path: APU-Music.apk
+          path: APU-Music-1.9.apk
           retention-days: 30
 
       - name: Publish APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.0.${{ github.run_number }}
-          name: APU Music v2.0.${{ github.run_number }} (Full Native Engine APK)
+          tag_name: v1.9.${{ github.run_number }}
+          name: APU Music 1.9 (Build ${{ github.run_number }})
           body: |
-            Standalone signed Android APK for **APU Music v2.0 (BitChord Native Engine)**.
-            - Direct On-Device YouTube Music Search, Home, Explore, Artist/Album & Synced Lyrics (no external server required)
+            Standalone signed Android APK for **APU Music 1.9** by **APU**.
+            - Direct On-Device YouTube Music Search, Home, Explore, Artist/Album & Synced Lyrics
             - Native AndroidX Media3 (ExoPlayer) Foreground Service with lock-screen & background audio playback
-            - NewPipeExtractor high-bitrate audio streaming & real offline downloads to phone storage
-            - Native Google / YouTube Music Sign-In with personalized feeds
+            - Playable Motion Cover & Music Video inside the Now Playing album frame
+            - Lossless, High, Medium & Low offline downloads saved to phone storage
+            - Native Google / YouTube Music Sign-In, Favorite Artists & Favorite Songs
             - Android Hardware Equalizer, Bass Boost, Skip Silence & Local Phone Music Scanner
-          files: APU-Music.apk
+          files: APU-Music-1.9.apk
           make_latest: true

@@ -1119,7 +1119,7 @@ export async function directFetchLyrics(
   });
   const res = await transport(`https://lrclib.net/api/search?${params.toString()}`, {
     method: 'GET',
-    headers: { 'User-Agent': 'APU-Music/2.0 (https://github.com/APU-13/Apu-music-apk)' },
+    headers: { 'User-Agent': 'APU-Music/1.9 (https://github.com/APU-13/APU-Music)' },
   });
   if (res.status < 200 || res.status >= 300) {
     return { source: 'lrclib', synced: false, lines: [] };
@@ -1456,7 +1456,7 @@ export async function directFetchAppleMotionCover(
     const result = {
       videoUrl: bestSquare || bestTall,
       portraitUrl: bestTall || bestSquare,
-      source: bestSquare || bestTall ? 'Apple Music Motion' : 'none',
+      source: bestSquare || bestTall ? 'Motion Cover' : 'none',
     };
 
     appleCanvasCache.set(cacheKey, {

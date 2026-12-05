@@ -1496,7 +1496,7 @@ app.get('/api/canvas/apple', async (req, res) => {
     const result = {
       videoUrl: bestSquare || bestTall,
       portraitUrl: bestTall || bestSquare,
-      source: bestSquare || bestTall ? 'Apple Music Motion' : 'none',
+      source: bestSquare || bestTall ? 'Motion Cover' : 'none',
     };
     serverAppleCanvasCache.set(cacheKey, {
       ...result,

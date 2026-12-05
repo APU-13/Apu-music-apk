@@ -75,7 +75,7 @@ export const JamRoomView: React.FC<JamRoomViewProps> = ({
             APU Jam · Listen With Friends
           </h2>
           <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-1">
-            Real-time synchronized playback rooms inspired by LastWave Jam. Start a session or enter a friend’s room code.
+            Real-time synchronized playback rooms by APU Music. Start a session or enter a friend&apos;s room code.
           </p>
         </div>
 

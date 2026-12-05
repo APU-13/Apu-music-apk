@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.os.Build;
 import android.webkit.CookieManager;
 import androidx.activity.result.ActivityResult;
+import androidx.core.content.ContextCompat;
 import androidx.media3.common.util.UnstableApi;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -17,8 +18,10 @@ import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -67,6 +70,13 @@ public class ApuNativePlugin extends Plugin {
             }
 
             @Override
+            public void onTrackChanged(String trackId) {
+                JSObject data = new JSObject();
+                data.put("trackId", trackId);
+                notifyListeners("trackChanged", data);
+            }
+
+            @Override
             public void onTrackEnded(String trackId) {
                 JSObject data = new JSObject();
                 data.put("trackId", trackId);
@@ -96,15 +106,23 @@ public class ApuNativePlugin extends Plugin {
     private void ensureServiceStarted() {
         try {
             Intent intent = new Intent(getContext(), ApuPlaybackService.class);
-            getContext().startService(intent);
-        } catch (Exception ignored) {}
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ContextCompat.startForegroundService(getContext(), intent);
+            } else {
+                getContext().startService(intent);
+            }
+        } catch (Exception e) {
+            try {
+                getContext().startService(new Intent(getContext(), ApuPlaybackService.class));
+            } catch (Exception ignored) {}
+        }
     }
 
     @PluginMethod
     public void getCapabilities(PluginCall call) {
         JSObject ret = new JSObject();
         ret.put("nativeEngine", true);
-        ret.put("version", "2.0.3");
+        ret.put("version", "1.9");
         ret.put("media3", true);
         ret.put("newPipe", true);
         ret.put("hardwareEq", true);
@@ -246,6 +264,45 @@ public class ApuNativePlugin extends Plugin {
             );
             call.resolve();
         });
+    }
+
+    @PluginMethod
+    public void syncQueue(PluginCall call) {
+        JSArray tracksArr = call.getArray("tracks");
+        String repeatMode = call.getString("repeatMode", "all");
+        Boolean shuffle = call.getBoolean("shuffle", false);
+        Boolean stopAtTrackEnd = call.getBoolean("stopAtTrackEnd", false);
+        String quality = call.getString("quality", "lossless");
+
+        List<ApuPlaybackService.QueueEntry> list = new ArrayList<>();
+        if (tracksArr != null) {
+            for (int i = 0; i < tracksArr.length(); i++) {
+                JSONObject obj = tracksArr.optJSONObject(i);
+                if (obj == null) continue;
+                list.add(new ApuPlaybackService.QueueEntry(
+                    obj.optString("id", ""),
+                    obj.optString("videoId", ""),
+                    obj.optString("audioUrl", ""),
+                    obj.optString("localUri", ""),
+                    obj.optString("title", "APU Music"),
+                    obj.optString("artist", "Artist"),
+                    obj.optString("album", "APU Music"),
+                    obj.optString("coverUrl", "")
+                ));
+            }
+        }
+
+        ApuPlaybackService svc = ApuPlaybackService.getInstance();
+        if (svc != null) {
+            svc.syncQueue(
+                list,
+                repeatMode,
+                Boolean.TRUE.equals(shuffle),
+                Boolean.TRUE.equals(stopAtTrackEnd),
+                quality
+            );
+        }
+        call.resolve();
     }
 
     @PluginMethod

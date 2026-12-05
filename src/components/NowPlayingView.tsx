@@ -3,6 +3,7 @@ import Hls from 'hls.js';
 import {
   ArrowDown,
   ArrowUp,
+  AudioLines,
   Check,
   ChevronDown,
   Clock,
@@ -44,6 +45,7 @@ import type {
   ScrobbleEntry,
   Track,
 } from '../types/music';
+import type { AlbumPalette } from '../utils/albumTheme';
 import { apiUrl } from '../utils/apiBase';
 import { hasNativeAndroidEngine, nativeResolveVideoStream } from '../utils/nativeBridge';
 
@@ -54,6 +56,7 @@ interface NowPlayingViewProps {
   initialPanel?: NowPlayingPanelMode;
   onClose: () => void;
   track: Track;
+  albumPalette?: AlbumPalette;
   queueTracks: Track[];
   scrobbleHistory: ScrobbleEntry[];
   isPlaying: boolean;
@@ -84,6 +87,7 @@ interface NowPlayingViewProps {
   onToggleFavoriteArtist: () => void;
   onDownloadWithQuality: (quality: AudioQualityTier) => void;
   onRemoveDownload: () => void;
+  onSelectStreamQuality?: (quality: AudioQualityTier) => void;
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
   onChangeLyricStyle: (style: LyricStyle) => void;
@@ -151,6 +155,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
   initialPanel = 'player',
   onClose,
   track,
+  albumPalette,
   queueTracks,
   scrobbleHistory,
   isPlaying,
@@ -181,6 +186,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
   onToggleFavoriteArtist,
   onDownloadWithQuality,
   onRemoveDownload,
+  onSelectStreamQuality,
   onToggleShuffle,
   onCycleRepeat,
   onChangeLyricStyle,
@@ -200,8 +206,9 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
   const [panel, setPanel] = useState<NowPlayingPanelMode>(initialPanel);
   const [queueSubTab, setQueueSubTab] = useState<'upnext' | 'history'>('upnext');
   const [downloadSheetOpen, setDownloadSheetOpen] = useState(false);
+  const [qualitySheetOpen, setQualitySheetOpen] = useState(false);
 
-  // BitChord Animated Cover Art (Apple Music Motion HLS .m3u8) state
+  // Animated Cover Art (Motion HLS .m3u8) state
   const [motionCoverUrl, setMotionCoverUrl] = useState<string | null>(null);
   const [motionReady, setMotionReady] = useState(false);
   const motionVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -224,6 +231,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
       setPanel(initialPanel);
     } else {
       setDownloadSheetOpen(false);
+      setQualitySheetOpen(false);
     }
   }, [isOpen, initialPanel]);
 
@@ -233,12 +241,13 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (downloadSheetOpen) setDownloadSheetOpen(false);
+        else if (qualitySheetOpen) setQualitySheetOpen(false);
         else onClose();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [isOpen, downloadSheetOpen, onClose]);
+  }, [isOpen, downloadSheetOpen, qualitySheetOpen, onClose]);
 
   // 1. Fetch BitChord Apple Music Motion Artwork (.m3u8) for animated album cover
   useEffect(() => {
@@ -447,39 +456,45 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
       aria-label="Now Playing"
       className="fixed inset-0 z-50 flex flex-col bg-[#08080a] text-white overflow-hidden select-none"
     >
-      {/* BitChord Dynamic Ambient Artwork Backdrop (respects Player Theme & Reduce Blur) */}
-      <div className="absolute inset-0 pointer-events-none overflow-hidden" aria-hidden="true">
-        {prefs.playerTheme === 'legacy' ? (
-          <div
-            className="absolute inset-0 transition-all duration-1000"
-            style={{
-              background: `radial-gradient(circle at 25% 20%, rgba(${track.accentRgb}, 0.55), transparent 55%), radial-gradient(circle at 80% 78%, rgba(250, 45, 72, 0.35), transparent 52%), #09090b`,
-            }}
-          />
-        ) : (
-          <>
-            <img
-              src={track.coverUrl}
-              alt=""
-              referrerPolicy="no-referrer"
-              className={`w-full h-full object-cover ${
-                prefs.playerTheme === 'simple'
-                  ? 'scale-125 blur-[50px] opacity-35'
-                  : prefs.reduceDynamicBlur
-                  ? 'scale-110 blur-[36px] opacity-40'
-                  : 'scale-125 blur-[88px] opacity-50'
-              } saturate-150 transition-all duration-700`}
-            />
-            {!prefs.disableBlendEffects && (
+      {/* Dynamic Album-Color Ambient Backdrop (60fps GPU-friendly blur & dual radial gradient) */}
+      <div className="absolute inset-0 pointer-events-none overflow-hidden apu-gpu-layer" aria-hidden="true">
+        {(() => {
+          const primaryRgb = albumPalette?.accentRgb ?? track.accentRgb ?? '250, 36, 60';
+          const secondaryRgb = albumPalette?.secondaryRgb ?? '168, 85, 247';
+          const deepBg = albumPalette?.deepBgHex ?? '#09090b';
+          if (prefs.playerTheme === 'legacy') {
+            return (
               <div
-                className="absolute inset-0"
+                className="absolute inset-0 transition-all duration-1000"
                 style={{
-                  background: `radial-gradient(circle at 30% 18%, rgba(${track.accentRgb}, 0.38), transparent 55%), linear-gradient(180deg, rgba(10,10,12,0.52) 0%, rgba(8,8,10,0.88) 65%, rgba(8,8,10,0.97) 100%)`,
+                  background: `radial-gradient(circle at 25% 18%, rgba(${primaryRgb}, 0.56), transparent 56%), radial-gradient(circle at 82% 80%, rgba(${secondaryRgb}, 0.36), transparent 54%), ${deepBg}`,
                 }}
               />
-            )}
-          </>
-        )}
+            );
+          }
+          return (
+            <>
+              <img
+                src={track.coverUrl}
+                alt=""
+                referrerPolicy="no-referrer"
+                className={`w-full h-full object-cover ${
+                  prefs.playerTheme === 'simple' || prefs.reduceDynamicBlur
+                    ? 'scale-110 blur-[18px] opacity-30'
+                    : 'scale-115 blur-[26px] opacity-38'
+                } saturate-150 will-change-transform transition-opacity duration-700`}
+              />
+              {!prefs.disableBlendEffects && (
+                <div
+                  className="absolute inset-0 transition-all duration-1000"
+                  style={{
+                    background: `radial-gradient(circle at 28% 16%, rgba(${primaryRgb}, 0.44), transparent 56%), radial-gradient(circle at 82% 76%, rgba(${secondaryRgb}, 0.28), transparent 54%), linear-gradient(180deg, rgba(10,10,12,0.45) 0%, rgba(8,8,10,0.84) 64%, rgba(8,8,10,0.96) 100%)`,
+                  }}
+                />
+              )}
+            </>
+          );
+        })()}
       </div>
 
       {/* Top Bar: Dismiss Handle, Song/Video Switcher or Mode Switcher, Utility Actions */}
@@ -580,7 +595,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                     onClick={() => handleSelectVideoMode(true)}
                     className={`min-h-[30px] px-3.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${
                       showVideoCanvas
-                        ? 'bg-[#fa2d48] text-white shadow-sm'
+                        ? 'apu-accent-bg text-white shadow-sm'
                         : 'text-white/75 hover:text-white'
                     }`}
                   >
@@ -830,13 +845,25 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   className="absolute inset-0 w-full opacity-0 cursor-pointer"
                 />
               </div>
-              <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-white/60">
+                <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-white/60">
                 <span>{fmt(currentTime)}</span>
-                <span className="truncate max-w-[190px] text-white/50">
-                  {isDownloaded
-                    ? `Offline · ${(downloadedQuality || prefs.downloadQuality).toUpperCase()}`
-                    : track.formatLabel}
-                </span>
+                <button
+                  type="button"
+                  onClick={() => setQualitySheetOpen(true)}
+                  className="px-2.5 py-0.5 rounded-lg border border-white/15 bg-white/10 hover:bg-white/15 inline-flex items-center gap-1.5 text-[11px] font-sans font-semibold text-white/95 transition-colors max-w-[200px]"
+                  aria-label="Select streaming audio quality"
+                  title="Tap to switch audio quality"
+                >
+                  <AudioLines className="w-3 h-3 apu-accent-text shrink-0" />
+                  <span className="truncate">
+                    {DOWNLOAD_TIERS.find((t) => t.id === prefs.audioQualityWifi)?.label || 'Lossless'}
+                    {isDownloaded
+                      ? ` · Offline`
+                      : prefs.audioQualityWifi === 'lossless'
+                      ? ' · 24-bit'
+                      : ''}
+                  </span>
+                </button>
                 <span>
                   {prefs.showTotalDuration
                     ? fmt(duration)
@@ -851,7 +878,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                 type="button"
                 onClick={onToggleShuffle}
                 className={`min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center transition-colors ${
-                  shuffle ? 'text-[#fa2d48]' : 'text-white/60 hover:text-white'
+                  shuffle ? 'apu-accent-text' : 'text-white/60 hover:text-white'
                 }`}
                 aria-label="Toggle shuffle"
               >
@@ -893,7 +920,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                 type="button"
                 onClick={onCycleRepeat}
                 className={`min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center transition-colors ${
-                  repeatMode !== 'off' ? 'text-[#fa2d48]' : 'text-white/60 hover:text-white'
+                  repeatMode !== 'off' ? 'apu-accent-text' : 'text-white/60 hover:text-white'
                 }`}
                 aria-label={`Repeat mode ${repeatMode}`}
               >
@@ -929,8 +956,20 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
               </div>
             )}
 
-            {/* BitChord Bottom Utility Bar (Download with Quality Sheet, Video, Speed, EQ, Sleep, Jam, Voice) */}
+            {/* Bottom Utility Bar (Audio Quality, Download Quality, Video, Speed, EQ, Sleep, Jam, Voice) */}
             <div className="flex items-center justify-between gap-1 pt-2 border-t border-white/10 overflow-x-auto">
+              <button
+                type="button"
+                onClick={() => setQualitySheetOpen(true)}
+                className="min-h-[42px] px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-semibold apu-accent-soft border apu-accent-ring transition-colors whitespace-nowrap shrink-0"
+                aria-label="Switch streaming audio quality"
+              >
+                <AudioLines className="w-4 h-4" />
+                <span>
+                  {DOWNLOAD_TIERS.find((t) => t.id === prefs.audioQualityWifi)?.label || 'Lossless'}
+                </span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => setDownloadSheetOpen(true)}
@@ -942,7 +981,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                 aria-label="Download with quality picker"
               >
                 {isDownloading ? (
-                  <Loader2 className="w-4 h-4 animate-spin text-[#fa2d48]" />
+                  <Loader2 className="w-4 h-4 animate-spin apu-accent-text" />
                 ) : isDownloaded ? (
                   <Check className="w-4 h-4" />
                 ) : (
@@ -963,7 +1002,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   onClick={onToggleVideoCanvas}
                   className={`min-h-[42px] px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                     showVideoCanvas
-                      ? 'bg-[#fa2d48] text-white'
+                      ? 'apu-accent-bg text-white'
                       : 'text-white/75 hover:text-white hover:bg-white/10'
                   }`}
                 >
@@ -1467,6 +1506,85 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                 Remove Offline Download
               </button>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Streaming Audio Quality Picker Sheet (Lossless / High / Medium / Low) */}
+      {qualitySheetOpen && (
+        <div
+          className="fixed inset-0 z-[70] bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-3 sm:p-6"
+          onClick={() => setQualitySheetOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-3xl bg-[#161618] border border-white/15 shadow-2xl p-5 space-y-4 text-white"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-11 h-11 rounded-xl apu-accent-soft border apu-accent-ring flex items-center justify-center shrink-0">
+                  <AudioLines className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="font-display font-bold text-base truncate">Audio Quality</p>
+                  <p className="text-xs text-white/65 truncate">
+                    Select live streaming quality for APU Music
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQualitySheetOpen(false)}
+                className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/15 flex items-center justify-center shrink-0"
+                aria-label="Close audio quality picker"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              {DOWNLOAD_TIERS.map((tier) => {
+                const isActive = prefs.audioQualityWifi === tier.id;
+                const isLossless = tier.id === 'lossless';
+                return (
+                  <button
+                    key={tier.id}
+                    type="button"
+                    onClick={() => {
+                      setQualitySheetOpen(false);
+                      onSelectStreamQuality?.(tier.id);
+                    }}
+                    className={`w-full p-3.5 rounded-2xl border text-left flex items-center justify-between gap-3 transition-colors ${
+                      isActive
+                        ? 'apu-accent-ring apu-accent-soft'
+                        : 'border-white/10 bg-white/[0.04] hover:bg-white/[0.08] text-white'
+                    }`}
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <span className="font-display font-bold text-sm text-white">
+                          {tier.label}
+                        </span>
+                        {isLossless && (
+                          <Sparkles className="w-3.5 h-3.5 apu-accent-text shrink-0" />
+                        )}
+                      </div>
+                      <p className="text-xs text-white/75">{tier.spec}</p>
+                      <p className="text-[11px] text-white/50">{tier.tagline}</p>
+                    </div>
+                    <div className="shrink-0">
+                      {isActive ? (
+                        <span className="w-7 h-7 rounded-full apu-accent-bg text-white flex items-center justify-center">
+                          <Check className="w-4 h-4" />
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-white/50 font-medium">Select</span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
       )}

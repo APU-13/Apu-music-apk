@@ -91,6 +91,22 @@ interface ApuNativePluginInterface {
     autoPlay?: boolean;
     quality?: string;
   }) => Promise<void>;
+  syncQueue: (opts: {
+    tracks: Array<{
+      id: string;
+      videoId?: string;
+      audioUrl?: string;
+      localUri?: string;
+      title: string;
+      artist: string;
+      album?: string;
+      coverUrl?: string;
+    }>;
+    repeatMode: 'off' | 'all' | 'one';
+    shuffle: boolean;
+    stopAtTrackEnd: boolean;
+    quality: string;
+  }) => Promise<void>;
   pause: () => Promise<void>;
   resume: () => Promise<void>;
   stop: () => Promise<void>;
@@ -371,6 +387,27 @@ export async function nativePlayTrack(opts: {
   await plugin.playTrack(opts);
 }
 
+export async function nativeSyncQueue(opts: {
+  tracks: Array<{
+    id: string;
+    videoId?: string;
+    audioUrl?: string;
+    localUri?: string;
+    title: string;
+    artist: string;
+    album?: string;
+    coverUrl?: string;
+  }>;
+  repeatMode: 'off' | 'all' | 'one';
+  shuffle: boolean;
+  stopAtTrackEnd: boolean;
+  quality: string;
+}): Promise<void> {
+  const plugin = getPlugin();
+  if (!plugin?.syncQueue) return;
+  await plugin.syncQueue(opts).catch(() => {});
+}
+
 export async function nativePause(): Promise<void> {
   await getPlugin()?.pause();
 }
@@ -461,6 +498,7 @@ export async function nativeResolveVideoStream(videoId: string): Promise<{
 
 export function subscribeNativeEvents(handlers: {
   onPlaybackUpdate?: (ev: NativePlaybackUpdate) => void;
+  onTrackChanged?: (trackId: string) => void;
   onTrackEnded?: (trackId: string) => void;
   onMediaNext?: () => void;
   onMediaPrev?: () => void;
@@ -482,6 +520,14 @@ export function subscribeNativeEvents(handlers: {
           durationSec: Number(d.durationSec || 0),
           trackId: String(d.trackId || ''),
         });
+      })
+    );
+  }
+  if (handlers.onTrackChanged) {
+    handles.push(
+      plugin.addListener('trackChanged', (d) => {
+        const tid = String(d.trackId || '');
+        if (tid) handlers.onTrackChanged?.(tid);
       })
     );
   }

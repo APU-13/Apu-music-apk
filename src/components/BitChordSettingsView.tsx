@@ -10,6 +10,8 @@ import {
   Globe,
   HardDrive,
   Headphones,
+  Info,
+  Mail,
   Moon,
   Palette,
   Radio,
@@ -20,6 +22,7 @@ import {
   Upload,
   UserCheck,
   Volume2,
+  ExternalLink,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type {
@@ -47,7 +50,8 @@ type SettingsSectionId =
   | 'local'
   | 'storage'
   | 'data'
-  | 'misc';
+  | 'misc'
+  | 'about';
 
 interface BitChordSettingsViewProps {
   user: User | null;
@@ -279,6 +283,13 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
       subtitle: `${prefs.appLanguage} · Queue, Gestures & Nerd Stats`,
       icon: Globe,
       keywords: 'misc language swipe play next repeat stop close volume bar nerd stats queue history',
+    },
+    {
+      id: 'about',
+      title: 'About / Developer',
+      subtitle: 'APURBA · APU Music 1.9 · GitHub, LinkedIn & Contact',
+      icon: Info,
+      keywords: 'about developer apurba apu email contact github linkedin website version updates',
     },
   ];
 
@@ -787,7 +798,7 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
             <div className="grid grid-cols-2 gap-2.5">
               {(
                 [
-                  { id: 'default', label: 'BitChord Sans' },
+                  { id: 'default', label: 'APU Sans' },
                   { id: 'editorial', label: 'Editorial Serif' },
                 ] as const
               ).map((f) => (
@@ -835,7 +846,7 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
           <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
             <ToggleRow
               title="Animated Cover Art"
-              subtitle="Play Apple Music motion cover video loops inside the album photo"
+              subtitle="Play animated motion cover video loops inside the album photo"
               checked={prefs.animatedCoverArt}
               onChange={(v) => onUpdatePrefs({ animatedCoverArt: v })}
             />
@@ -922,7 +933,7 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
             />
             <ToggleRow
               title="Blur Unfocused Lyrics"
-              subtitle="Softly blur inactive lyric lines like Apple Music"
+              subtitle="Softly blur inactive lyric lines while reading synced lyrics"
               checked={prefs.lyricsBlur}
               onChange={(v) => onUpdatePrefs({ lyricsBlur: v })}
             />
@@ -1309,6 +1320,117 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
       );
     }
 
+    if (section === 'about') {
+      return (
+        <div className="space-y-4">
+          {/* App Identity Card */}
+          <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-5 flex items-center gap-4">
+            <img
+              src="/pwa-192x192.png"
+              alt="APU Music"
+              width={56}
+              height={56}
+              className="w-14 h-14 rounded-2xl object-cover shadow-md shrink-0 block"
+            />
+            <div className="min-w-0">
+              <p className="text-lg font-display font-bold tracking-tight">APU Music</p>
+              <p className="text-xs text-zinc-500 dark:text-[#8e8e93] mt-0.5">
+                Version 1.9 · Developed by APU
+              </p>
+            </div>
+          </div>
+
+          {/* Developer Profile Card */}
+          <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
+            <div className="p-4 flex items-center justify-between gap-3">
+              <div>
+                <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">Developer Name</p>
+                <p className="text-sm font-display font-bold mt-0.5">APURBA</p>
+              </div>
+              <span className="text-xs font-semibold text-[#fa2d48]">APU</span>
+            </div>
+
+            <a
+              href="mailto:apurbam59@gmail.com"
+              className="p-4 flex items-center justify-between gap-3 hover:bg-zinc-50 dark:hover:bg-white/[0.03] transition-colors"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <Mail className="w-4 h-4 text-[#fa2d48] shrink-0" />
+                <div className="min-w-0">
+                  <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">Email</p>
+                  <p className="text-sm font-semibold truncate">apurbam59@gmail.com</p>
+                </div>
+              </div>
+              <ExternalLink className="w-4 h-4 text-zinc-400 shrink-0" />
+            </a>
+          </div>
+
+          {/* Official Links Card */}
+          <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
+            <a
+              href="https://github.com/APU-13"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="p-4 flex items-center justify-between gap-3 hover:bg-zinc-50 dark:hover:bg-white/[0.03] transition-colors"
+            >
+              <div>
+                <p className="text-sm font-semibold">GitHub</p>
+                <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">https://github.com/APU-13</p>
+              </div>
+              <ExternalLink className="w-4 h-4 text-zinc-400 shrink-0" />
+            </a>
+
+            <a
+              href="https://www.linkedin.com/in/apurba-mondal-460139155"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="p-4 flex items-center justify-between gap-3 hover:bg-zinc-50 dark:hover:bg-white/[0.03] transition-colors"
+            >
+              <div>
+                <p className="text-sm font-semibold">LinkedIn</p>
+                <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
+                  linkedin.com/in/apurba-mondal-460139155
+                </p>
+              </div>
+              <ExternalLink className="w-4 h-4 text-zinc-400 shrink-0" />
+            </a>
+
+            <a
+              href="https://apu-13.github.io"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="p-4 flex items-center justify-between gap-3 hover:bg-zinc-50 dark:hover:bg-white/[0.03] transition-colors"
+            >
+              <div>
+                <p className="text-sm font-semibold">Website</p>
+                <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">https://apu-13.github.io</p>
+              </div>
+              <ExternalLink className="w-4 h-4 text-zinc-400 shrink-0" />
+            </a>
+          </div>
+
+          {/* Release Repository Info */}
+          <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-4 flex items-center justify-between gap-3">
+            <div>
+              <p className="text-sm font-semibold">App Releases</p>
+              <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
+                APU-13/APU-Music · Asset prefix: APU-Music-
+              </p>
+            </div>
+            <a
+              href="https://github.com/APU-13/APU-Music/releases"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="min-h-[36px] px-3.5 rounded-xl bg-[#fa2d48]/12 text-[#fa2d48] text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#fa2d48]/20 transition-colors shrink-0"
+            >
+              Releases
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          </div>
+        </div>
+      );
+    }
+
     return null;
   };
 
@@ -1353,12 +1475,12 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
           type="search"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search all 11 settings categories..."
+          placeholder="Search settings..."
           className="w-full h-11 pl-10 pr-4 rounded-xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#1c1c1e] text-sm focus:outline-none focus:border-[#fa2d48]"
         />
       </div>
 
-      {/* Full 11-Category BitChord Grouped List */}
+      {/* Grouped Settings Categories */}
       <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
         {visibleCategories.map((cat) => {
           const Icon = cat.icon;
@@ -1384,9 +1506,50 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
         })}
       </div>
 
-      <p className="text-xs text-zinc-400 dark:text-zinc-500 text-center pt-1 pb-2">
-        APU Music · BitChord Edition v2.0.3
-      </p>
+      {/* APU Music Settings Footer */}
+      <footer className="text-center space-y-1.5 pt-3 pb-4 px-2 text-xs text-zinc-500 dark:text-[#8e8e93]">
+        <p className="font-semibold text-zinc-700 dark:text-zinc-200">APU Music 1.9</p>
+        <p className="flex flex-wrap items-center justify-center gap-x-1.5 gap-y-1">
+          <a
+            href="https://github.com/APU-13"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-[#fa2d48] hover:underline font-medium"
+          >
+            GitHub
+          </a>
+          <span aria-hidden="true">|</span>
+          <a
+            href="https://www.linkedin.com/in/apurba-mondal-460139155"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-[#fa2d48] hover:underline font-medium"
+          >
+            Developer
+          </a>
+          <span aria-hidden="true">|</span>
+          <a
+            href="mailto:apurbam59@gmail.com"
+            className="text-[#fa2d48] hover:underline font-medium"
+          >
+            Contact
+          </a>
+          <span aria-hidden="true">|</span>
+          <a
+            href="https://apu-13.github.io"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-[#fa2d48] hover:underline font-medium"
+          >
+            Website
+          </a>
+        </p>
+        <p>~YouTube Music &amp; Listen Together Backend</p>
+        <p>Made with love from APU</p>
+        <p className="italic text-[11px] text-zinc-400 dark:text-zinc-500 pt-1 max-w-md mx-auto">
+          {"People haven't always been there for me, but music always has. — Taylor Swift"}
+        </p>
+      </footer>
     </div>
   );
 };

@@ -59,7 +59,7 @@ export const SleepTimerModal: React.FC<SleepTimerModalProps> = ({
             <div>
               <p className="text-xs text-[#fa233b] dark:text-[#ff375f] font-medium">Scheduled Termination</p>
               <p className="text-2xl font-mono tabular-nums font-semibold mt-0.5">
-                {stopAtTrackEnd ? 'End of track' : formatCountdown(remainingSec ?? 0)}
+                {stopAtTrackEnd ? 'stop after this track' : formatCountdown(remainingSec ?? 0)}
               </p>
             </div>
             <button
@@ -96,7 +96,7 @@ export const SleepTimerModal: React.FC<SleepTimerModalProps> = ({
           }}
           className="w-full min-h-[44px] rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50 dark:bg-white/[0.04] hover:border-[#fa243c]/60 text-sm font-medium transition-colors"
         >
-          Stop at End of Current Track
+          stop after this track
         </button>
 
         <form
