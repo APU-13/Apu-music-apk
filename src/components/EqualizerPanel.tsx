@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { AudioLines, Headphones, Mic, RotateCcw, Sliders, Volume2 } from 'lucide-react';
+import { AudioLines, Bluetooth, Check, Headphones, Mic, RefreshCw, RotateCcw, Sliders, Volume2 } from 'lucide-react';
 import { ADAPTIVE_ENV_OFFSETS, EQ_LABELS, EQ_PRESETS } from '../data/catalog';
 import { audioEngine } from '../audio/audioEngine';
 import type { AdaptiveEnvMode } from '../types/music';
+import { HEADPHONE_EQ_PROFILES, type HeadphoneEqProfile } from '../services/headphoneEqProfiles';
 import { SpectrumVisualizer } from './SpectrumVisualizer';
 
 interface EqualizerPanelProps {
@@ -16,6 +17,12 @@ interface EqualizerPanelProps {
   automixBeta: boolean;
   isPlaying: boolean;
   accentHex: string;
+  headphoneAutoEq?: boolean;
+  activeHeadphoneProfileId?: string;
+  detectedAudioDevice?: string | null;
+  onToggleHeadphoneAutoEq?: (enabled: boolean) => void;
+  onSelectHeadphoneProfile?: (profile: HeadphoneEqProfile) => void;
+  onScanAudioDevices?: () => void;
   onChangeBand: (index: number, value: number) => void;
   onSelectPreset: (name: string, gains: number[]) => void;
   onChangeAdaptiveEnv: (mode: AdaptiveEnvMode) => void;
@@ -40,6 +47,12 @@ export const EqualizerPanel: React.FC<EqualizerPanelProps> = ({
   automixBeta,
   isPlaying,
   accentHex,
+  headphoneAutoEq = true,
+  activeHeadphoneProfileId = '',
+  detectedAudioDevice = null,
+  onToggleHeadphoneAutoEq,
+  onSelectHeadphoneProfile,
+  onScanAudioDevices,
   onChangeBand,
   onSelectPreset,
   onChangeAdaptiveEnv,
@@ -52,6 +65,7 @@ export const EqualizerPanel: React.FC<EqualizerPanelProps> = ({
   const [ambientDb, setAmbientDb] = useState<number | null>(null);
   const [ambientProfileLabel, setAmbientProfileLabel] = useState<string>('');
   const [micError, setMicError] = useState<string | null>(null);
+  const [isScanningDevices, setIsScanningDevices] = useState(false);
 
   useEffect(() => {
     if (adaptiveEnv === 'auto') {
@@ -220,11 +234,95 @@ export const EqualizerPanel: React.FC<EqualizerPanelProps> = ({
         </div>
       </section>
 
+      {/* Headphone-Specific Auto-EQ & Device Profiles */}
+      <section className="rounded-3xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#1c1c1e] p-5 sm:p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2.5">
+              <Bluetooth className="w-5 h-5 text-[#fa243c]" />
+              <h3 className="text-lg font-display font-semibold">Headphone-Specific Auto-EQ</h3>
+            </div>
+            <p className="text-xs sm:text-sm text-zinc-500 dark:text-zinc-400">
+              Precision 15-band acoustic compensation tailored for your earbuds, over-ear headphones, IEMs, or car audio.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {onScanAudioDevices && (
+              <button
+                type="button"
+                onClick={() => {
+                  setIsScanningDevices(true);
+                  onScanAudioDevices();
+                  window.setTimeout(() => setIsScanningDevices(false), 900);
+                }}
+                className="min-h-[38px] px-3.5 rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50 dark:bg-white/[0.05] hover:border-[#fa243c]/60 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 text-[#fa243c] ${isScanningDevices ? 'animate-spin' : ''}`} />
+                Scan Connected Headphones
+              </button>
+            )}
+            {onToggleHeadphoneAutoEq && (
+              <label className="min-h-[38px] px-3.5 rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50 dark:bg-white/[0.05] text-xs font-semibold inline-flex items-center gap-2 cursor-pointer whitespace-nowrap">
+                <input
+                  type="checkbox"
+                  checked={headphoneAutoEq}
+                  onChange={(e) => onToggleHeadphoneAutoEq(e.target.checked)}
+                  className="w-4 h-4 accent-[#fa243c] rounded cursor-pointer"
+                />
+                Auto-Switch on Connect
+              </label>
+            )}
+          </div>
+        </div>
+
+        {detectedAudioDevice && (
+          <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/25 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+            <Headphones className="w-4 h-4 shrink-0" />
+            <span className="truncate">
+              Connected output detected: <strong className="font-semibold">{detectedAudioDevice}</strong>
+            </span>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          {HEADPHONE_EQ_PROFILES.map((profile) => {
+            const isSelected = activeHeadphoneProfileId === profile.id || activePreset === profile.name;
+            return (
+              <button
+                key={profile.id}
+                type="button"
+                onClick={() => {
+                  if (onSelectHeadphoneProfile) onSelectHeadphoneProfile(profile);
+                  else onSelectPreset(profile.name, profile.gains);
+                }}
+                className={`text-left p-4 rounded-2xl border transition-all ${
+                  isSelected
+                    ? 'border-[#fa243c] bg-[#fa243c]/10'
+                    : 'border-zinc-200 dark:border-white/10 bg-zinc-50/70 dark:bg-white/[0.03] hover:border-zinc-300 dark:hover:border-white/20'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                    {profile.brand}
+                  </span>
+                  {isSelected && <Check className="w-4 h-4 text-[#fa243c] shrink-0" />}
+                </div>
+                <p className="font-display font-semibold text-sm mt-1 truncate">{profile.name}</p>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1.5 line-clamp-2 leading-relaxed">
+                  {profile.tagline}
+                </p>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
       {/* AutoEQ Headphone & Acoustic Presets */}
       <section className="space-y-4">
         <div className="flex items-center gap-2.5">
           <Headphones className="w-5 h-5 text-[#fa243c]" />
-          <h3 className="text-lg font-display font-semibold">AutoEQ Headphone & Acoustic Presets</h3>
+          <h3 className="text-lg font-display font-semibold">Studio &amp; Acoustic Curve Presets</h3>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">

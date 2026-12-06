@@ -8,7 +8,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '6mb' }));
 
 // Allow standalone Capacitor Android APK (https://localhost / capacitor://localhost) to call API endpoints cleanly
 app.use('/api', (req, res, next) => {
@@ -27,9 +27,10 @@ const YT_PLAYLIST_REGEX = /^[a-zA-Z0-9_-]{12,64}$/;
 const SPOTIFY_PLAYLIST_REGEX = /^[a-zA-Z0-9]{22}$/;
 
 function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const rawKey = process.env.GEMINI_API_KEY || '';
+  const apiKey = rawKey.trim().replace(/^['"]|['"]$/g, '');
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error('GEMINI_API_KEY is not configured in Settings > Secrets.');
+    throw new Error('GEMINI_API_KEY is not configured. Please set a valid Gemini API key in Settings > Secrets.');
   }
   return new GoogleGenAI({
     apiKey,
@@ -39,6 +40,71 @@ function getAiClient(): GoogleGenAI {
       },
     },
   });
+}
+
+function formatGeminiError(error: unknown, fallback: string): { status: number; message: string } {
+  const raw = error instanceof Error ? error.message : String(error || fallback);
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes('api key not valid') ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('unauthenticated') ||
+    lower.includes('access_token_type_unsupported') ||
+    lower.includes('permission_denied') ||
+    lower.includes('gemini_api_key is not configured')
+  ) {
+    return {
+      status: 401,
+      message:
+        'Gemini API key is missing or invalid. Please check or select a valid GEMINI_API_KEY in Settings > Secrets, then try again.',
+    };
+  }
+  if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
+    return {
+      status: 429,
+      message:
+        'Gemini API quota limit reached. Please wait a moment or check your billing-enabled API key in Settings > Secrets.',
+    };
+  }
+  try {
+    const parsed = JSON.parse(raw) as { error?: { code?: number; message?: string } };
+    if (parsed?.error?.message) {
+      return {
+        status: typeof parsed.error.code === 'number' && parsed.error.code >= 400 ? parsed.error.code : 500,
+        message: parsed.error.message,
+      };
+    }
+  } catch {
+    // raw string is not JSON
+  }
+  return { status: 500, message: raw || fallback };
+}
+
+async function generateGeminiWithRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastError = err;
+      const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+      const isTransient = msg.includes('503') || msg.includes('unavailable') || msg.includes('overloaded') || msg.includes('timeout');
+      if (!isTransient || attempt === maxAttempts) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 400 * attempt));
+    }
+  }
+  throw lastError;
+}
+
+function parseJsonSafe(rawText: string | undefined): Record<string, unknown> {
+  const cleaned = (rawText ?? '{}')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  return JSON.parse(cleaned || '{}') as Record<string, unknown>;
 }
 
 function parseDurationToSeconds(text: string): number {
@@ -317,17 +383,27 @@ function parseMusicResponsiveSong(
 }
 
 async function fetchYtMusicInnertube(
-  endpoint: 'search' | 'browse',
-  bodyPayload: Record<string, unknown>
+  endpoint: 'search' | 'browse' | 'next',
+  bodyPayload: Record<string, unknown>,
+  glOverride?: string
 ): Promise<Record<string, unknown>> {
+  const ctx = glOverride
+    ? {
+        ...YT_MUSIC_CONTEXT,
+        client: {
+          ...YT_MUSIC_CONTEXT.client,
+          gl: glOverride,
+        },
+      }
+    : YT_MUSIC_CONTEXT;
   const resp = await fetch(`https://music.youtube.com/youtubei/v1/${endpoint}?prettyPrint=false`, {
     method: 'POST',
     headers: YT_MUSIC_HEADERS,
     body: JSON.stringify({
-      context: YT_MUSIC_CONTEXT,
+      context: ctx,
       ...bodyPayload,
     }),
-    signal: AbortSignal.timeout(9000),
+    signal: AbortSignal.timeout(9500),
   });
   if (!resp.ok) {
     throw new Error(`YouTube Music ${endpoint} returned ${resp.status}`);
@@ -1172,6 +1248,652 @@ app.get('/api/youtube/mood-category', async (req, res) => {
   }
 });
 
+// --- Helper: Extract up to 50 tracks from a YouTube Music chart playlist browseId ---
+async function fetchChartPlaylistTracks(
+  browseId: string,
+  limit = 50,
+  gl = 'IN'
+): Promise<YouTubeResultItem[]> {
+  const data = await fetchYtMusicInnertube('browse', { browseId }, gl);
+  const songs: YouTubeResultItem[] = [];
+  const seen = new Set<string>();
+
+  const twoCol = (data.contents as Record<string, unknown> | undefined)
+    ?.twoColumnBrowseResultsRenderer as Record<string, unknown> | undefined;
+  const secContents =
+    (
+      (twoCol?.secondaryContents as Record<string, unknown> | undefined)?.sectionListRenderer as
+        | { contents?: Array<Record<string, unknown>> }
+        | undefined
+    )?.contents ||
+    (
+      (
+        (
+          (
+            (data.contents as Record<string, unknown> | undefined)
+              ?.singleColumnBrowseResultsRenderer as
+              | { tabs?: Array<Record<string, unknown>> }
+              | undefined
+          )?.tabs?.[0]?.tabRenderer as Record<string, unknown> | undefined
+        )?.content as Record<string, unknown> | undefined
+      )?.sectionListRenderer as { contents?: Array<Record<string, unknown>> } | undefined
+    )?.contents ||
+    [];
+
+  for (const sec of secContents) {
+    const items =
+      (sec.musicPlaylistShelfRenderer as { contents?: Array<Record<string, unknown>> } | undefined)
+        ?.contents ||
+      (sec.musicShelfRenderer as { contents?: Array<Record<string, unknown>> } | undefined)
+        ?.contents ||
+      [];
+    for (const it of items) {
+      const m = it.musicResponsiveListItemRenderer as Record<string, unknown> | undefined;
+      if (!m) continue;
+      const parsed = parseMusicResponsiveSong(m);
+      if (parsed && !seen.has(parsed.videoId)) {
+        seen.add(parsed.videoId);
+        songs.push({ ...parsed, isVideo: false });
+        if (songs.length >= limit) return songs;
+      }
+    }
+  }
+  return songs;
+}
+
+// --- Live YouTube Music Charts (India Top 50, Global Top 50, Shorts Top 50, Trending Artists India & Global) ---
+const CHARTS_CACHE = new Map<string, { expiresAt: number; payload: Record<string, unknown> }>();
+
+app.get('/api/youtube/charts', async (req, res) => {
+  try {
+    const chartType = String(req.query.type || 'india-top50').trim().toLowerCase();
+    const cached = CHARTS_CACHE.get(chartType);
+    if (cached && cached.expiresAt > Date.now()) {
+      res.json(cached.payload);
+      return;
+    }
+
+    let payload: Record<string, unknown>;
+
+    if (chartType === 'previews') {
+      const extractArtistThumbs = (chartHome: Record<string, unknown>): string[] => {
+        const thumbs: string[] = [];
+        const seen = new Set<string>();
+        const sections =
+          (
+            (
+              (
+                (chartHome.contents as Record<string, unknown> | undefined)
+                  ?.singleColumnBrowseResultsRenderer as
+                  | { tabs?: Array<Record<string, unknown>> }
+                  | undefined
+              )?.tabs?.[0]?.tabRenderer as Record<string, unknown> | undefined
+            )?.content as Record<string, unknown> | undefined
+          )?.sectionListRenderer as { contents?: Array<Record<string, unknown>> } | undefined;
+
+        for (const sec of sections?.contents || []) {
+          const car = sec.musicCarouselShelfRenderer as
+            | { contents?: Array<Record<string, unknown>> }
+            | undefined;
+          for (const item of car?.contents || []) {
+            const m = item.musicResponsiveListItemRenderer as Record<string, unknown> | undefined;
+            if (!m) continue;
+            const t = getLastThumbUrl(m.thumbnail, true);
+            if (t && !seen.has(t)) {
+              seen.add(t);
+              thumbs.push(t);
+              if (thumbs.length >= 4) return thumbs;
+            }
+          }
+        }
+        return thumbs;
+      };
+
+      const [inSongs, glSongs, shortsRes, inChart, glChart] = await Promise.all([
+        fetchChartPlaylistTracks('VLPL4fGSI1pDJn40WjZ6utkIuj2rNg-7iGsq', 4, 'IN').catch(() => []),
+        fetchChartPlaylistTracks('VLPL4fGSI1pDJn5kI81J1fYWK5eZRl1zJ5kM', 4, 'US').catch(() => []),
+        searchYouTubeMusicStructured('viral YouTube Shorts trending songs', 'songs').catch(() => null),
+        fetchYtMusicInnertube(
+          'browse',
+          { browseId: 'FEmusic_charts', formData: { selectedValues: ['IN'] } },
+          'IN'
+        ).catch(() => ({})),
+        fetchYtMusicInnertube(
+          'browse',
+          { browseId: 'FEmusic_charts', formData: { selectedValues: ['ZZ'] } },
+          'US'
+        ).catch(() => ({})),
+      ]);
+
+      payload = {
+        previews: {
+          'india-top50': inSongs.map((s) => s.thumbnail).filter(Boolean).slice(0, 4),
+          'global-top50': glSongs.map((s) => s.thumbnail).filter(Boolean).slice(0, 4),
+          'shorts-top50': (shortsRes?.songs || [])
+            .map((s) => s.thumbnail)
+            .filter(Boolean)
+            .slice(0, 4),
+          'artists-india': extractArtistThumbs(inChart as Record<string, unknown>),
+          'artists-global': extractArtistThumbs(glChart as Record<string, unknown>),
+        },
+      };
+      CHARTS_CACHE.set(chartType, { expiresAt: Date.now() + 15 * 60 * 1000, payload });
+      res.json(payload);
+      return;
+    }
+
+    if (chartType === 'india-top50' || chartType === 'global-top50') {
+      const isIndia = chartType === 'india-top50';
+      const countryCode = isIndia ? 'IN' : 'ZZ';
+      const gl = isIndia ? 'IN' : 'US';
+      const fallbackPlaylist = isIndia
+        ? 'VLPL4fGSI1pDJn40WjZ6utkIuj2rNg-7iGsq'
+        : 'VLPL4fGSI1pDJn5kI81J1fYWK5eZRl1zJ5kM';
+
+      let targetBrowseId = fallbackPlaylist;
+      try {
+        const chartHome = await fetchYtMusicInnertube(
+          'browse',
+          { browseId: 'FEmusic_charts', formData: { selectedValues: [countryCode] } },
+          gl
+        );
+        const sections =
+          (
+            (
+              (
+                (chartHome.contents as Record<string, unknown> | undefined)
+                  ?.singleColumnBrowseResultsRenderer as
+                  | { tabs?: Array<Record<string, unknown>> }
+                  | undefined
+              )?.tabs?.[0]?.tabRenderer as Record<string, unknown> | undefined
+            )?.content as Record<string, unknown> | undefined
+          )?.sectionListRenderer as { contents?: Array<Record<string, unknown>> } | undefined;
+
+        for (const sec of sections?.contents || []) {
+          const car = sec.musicCarouselShelfRenderer as
+            | { contents?: Array<Record<string, unknown>> }
+            | undefined;
+          for (const item of car?.contents || []) {
+            const two = item.musicTwoRowItemRenderer as Record<string, unknown> | undefined;
+            if (!two) continue;
+            const title = runsToText(two.title).toLowerCase();
+            const bid = getBrowseId(two.navigationEndpoint);
+            if (bid && (title.includes('top 100') || title.includes('daily top'))) {
+              targetBrowseId = bid;
+              if (title.includes('top 100')) break;
+            }
+          }
+        }
+      } catch {
+        // Use verified official YouTube Charts playlist fallback
+      }
+
+      let songs = await fetchChartPlaylistTracks(targetBrowseId, 50, gl).catch(() => []);
+      if (songs.length < 30 && targetBrowseId !== fallbackPlaylist) {
+        songs = await fetchChartPlaylistTracks(fallbackPlaylist, 50, gl).catch(() => songs);
+      }
+
+      payload = {
+        type: chartType,
+        title: isIndia ? 'Trending in India · Top 50' : 'Trending Globally · Top 50',
+        subtitle: isIndia
+          ? 'Live YouTube Music India Top 50 chart updated from YouTube Trends'
+          : 'Live YouTube Music Global Top 50 chart updated from YouTube Trends',
+        songs: songs.slice(0, 50),
+        artists: [],
+      };
+    } else if (chartType === 'shorts-top50') {
+      const seen = new Set<string>();
+      const songs: YouTubeResultItem[] = [];
+
+      // 1. Find viral YouTube Shorts Hits playlists dynamically via YouTube Music playlist search
+      const plSearch = await fetchYtMusicInnertube(
+        'search',
+        { query: 'Top Songs YouTube Shorts viral hits', params: 'EgeKAQQoAEABagoQAxAEEAkQChAF' },
+        'IN'
+      ).catch(() => null);
+
+      const candidateBrowseIds: string[] = [];
+      if (plSearch) {
+        const sections = extractSectionsFromSearch(plSearch);
+        for (const sec of sections) {
+          const items =
+            (sec.musicShelfRenderer as { contents?: Array<Record<string, unknown>> } | undefined)
+              ?.contents || [];
+          for (const it of items) {
+            const m = it.musicResponsiveListItemRenderer as Record<string, unknown> | undefined;
+            const bid = m ? getBrowseId(m.navigationEndpoint) : '';
+            if (bid && !candidateBrowseIds.includes(bid)) {
+              candidateBrowseIds.push(bid);
+              if (candidateBrowseIds.length >= 2) break;
+            }
+          }
+          if (candidateBrowseIds.length >= 2) break;
+        }
+      }
+      if (candidateBrowseIds.length === 0) {
+        candidateBrowseIds.push('VLPLGBKsNyGY-ac52Jr6H00sZLur0xW81jFp');
+      }
+
+      for (const bid of candidateBrowseIds) {
+        if (songs.length >= 50) break;
+        const plTracks = await fetchChartPlaylistTracks(bid, 50, 'IN').catch(() => []);
+        for (const t of plTracks) {
+          if (!seen.has(t.videoId)) {
+            seen.add(t.videoId);
+            songs.push(t);
+            if (songs.length >= 50) break;
+          }
+        }
+      }
+
+      // Fill any remaining slots up to 50 with viral YouTube Shorts song searches
+      if (songs.length < 50) {
+        const extraQueries = [
+          'trending YouTube Shorts songs viral hits',
+          'viral reels shorts songs India global',
+        ];
+        for (const eq of extraQueries) {
+          if (songs.length >= 50) break;
+          const resSearch = await searchYouTubeMusicStructured(eq, 'songs').catch(() => null);
+          for (const s of resSearch?.songs || []) {
+            if (!seen.has(s.videoId)) {
+              seen.add(s.videoId);
+              songs.push(s);
+              if (songs.length >= 50) break;
+            }
+          }
+        }
+      }
+
+      payload = {
+        type: chartType,
+        title: 'Trending in YouTube Shorts · Top 50',
+        subtitle: '50 viral tracks dominating YouTube Shorts & Reels right now',
+        songs: songs.slice(0, 50),
+        artists: [],
+      };
+    } else if (chartType === 'artists-india' || chartType === 'artists-global') {
+      const isIndia = chartType === 'artists-india';
+      const countryCode = isIndia ? 'IN' : 'ZZ';
+      const gl = isIndia ? 'IN' : 'US';
+      const chartHome = await fetchYtMusicInnertube(
+        'browse',
+        { browseId: 'FEmusic_charts', formData: { selectedValues: [countryCode] } },
+        gl
+      );
+
+      const sections =
+        (
+          (
+            (
+              (chartHome.contents as Record<string, unknown> | undefined)
+                ?.singleColumnBrowseResultsRenderer as
+                | { tabs?: Array<Record<string, unknown>> }
+                | undefined
+            )?.tabs?.[0]?.tabRenderer as Record<string, unknown> | undefined
+          )?.content as Record<string, unknown> | undefined
+        )?.sectionListRenderer as { contents?: Array<Record<string, unknown>> } | undefined;
+
+      const artists: Array<{
+        rank: number;
+        browseId: string;
+        name: string;
+        subscribers: string;
+        thumbnail: string;
+      }> = [];
+      const seenArtists = new Set<string>();
+
+      for (const sec of sections?.contents || []) {
+        const car = sec.musicCarouselShelfRenderer as
+          | {
+              header?: { musicCarouselShelfBasicHeaderRenderer?: { title?: unknown } };
+              contents?: Array<Record<string, unknown>>;
+            }
+          | undefined;
+        if (!car?.contents) continue;
+        const headerTitle = runsToText(
+          car.header?.musicCarouselShelfBasicHeaderRenderer?.title
+        ).toLowerCase();
+        if (!headerTitle.includes('artist')) continue;
+
+        for (const item of car.contents) {
+          const m = item.musicResponsiveListItemRenderer as Record<string, unknown> | undefined;
+          if (!m) continue;
+          const flex = (m.flexColumns as Array<Record<string, unknown>> | undefined) || [];
+          const name = runsToText(
+            (flex[0]?.musicResponsiveListItemFlexColumnRenderer as Record<string, unknown> | undefined)
+              ?.text
+          );
+          const subscribers = runsToText(
+            (flex[1]?.musicResponsiveListItemFlexColumnRenderer as Record<string, unknown> | undefined)
+              ?.text
+          );
+          const browseId = getBrowseId(m.navigationEndpoint);
+          const thumb = getLastThumbUrl(m.thumbnail, true);
+          if (!name || !browseId || seenArtists.has(browseId)) continue;
+          seenArtists.add(browseId);
+          artists.push({
+            rank: artists.length + 1,
+            browseId,
+            name,
+            subscribers: subscribers || 'Trending Artist',
+            thumbnail: thumb,
+          });
+        }
+      }
+
+      payload = {
+        type: chartType,
+        title: isIndia ? 'Top Trending Artists · India' : 'Top Trending Artists · Global',
+        subtitle: isIndia
+          ? 'Most streamed artists across India on YouTube Music right now'
+          : 'Top global artists charting worldwide on YouTube Music',
+        songs: [],
+        artists: artists.slice(0, 40),
+      };
+    } else if (chartType.startsWith('lang-')) {
+      const langBrowseMap: Record<string, { title: string; browseId?: string; query: string }> = {
+        'lang-hindi': {
+          title: 'Hindi · Bollywood & Indie Hits',
+          browseId: 'VLPL4fGSI1pDJn5RgLW0Sb_zECecWdH_4zOX',
+          query: 'top Hindi songs trending India',
+        },
+        'lang-bengali': {
+          title: 'বাংলা · Bengali Hits & Indie Soul',
+          query: 'top Bengali songs trending Bangla music',
+        },
+        'lang-punjabi': {
+          title: 'ਪੰਜਾਬੀ · Punjabi Chartbusters',
+          query: 'top Punjabi songs trending India',
+        },
+        'lang-tamil': {
+          title: 'தமிழ் · Tamil Kollywood & Melody',
+          browseId: 'VLPL4fGSI1pDJn4WX22qg1Po7qKOwOb4H6Sk',
+          query: 'top Tamil songs trending',
+        },
+        'lang-telugu': {
+          title: 'తెలుగు · Telugu Tollywood Hits',
+          query: 'top Telugu songs trending',
+        },
+        'lang-english': {
+          title: 'English · Global Pop & R&B',
+          browseId: 'VLPL4fGSI1pDJn49TUu37nJoN2QTeYuRwmNv',
+          query: 'top English pop songs global hits',
+        },
+        'lang-korean': {
+          title: '한국어 · K-Pop & K-Indie',
+          query: 'top K-pop songs trending Korea',
+        },
+        'lang-japanese': {
+          title: '日本語 · J-Pop, City Pop & Anime',
+          query: 'top J-pop anime songs trending Japan',
+        },
+        'lang-spanish': {
+          title: 'Español · Latin & Reggaeton Heat',
+          query: 'top Spanish Latin songs trending global',
+        },
+        'lang-malayalam': {
+          title: 'മലയാളം · Malayalam Melodies & Hits',
+          query: 'top Malayalam songs trending',
+        },
+        'lang-haryanvi': {
+          title: 'हरियाणवी · Haryanvi Desi Beats',
+          browseId: 'VLPL4fGSI1pDJn4tiNLMZVGGt2Kghgw__2u0',
+          query: 'top Haryanvi songs trending',
+        },
+        'lang-bhojpuri': {
+          title: 'भोजपुरी · Bhojpuri Trending Hits',
+          browseId: 'VLPL4fGSI1pDJn4ivDqrsepD3tvHsp0KTDRM',
+          query: 'top Bhojpuri songs trending',
+        },
+      };
+      const cfg = langBrowseMap[chartType] || {
+        title: `${chartType.replace('lang-', '')} Top Songs`,
+        query: `top ${chartType.replace('lang-', '')} songs trending`,
+      };
+
+      const seen = new Set<string>();
+      const songs: YouTubeResultItem[] = [];
+      if (cfg.browseId) {
+        const chartSongs = await fetchChartPlaylistTracks(cfg.browseId, 40, 'IN').catch(() => []);
+        for (const s of chartSongs) {
+          if (!seen.has(s.videoId)) {
+            seen.add(s.videoId);
+            songs.push(s);
+          }
+        }
+      }
+      if (songs.length < 25) {
+        const resSearch = await searchYouTubeMusicStructured(cfg.query, 'songs').catch(() => null);
+        for (const s of resSearch?.songs || []) {
+          if (!seen.has(s.videoId)) {
+            seen.add(s.videoId);
+            songs.push(s);
+          }
+        }
+      }
+
+      payload = {
+        type: chartType,
+        title: cfg.title,
+        subtitle: 'Curated regional hits & top songs from YouTube Music',
+        songs: songs.slice(0, 50),
+        artists: [],
+      };
+    } else {
+      res.status(400).json({ error: 'Unknown chart type.' });
+      return;
+    }
+
+    CHARTS_CACHE.set(chartType, {
+      expiresAt: Date.now() + 10 * 60 * 1000, // 10 min cache for instant revisit
+      payload,
+    });
+    res.json(payload);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unable to load YouTube charts.';
+    console.error('YouTube charts error:', message);
+    res.status(502).json({ error: message });
+  }
+});
+
+// --- Real YouTube Music Up Next Suggestions (youtubei/v1/next RDAMVM radio queue) ---
+app.get('/api/youtube/up-next', async (req, res) => {
+  try {
+    const videoId = String(req.query.videoId || '').trim();
+    const title = String(req.query.title || '').trim();
+    const artist = String(req.query.artist || '').trim();
+
+    const suggestions: YouTubeResultItem[] = [];
+    const seen = new Set<string>();
+    if (videoId) seen.add(videoId);
+
+    if (YT_ID_REGEX.test(videoId)) {
+      try {
+        const data = await fetchYtMusicInnertube(
+          'next',
+          {
+            videoId,
+            playlistId: `RDAMVM${videoId}`,
+            isAudioOnly: true,
+          },
+          'IN'
+        );
+        const tabs =
+          (
+            (
+              (data.contents as Record<string, unknown> | undefined)
+                ?.singleColumnMusicWatchNextResultsRenderer as Record<string, unknown> | undefined
+            )?.tabbedRenderer as { watchNextTabbedResultsRenderer?: { tabs?: Array<Record<string, unknown>> } } | undefined
+          )?.watchNextTabbedResultsRenderer?.tabs || [];
+
+        const panelContents =
+          (
+            (
+              (
+                (tabs[0]?.tabRenderer as Record<string, unknown> | undefined)?.content as
+                  | Record<string, unknown>
+                  | undefined
+              )?.musicQueueRenderer as Record<string, unknown> | undefined
+            )?.content as { playlistPanelRenderer?: { contents?: Array<Record<string, unknown>> } } | undefined
+          )?.playlistPanelRenderer?.contents || [];
+
+        for (const item of panelContents) {
+          const r = item.playlistPanelVideoRenderer as Record<string, unknown> | undefined;
+          if (!r) continue;
+          const id = typeof r.videoId === 'string' ? r.videoId : '';
+          if (!id || !YT_ID_REGEX.test(id) || seen.has(id)) continue;
+          const songTitle = runsToText(r.title);
+          if (!songTitle) continue;
+          const byline = runsToText(r.shortBylineText) || runsToText(r.longBylineText);
+          const artistPart = byline.split('•')[0]?.trim() || artist || 'YouTube Music';
+          const albumPart = byline.split('•')[1]?.trim() || 'YouTube Up Next';
+          const lenText = runsToText(r.lengthText);
+          const thumbList = (r.thumbnail as { thumbnails?: Array<{ url?: string }> } | undefined)?.thumbnails || [];
+          const thumbUrl =
+            thumbList[thumbList.length - 1]?.url || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+
+          seen.add(id);
+          suggestions.push({
+            videoId: id,
+            title: songTitle,
+            artist: artistPart,
+            album: albumPart,
+            durationSec: parseDurationToSeconds(lenText),
+            thumbnail: thumbUrl,
+            viewsLabel: '',
+            explicit: false,
+            isVideo: false,
+          });
+          if (suggestions.length >= 25) break;
+        }
+      } catch {
+        // Fallback to YouTube Music search below
+      }
+    }
+
+    if (suggestions.length < 5 && (title || artist)) {
+      const q = `${artist} ${title} similar songs`.trim();
+      const resSearch = await searchYouTubeMusicStructured(q, 'songs').catch(() => null);
+      for (const s of resSearch?.songs || []) {
+        if (!seen.has(s.videoId)) {
+          seen.add(s.videoId);
+          suggestions.push(s);
+          if (suggestions.length >= 20) break;
+        }
+      }
+    }
+
+    res.json({
+      source: 'youtube-music',
+      suggestions: suggestions.slice(0, 25),
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unable to load Up Next suggestions.';
+    res.status(502).json({ error: message });
+  }
+});
+
+// --- GitHub Latest App Release Checker (Direct APK & Auto-Update Feed) ---
+interface CachedGitHubRelease {
+  tagName: string;
+  version: string;
+  releaseName: string;
+  body: string;
+  publishedAt: string;
+  htmlUrl: string;
+  apkDownloadUrl: string;
+  apkFileName: string;
+  apkSizeBytes: number;
+  downloadCount: number;
+}
+
+const GITHUB_RELEASE_REPO = 'APU-13/Apu-music-apk';
+let cachedLatestRelease: { data: CachedGitHubRelease; expiresAt: number } | null = null;
+
+app.get('/api/app/latest-release', async (req, res) => {
+  try {
+    const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+    if (!forceRefresh && cachedLatestRelease && cachedLatestRelease.expiresAt > Date.now()) {
+      res.json(cachedLatestRelease.data);
+      return;
+    }
+
+    const ghHeaders: Record<string, string> = {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'APU-Music-Updater/1.9',
+    };
+
+    let releaseObj: Record<string, unknown> | null = null;
+    const latestResp = await fetch(
+      `https://api.github.com/repos/${GITHUB_RELEASE_REPO}/releases/latest`,
+      { headers: ghHeaders, signal: AbortSignal.timeout(8000) }
+    );
+
+    if (latestResp.ok) {
+      releaseObj = (await latestResp.json()) as Record<string, unknown>;
+    } else {
+      const listResp = await fetch(
+        `https://api.github.com/repos/${GITHUB_RELEASE_REPO}/releases?per_page=1`,
+        { headers: ghHeaders, signal: AbortSignal.timeout(8000) }
+      );
+      if (listResp.ok) {
+        const list = (await listResp.json()) as Array<Record<string, unknown>>;
+        if (Array.isArray(list) && list.length > 0) {
+          releaseObj = list[0];
+        }
+      }
+    }
+
+    if (!releaseObj) {
+      if (cachedLatestRelease) {
+        res.json(cachedLatestRelease.data);
+        return;
+      }
+      res.status(404).json({ error: 'No published GitHub releases found yet.' });
+      return;
+    }
+
+    const tagName = String(releaseObj.tag_name || '').trim();
+    const version = tagName.replace(/^v/i, '') || '1.9.0';
+    const assets = Array.isArray(releaseObj.assets)
+      ? (releaseObj.assets as Array<Record<string, unknown>>)
+      : [];
+    const apkAsset =
+      assets.find((a) => typeof a.name === 'string' && a.name.toLowerCase().endsWith('.apk')) ||
+      assets[0];
+
+    const data: CachedGitHubRelease = {
+      tagName: tagName || `v${version}`,
+      version,
+      releaseName: String(releaseObj.name || `APU Music ${version}`),
+      body: String(releaseObj.body || '').slice(0, 4000),
+      publishedAt: String(releaseObj.published_at || releaseObj.created_at || ''),
+      htmlUrl: String(
+        releaseObj.html_url || `https://github.com/${GITHUB_RELEASE_REPO}/releases/latest`
+      ),
+      apkDownloadUrl: String(
+        apkAsset?.browser_download_url ||
+          `https://github.com/${GITHUB_RELEASE_REPO}/releases/latest`
+      ),
+      apkFileName: String(apkAsset?.name || `APU-Music-${version}.apk`),
+      apkSizeBytes: Number(apkAsset?.size || 0),
+      downloadCount: Number(apkAsset?.download_count || 0),
+    };
+
+    cachedLatestRelease = { data, expiresAt: Date.now() + 5 * 60 * 1000 };
+    res.json(data);
+  } catch (error) {
+    if (cachedLatestRelease) {
+      res.json(cachedLatestRelease.data);
+      return;
+    }
+    const message = error instanceof Error ? error.message : 'Unable to check GitHub releases.';
+    res.status(502).json({ error: message });
+  }
+});
+
 // --- Direct YouTube Video ID Lookup via Official oEmbed ---
 app.get('/api/youtube/track/:videoId', async (req, res) => {
   try {
@@ -1285,12 +2007,196 @@ app.get('/api/lyrics/lrclib', async (req, res) => {
   }
 });
 
-// --- BitChord Apple Music Motion Artwork (Animated Album Cover HLS .m3u8) ---
+// --- Vertical Playable Canvas & Animated Motion Cover Engine (Apple Motion HLS + YouTube 9:16 Shorts) ---
+interface ServerCanvasCacheEntry {
+  videoUrl: string | null;
+  portraitUrl: string | null;
+  verticalShortId: string | null;
+  verticalTitle: string | null;
+  hasVertical: boolean;
+  source: string;
+  expiresAt: number;
+}
+
 let serverAppleToken: { token: string; expiresAt: number } | null = null;
-const serverAppleCanvasCache = new Map<
-  string,
-  { videoUrl: string | null; portraitUrl: string | null; source: string; expiresAt: number }
->();
+const serverAppleCanvasCache = new Map<string, ServerCanvasCacheEntry>();
+
+function extractVerticalShortsFromYtTree(
+  root: unknown
+): Array<{ videoId: string; title: string }> {
+  const readYtText = (field: unknown): string => {
+    if (!field || typeof field !== 'object') return '';
+    const f = field as { simpleText?: string; runs?: Array<{ text?: string }> };
+    if (typeof f.simpleText === 'string') return f.simpleText;
+    if (Array.isArray(f.runs)) return f.runs.map((r) => r.text || '').join('');
+    return '';
+  };
+  const results: Array<{ videoId: string; title: string }> = [];
+  const seen = new Set<string>();
+  const stack: unknown[] = [root];
+  let visited = 0;
+
+  while (stack.length > 0 && visited < 12000) {
+    visited += 1;
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (Array.isArray(node)) {
+      for (let i = node.length - 1; i >= 0; i--) stack.push(node[i]);
+      continue;
+    }
+
+    const obj = node as Record<string, unknown>;
+
+    // 1. Modern YouTube shortsLockupViewModel (guaranteed 9:16 vertical Short)
+    if (obj.shortsLockupViewModel && typeof obj.shortsLockupViewModel === 'object') {
+      const m = obj.shortsLockupViewModel as Record<string, unknown>;
+      const onTap = m.onTap as
+        | { innertubeCommand?: { reelWatchEndpoint?: { videoId?: string } } }
+        | undefined;
+      const vid = onTap?.innertubeCommand?.reelWatchEndpoint?.videoId;
+      const overlay = m.overlayMetadata as
+        | { primaryText?: { content?: string } }
+        | undefined;
+      const label =
+        overlay?.primaryText?.content ||
+        String(m.accessibilityText || '')
+          .split(',')[0]
+          ?.trim() ||
+        '';
+      if (vid && YT_ID_REGEX.test(vid) && !seen.has(vid)) {
+        seen.add(vid);
+        results.push({ videoId: vid, title: label });
+      }
+    }
+
+    // 2. Classic reelItemRenderer (guaranteed 9:16 vertical Short)
+    if (obj.reelItemRenderer && typeof obj.reelItemRenderer === 'object') {
+      const r = obj.reelItemRenderer as Record<string, unknown>;
+      const vid =
+        (typeof r.videoId === 'string' && r.videoId) ||
+        (r.navigationEndpoint as { reelWatchEndpoint?: { videoId?: string } } | undefined)
+          ?.reelWatchEndpoint?.videoId ||
+        '';
+      const label = readYtText(r.headline) || '';
+      if (vid && YT_ID_REGEX.test(vid) && !seen.has(vid)) {
+        seen.add(vid);
+        results.push({ videoId: vid, title: label });
+      }
+    }
+
+    // 3. videoRenderer that points to reelWatchEndpoint (vertical Short in main search results)
+    if (obj.videoRenderer && typeof obj.videoRenderer === 'object') {
+      const v = obj.videoRenderer as Record<string, unknown>;
+      const reelVid = (
+        v.navigationEndpoint as { reelWatchEndpoint?: { videoId?: string } } | undefined
+      )?.reelWatchEndpoint?.videoId;
+      if (reelVid && YT_ID_REGEX.test(reelVid) && !seen.has(reelVid)) {
+        seen.add(reelVid);
+        results.push({ videoId: reelVid, title: readYtText(v.title) || '' });
+      }
+    }
+
+    for (const val of Object.values(obj)) {
+      if (val && typeof val === 'object') stack.push(val);
+    }
+  }
+
+  return results;
+}
+
+async function searchServerVerticalShort(
+  title: string,
+  artist: string
+): Promise<{ videoId: string; title: string } | null> {
+  try {
+    const query = `${title} ${artist} #shorts`.trim();
+    const resp = await fetch('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Origin: 'https://www.youtube.com',
+        Referer: 'https://www.youtube.com/',
+      },
+      body: JSON.stringify({
+        context: {
+          client: {
+            clientName: 'WEB',
+            clientVersion: '2.20250214.01.00',
+            hl: 'en',
+            gl: 'IN',
+          },
+        },
+        query,
+      }),
+      signal: AbortSignal.timeout(6500),
+    });
+    if (!resp.ok) return null;
+    const json = (await resp.json()) as unknown;
+    const candidates = extractVerticalShortsFromYtTree(json);
+    if (candidates.length === 0) return null;
+
+    const titleTokens = title
+      .toLowerCase()
+      .split(/[^a-z0-9\u0900-\u0d7f]+/)
+      .filter((w) => w.length >= 2);
+    const artistTokens = artist
+      .toLowerCase()
+      .split(/[^a-z0-9\u0900-\u0d7f]+/)
+      .filter((w) => w.length >= 2);
+
+    const scored = candidates
+      .map((c, i) => {
+        const lower = c.title.toLowerCase();
+        let score = Math.max(0, 6 - i * 0.4);
+
+        let matchedTitle = 0;
+        for (const tok of titleTokens) {
+          if (lower.includes(tok)) {
+            score += 5;
+            matchedTitle += 1;
+          }
+        }
+        for (const tok of artistTokens) {
+          if (lower.includes(tok)) score += 3;
+        }
+        if (/official|music|song|lyrics|aesthetic|visualizer|edit|canvas|reel|short/i.test(lower)) {
+          score += 2;
+        }
+        if (/tutorial|guitar lesson|piano|chords|reaction|review|unboxing|interview/i.test(lower)) {
+          score -= 7;
+        }
+        if (titleTokens.length > 0 && matchedTitle === 0) {
+          score -= 4;
+        }
+        return { c, score };
+      })
+      .sort((a, b) => b.score - a.score);
+
+    // Verify top candidates via YouTube oEmbed so we only return embeddable Shorts (prevents black "Video unavailable" iframes)
+    const topCandidates = scored.slice(0, 4).map((s) => s.c);
+    const oembedChecks = await Promise.all(
+      topCandidates.map(async (cand) => {
+        try {
+          const oe = await fetch(
+            `https://www.youtube.com/oembed?url=${encodeURIComponent(
+              `https://www.youtube.com/watch?v=${cand.videoId}`
+            )}&format=json`,
+            { signal: AbortSignal.timeout(3500) }
+          );
+          return oe.ok ? cand : null;
+        } catch {
+          return null;
+        }
+      })
+    );
+    const verified = oembedChecks.find((x): x is { videoId: string; title: string } => x !== null);
+    return verified || topCandidates[0] || null;
+  } catch {
+    return null;
+  }
+}
 
 async function getServerAppleWebToken(): Promise<string | null> {
   if (serverAppleToken && Date.now() < serverAppleToken.expiresAt) {
@@ -1306,10 +2212,11 @@ async function getServerAppleWebToken(): Promise<string | null> {
     });
     if (!htmlResp.ok) return null;
     const html = await htmlResp.text();
-    const match = html.match(/<script[^>]+src="(\/assets\/index[^"]+\.js)"/);
+    const match = html.match(/src="(\/?assets\/index[^"']+\.js)"/);
     if (!match?.[1]) return null;
 
-    const jsResp = await fetch(`https://music.apple.com${match[1]}`, {
+    const scriptPath = match[1].startsWith('/') ? match[1] : `/${match[1]}`;
+    const jsResp = await fetch(`https://music.apple.com${scriptPath}`, {
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -1342,43 +2249,32 @@ app.get('/api/canvas/apple', async (req, res) => {
     const artistRaw = clean(String(req.query.artist || '').slice(0, 80));
     const artist = artistRaw.split(/[,&•·]/)[0]?.trim() || artistRaw;
     const album = clean(String(req.query.album || '').slice(0, 100));
+    const rawVideoId = String(req.query.videoId || '').trim();
+    const fallbackVideoId = /^[a-zA-Z0-9_-]{11}$/.test(rawVideoId) ? rawVideoId : null;
 
     if (!title) {
-      res.json({ videoUrl: null, portraitUrl: null, source: 'none' });
+      res.json({
+        videoUrl: null,
+        portraitUrl: null,
+        verticalShortId: fallbackVideoId,
+        verticalTitle: null,
+        hasVertical: Boolean(fallbackVideoId),
+        source: fallbackVideoId ? 'Music Video Canvas' : 'none',
+      });
       return;
     }
 
-    const cacheKey = `${title.toLowerCase()}::${artist.toLowerCase()}`;
+    const cacheKey = `${title.toLowerCase()}::${artist.toLowerCase()}::${fallbackVideoId || ''}`;
     const hit = serverAppleCanvasCache.get(cacheKey);
     if (hit && Date.now() < hit.expiresAt) {
-      res.json({ videoUrl: hit.videoUrl, portraitUrl: hit.portraitUrl, source: hit.source });
-      return;
-    }
-
-    const token = await getServerAppleWebToken();
-    if (!token) {
-      res.json({ videoUrl: null, portraitUrl: null, source: 'none' });
-      return;
-    }
-
-    const q = `${title} ${artist}`.trim();
-    const appleHeaders = {
-      Authorization: `Bearer ${token}`,
-      Origin: 'https://music.apple.com',
-      Referer: 'https://music.apple.com/',
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    };
-
-    const apiResp = await fetch(
-      `https://amp-api.music.apple.com/v1/catalog/us/search?term=${encodeURIComponent(
-        q
-      )}&types=songs,albums&limit=8&extend=editorialVideo`,
-      { headers: appleHeaders, signal: AbortSignal.timeout(7000) }
-    );
-
-    if (!apiResp.ok) {
-      res.json({ videoUrl: null, portraitUrl: null, source: 'none' });
+      res.json({
+        videoUrl: hit.videoUrl,
+        portraitUrl: hit.portraitUrl,
+        verticalShortId: hit.verticalShortId,
+        verticalTitle: hit.verticalTitle,
+        hasVertical: hit.hasVertical,
+        source: hit.source,
+      });
       return;
     }
 
@@ -1401,87 +2297,97 @@ app.get('/api/canvas/apple', async (req, res) => {
       };
     };
 
-    const data = (await apiResp.json()) as {
-      results?: {
-        songs?: { data?: AppleSongItem[] };
-        albums?: { data?: AppleAlbumItem[] };
-      };
-    };
+    const fetchAppleMotion = async (): Promise<{ square: string | null; tall: string | null }> => {
+      try {
+        const token = await getServerAppleWebToken();
+        if (!token) return { square: null, tall: null };
 
-    const extractEv = (ev?: AppleEditorialVideo) => ({
-      sq: ev?.motionDetailSquare?.video || ev?.motionSquareVideo1x1?.video || null,
-      tl: ev?.motionDetailTall?.video || ev?.motionTallVideo3x4?.video || null,
-    });
+        const q = `${title} ${artist}`.trim();
+        const appleHeaders = {
+          Authorization: `Bearer ${token}`,
+          Origin: 'https://music.apple.com',
+          Referer: 'https://music.apple.com/',
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        };
 
-    const songs = data.results?.songs?.data || [];
-    const albums = data.results?.albums?.data || [];
-    const targetTitle = title.toLowerCase();
-    const targetArtist = artist.toLowerCase();
-    const targetAlbum = album.toLowerCase();
+        const extractEv = (ev?: AppleEditorialVideo) => ({
+          sq: ev?.motionDetailSquare?.video || ev?.motionSquareVideo1x1?.video || null,
+          tl: ev?.motionDetailTall?.video || ev?.motionTallVideo3x4?.video || null,
+        });
 
-    let bestSquare: string | null = null;
-    let bestTall: string | null = null;
-    let bestScore = -1;
+        const targetTitle = title.toLowerCase();
+        const targetArtist = artist.toLowerCase();
+        const targetAlbum = album.toLowerCase();
 
-    const considerCandidate = (
-      ev: AppleEditorialVideo | undefined,
-      name: string,
-      artName: string,
-      albName: string
-    ) => {
-      const { sq, tl } = extractEv(ev);
-      if (!sq && !tl) return;
-      const n = name.toLowerCase();
-      const a = artName.toLowerCase();
-      const al = albName.toLowerCase();
-      let score = 0;
-      if (n === targetTitle || al === targetAlbum) score += 5;
-      else if (n.includes(targetTitle) || targetTitle.includes(n)) score += 3;
-      if (targetArtist && (a.includes(targetArtist) || targetArtist.includes(a))) score += 4;
-      if (targetAlbum && (al.includes(targetAlbum) || targetAlbum.includes(al))) score += 3;
-      if (sq) score += 1;
-      if (score > bestScore) {
-        bestScore = score;
-        bestSquare = sq;
-        bestTall = tl;
-      }
-    };
+        let bestSquare: string | null = null;
+        let bestTall: string | null = null;
+        let bestScore = -1;
 
-    for (const s of songs) {
-      considerCandidate(
-        s.attributes?.editorialVideo,
-        s.attributes?.name || '',
-        s.attributes?.artistName || '',
-        s.attributes?.albumName || ''
-      );
-    }
-    for (const al of albums) {
-      considerCandidate(
-        al.attributes?.editorialVideo,
-        al.attributes?.name || '',
-        al.attributes?.artistName || '',
-        al.attributes?.name || ''
-      );
-    }
+        const considerCandidate = (
+          ev: AppleEditorialVideo | undefined,
+          name: string,
+          artName: string,
+          albName: string
+        ) => {
+          const { sq, tl } = extractEv(ev);
+          if (!sq && !tl) return;
+          const n = name.toLowerCase();
+          const a = artName.toLowerCase();
+          const al = albName.toLowerCase();
+          let score = 0;
+          if (n === targetTitle || (targetAlbum && al === targetAlbum)) score += 5;
+          else if (n.includes(targetTitle) || targetTitle.includes(n)) score += 3;
+          if (targetArtist && (a.includes(targetArtist) || targetArtist.includes(a))) score += 4;
+          if (targetAlbum && (al.includes(targetAlbum) || targetAlbum.includes(al))) score += 3;
+          if (tl) score += 2;
+          if (sq) score += 1;
+          if (score > bestScore) {
+            bestScore = score;
+            bestSquare = sq;
+            bestTall = tl;
+          }
+        };
 
-    // If search results didn't inline album editorialVideo, batch-resolve the song's album IDs in 1 call
-    if (!bestSquare && !bestTall) {
-      const albumIds = Array.from(
-        new Set(
-          songs
-            .map((s) => s.attributes?.url?.match(/\/album\/[^/]+\/(\d+)/)?.[1])
-            .filter((id): id is string => Boolean(id))
-        )
-      ).slice(0, 5);
-
-      if (albumIds.length > 0) {
-        const batchResp = await fetch(
-          `https://amp-api.music.apple.com/v1/catalog/us/albums?ids=${albumIds.join(',')}&extend=editorialVideo`,
-          { headers: appleHeaders, signal: AbortSignal.timeout(6000) }
+        // Search BOTH India ('in') and US ('us') storefronts in parallel so regional & global hits get tall motion covers!
+        const storefronts = ['in', 'us'] as const;
+        const storefrontResults = await Promise.all(
+          storefronts.map(async (sf) => {
+            try {
+              const apiResp = await fetch(
+                `https://amp-api.music.apple.com/v1/catalog/${sf}/search?term=${encodeURIComponent(
+                  q
+                )}&types=songs,albums&limit=10&extend=editorialVideo`,
+                { headers: appleHeaders, signal: AbortSignal.timeout(6500) }
+              );
+              if (!apiResp.ok) return { sf, songs: [] as AppleSongItem[], albums: [] as AppleAlbumItem[] };
+              const data = (await apiResp.json()) as {
+                results?: {
+                  songs?: { data?: AppleSongItem[] };
+                  albums?: { data?: AppleAlbumItem[] };
+                };
+              };
+              return {
+                sf,
+                songs: data.results?.songs?.data || [],
+                albums: data.results?.albums?.data || [],
+              };
+            } catch {
+              return { sf, songs: [] as AppleSongItem[], albums: [] as AppleAlbumItem[] };
+            }
+          })
         );
-        if (batchResp.ok) {
-          const batchData = (await batchResp.json()) as { data?: AppleAlbumItem[] };
-          for (const al of batchData.data || []) {
+
+        for (const sfRes of storefrontResults) {
+          for (const s of sfRes.songs) {
+            considerCandidate(
+              s.attributes?.editorialVideo,
+              s.attributes?.name || '',
+              s.attributes?.artistName || '',
+              s.attributes?.albumName || ''
+            );
+          }
+          for (const al of sfRes.albums) {
             considerCandidate(
               al.attributes?.editorialVideo,
               al.attributes?.name || '',
@@ -1490,13 +2396,78 @@ app.get('/api/canvas/apple', async (req, res) => {
             );
           }
         }
+
+        // Batch-resolve album IDs from BOTH songs & albums (Apple only returns editorialVideo on /albums?ids=...!)
+        if (!bestTall && !bestSquare) {
+          await Promise.all(
+            storefrontResults.map(async (sfRes) => {
+              const songAlbumIds = sfRes.songs
+                .map((s) => s.attributes?.url?.match(/\/album\/[^/]+\/(\d+)/)?.[1])
+                .filter((id): id is string => Boolean(id));
+              const directAlbumIds = sfRes.albums
+                .map((al) => al.id)
+                .filter((id): id is string => Boolean(id));
+              const albumIds = Array.from(new Set([...songAlbumIds, ...directAlbumIds])).slice(0, 10);
+              if (albumIds.length === 0) return;
+              try {
+                const batchResp = await fetch(
+                  `https://amp-api.music.apple.com/v1/catalog/${sfRes.sf}/albums?ids=${albumIds.join(
+                    ','
+                  )}&extend=editorialVideo`,
+                  { headers: appleHeaders, signal: AbortSignal.timeout(6000) }
+                );
+                if (batchResp.ok) {
+                  const batchData = (await batchResp.json()) as { data?: AppleAlbumItem[] };
+                  for (const al of batchData.data || []) {
+                    considerCandidate(
+                      al.attributes?.editorialVideo,
+                      al.attributes?.name || '',
+                      al.attributes?.artistName || '',
+                      al.attributes?.name || ''
+                    );
+                  }
+                }
+              } catch {
+                // continue
+              }
+            })
+          );
+        }
+
+        return { square: bestSquare, tall: bestTall };
+      } catch {
+        return { square: null, tall: null };
       }
-    }
+    };
+
+    // Run Apple Tall/Square Motion Cover + YouTube 9:16 Vertical Short discovery in parallel!
+    const [appleMotion, ytShort] = await Promise.all([
+      fetchAppleMotion(),
+      searchServerVerticalShort(title, artist),
+    ]);
+
+    const portraitUrl = appleMotion.tall || appleMotion.square || null;
+    const videoUrl = appleMotion.square || appleMotion.tall || null;
+    const verticalShortId = ytShort?.videoId || fallbackVideoId || null;
+    const verticalTitle = ytShort?.title || null;
+    const hasVertical = Boolean(appleMotion.tall || verticalShortId || appleMotion.square);
+    const source = appleMotion.tall
+      ? 'Official Vertical Canvas'
+      : ytShort?.videoId
+      ? 'Vertical Music Clip'
+      : appleMotion.square
+      ? 'Motion Cover'
+      : fallbackVideoId
+      ? 'Music Video Canvas'
+      : 'none';
 
     const result = {
-      videoUrl: bestSquare || bestTall,
-      portraitUrl: bestTall || bestSquare,
-      source: bestSquare || bestTall ? 'Motion Cover' : 'none',
+      videoUrl,
+      portraitUrl,
+      verticalShortId,
+      verticalTitle,
+      hasVertical,
+      source,
     };
     serverAppleCanvasCache.set(cacheKey, {
       ...result,
@@ -1504,7 +2475,14 @@ app.get('/api/canvas/apple', async (req, res) => {
     });
     res.json(result);
   } catch {
-    res.json({ videoUrl: null, portraitUrl: null, source: 'none' });
+    res.json({
+      videoUrl: null,
+      portraitUrl: null,
+      verticalShortId: null,
+      verticalTitle: null,
+      hasVertical: false,
+      source: 'none',
+    });
   }
 });
 
@@ -1736,38 +2714,40 @@ app.post('/api/ai/mood-playlist', async (req, res) => {
       energy: Number(t.energy) || 0.5,
     }));
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: `Curate a personalized music playlist for the listener mood: "${moodPrompt.trim().slice(0, 200)}".
+    const response = await generateGeminiWithRetry(() =>
+      ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: `Curate a personalized music playlist for the listener mood: "${moodPrompt.trim().slice(0, 200)}".
 Available tracks in the APU Music library:
 ${JSON.stringify(safeCatalog, null, 2)}
 
 Select between 4 and 7 track IDs from the provided catalog in the best listening flow order. Choose one recommended EQ preset from: "Flat Reference", "Sony WH-1000XM5", "AirPods Pro 2", "Sennheiser HD 650", "Warm Vinyl", "Deep Bass", "Studio Vocal", "Late Night". Pick an editorial hex accent color matching the mood.`,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        systemInstruction:
-          'You are an audiophile music curator for APU Music. Only return valid track IDs that exist verbatim in the provided catalog. Keep titles evocative and concise.',
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            name: { type: Type.STRING, description: 'Short evocative playlist title (2-5 words).' },
-            description: { type: Type.STRING, description: 'One concise sentence explaining the sonic arc.' },
-            mood: { type: Type.STRING, description: 'Short 1-2 word mood label.' },
-            accentColor: { type: Type.STRING, description: 'Hex color string like #d97706 or #3b82f6.' },
-            recommendedEqPreset: { type: Type.STRING, description: 'One of the listed EQ presets.' },
-            trackIds: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description: 'Ordered array of matching track IDs from the catalog.',
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          systemInstruction:
+            'You are an audiophile music curator for APU Music. Only return valid track IDs that exist verbatim in the provided catalog. Keep titles evocative and concise.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              name: { type: Type.STRING, description: 'Short evocative playlist title (2-5 words).' },
+              description: { type: Type.STRING, description: 'One concise sentence explaining the sonic arc.' },
+              mood: { type: Type.STRING, description: 'Short 1-2 word mood label.' },
+              accentColor: { type: Type.STRING, description: 'Hex color string like #d97706 or #3b82f6.' },
+              recommendedEqPreset: { type: Type.STRING, description: 'One of the listed EQ presets.' },
+              trackIds: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: 'Ordered array of matching track IDs from the catalog.',
+              },
             },
+            required: ['name', 'description', 'mood', 'accentColor', 'recommendedEqPreset', 'trackIds'],
           },
-          required: ['name', 'description', 'mood', 'accentColor', 'recommendedEqPreset', 'trackIds'],
         },
-      },
-    });
+      })
+    );
 
-    const parsed = JSON.parse((response.text ?? '{}').trim());
+    const parsed = parseJsonSafe(response.text);
     const validIds = new Set(safeCatalog.map((t) => t.id));
     const filteredTrackIds = Array.isArray(parsed.trackIds)
       ? parsed.trackIds.filter((id: unknown): id is string => typeof id === 'string' && validIds.has(id))
@@ -1782,9 +2762,9 @@ Select between 4 and 7 track IDs from the provided catalog in the best listening
       trackIds: filteredTrackIds.length > 0 ? filteredTrackIds : safeCatalog.slice(0, 5).map((t) => t.id),
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Failed to generate mood playlist.';
-    console.error('Mood playlist API error:', message);
-    res.status(500).json({ error: message });
+    const formatted = formatGeminiError(error, 'Failed to generate mood playlist.');
+    console.error('Mood playlist API error:', formatted.message);
+    res.status(formatted.status).json({ error: formatted.message });
   }
 });
 
@@ -1817,9 +2797,10 @@ app.post('/api/ai/voice-search', async (req, res) => {
       mood: String(t.mood),
     }));
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: `Analyze this voice command or natural-language song search for APU Music: "${transcript.trim().slice(0, 220)}"
+    const response = await generateGeminiWithRetry(() =>
+      ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: `Analyze this voice command or natural-language song search for APU Music: "${transcript.trim().slice(0, 220)}"
 Available library tracks:
 ${JSON.stringify(safeCatalog, null, 2)}
 
@@ -1837,30 +2818,31 @@ Determine the best action from:
 - "generate_mood" (when user asks to make a mood playlist; set moodQuery)
 - "play_track" (when user wants to play a specific song from the library; include top matching trackIds)
 - "search" (when user wants to discover matching songs; include ranked trackIds)`,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        systemInstruction:
-          'You are the hands-free voice command interpreter for APU Music. Only return track IDs that exist verbatim in the provided catalog. If the user names a real-world artist or song not in the catalog, choose "youtube_search" and put the song/artist in moodQuery.',
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            action: { type: Type.STRING, description: 'Exact action identifier from the allowed list.' },
-            trackIds: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description: 'Ranked matching track IDs from the catalog.',
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          systemInstruction:
+            'You are the hands-free voice command interpreter for APU Music. Only return track IDs that exist verbatim in the provided catalog. If the user names a real-world artist or song not in the catalog, choose "youtube_search" and put the song/artist in moodQuery.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              action: { type: Type.STRING, description: 'Exact action identifier from the allowed list.' },
+              trackIds: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: 'Ranked matching track IDs from the catalog.',
+              },
+              sleepMinutes: { type: Type.INTEGER, description: 'Minutes for sleep timer when action is sleep_timer, else 0.' },
+              moodQuery: { type: Type.STRING, description: 'Mood or YouTube search query when applicable.' },
+              confirmation: { type: Type.STRING, description: 'Short natural confirmation message for the user.' },
             },
-            sleepMinutes: { type: Type.INTEGER, description: 'Minutes for sleep timer when action is sleep_timer, else 0.' },
-            moodQuery: { type: Type.STRING, description: 'Mood or YouTube search query when applicable.' },
-            confirmation: { type: Type.STRING, description: 'Short natural confirmation message for the user.' },
+            required: ['action', 'trackIds', 'sleepMinutes', 'moodQuery', 'confirmation'],
           },
-          required: ['action', 'trackIds', 'sleepMinutes', 'moodQuery', 'confirmation'],
         },
-      },
-    });
+      })
+    );
 
-    const parsed = JSON.parse((response.text ?? '{}').trim());
+    const parsed = parseJsonSafe(response.text);
     const validIds = new Set(safeCatalog.map((t) => t.id));
     const filteredTrackIds = Array.isArray(parsed.trackIds)
       ? parsed.trackIds.filter((id: unknown): id is string => typeof id === 'string' && validIds.has(id))
@@ -1874,9 +2856,9 @@ Determine the best action from:
       confirmation: typeof parsed.confirmation === 'string' ? parsed.confirmation.slice(0, 160) : 'Command processed.',
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Voice search failed.';
-    console.error('Voice search API error:', message);
-    res.status(500).json({ error: message });
+    const formatted = formatGeminiError(error, 'Voice search failed.');
+    console.error('Voice search API error:', formatted.message);
+    res.status(formatted.status).json({ error: formatted.message });
   }
 });
 
@@ -1889,37 +2871,307 @@ app.post('/api/ai/lyrics', async (req, res) => {
     }
     const ai = getAiClient();
     const dur = Math.max(30, Math.min(600, Number(duration) || 180));
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: `Write an original set of 10 synced lyrical lines for an imported track titled "${title.slice(0, 100)}" by "${(artist || 'Independent Artist').slice(0, 80)}" lasting ${Math.round(dur)} seconds. Spread timestamps evenly between 4 seconds and ${Math.round(dur - 8)} seconds.`,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            lines: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  time: { type: Type.NUMBER },
-                  text: { type: Type.STRING },
+    const response = await generateGeminiWithRetry(() =>
+      ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: `Write an original set of 10 synced lyrical lines for an imported track titled "${title.slice(0, 100)}" by "${(artist || 'Independent Artist').slice(0, 80)}" lasting ${Math.round(dur)} seconds. Spread timestamps evenly between 4 seconds and ${Math.round(dur - 8)} seconds.`,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              lines: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    time: { type: Type.NUMBER },
+                    text: { type: Type.STRING },
+                  },
+                  required: ['time', 'text'],
                 },
-                required: ['time', 'text'],
               },
             },
+            required: ['lines'],
           },
-          required: ['lines'],
         },
-      },
-    });
-    const parsed = JSON.parse((response.text ?? '{}').trim());
+      })
+    );
+    const parsed = parseJsonSafe(response.text);
     res.json({ lines: Array.isArray(parsed.lines) ? parsed.lines : [] });
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Could not generate lyrics.';
-    console.error('Lyrics API error:', message);
-    res.status(500).json({ error: message });
+    const formatted = formatGeminiError(error, 'Could not generate lyrics.');
+    console.error('Lyrics API error:', formatted.message);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// --- Shazam-Style Song & Hum Recognizer (Multimodal Gemini Audio + Live YouTube Music Match) ---
+app.post('/api/ai/recognize-song', async (req, res) => {
+  try {
+    const { audioBase64, mimeType, spokenHint } = req.body as {
+      audioBase64?: string;
+      mimeType?: string;
+      spokenHint?: string;
+    };
+
+    const cleanHint = typeof spokenHint === 'string' ? spokenHint.trim().slice(0, 260) : '';
+    const hasAudio =
+      typeof audioBase64 === 'string' && audioBase64.trim().length > 100 && audioBase64.length < 5_500_000;
+
+    if (!hasAudio && !cleanHint) {
+      res.status(400).json({ error: 'Please record audio, hum a tune, or type a lyric snippet.' });
+      return;
+    }
+
+    const ai = getAiClient();
+    const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+
+    if (hasAudio && audioBase64) {
+      const safeMime =
+        typeof mimeType === 'string' && /^audio\/[a-z0-9.+-]+$/i.test(mimeType.split(';')[0] || '')
+          ? mimeType.split(';')[0]
+          : 'audio/webm';
+      parts.push({
+        inlineData: {
+          mimeType: safeMime,
+          data: audioBase64.replace(/^data:[^,]+,/, '').trim(),
+        },
+      });
+    }
+
+    parts.push({
+      text: `You are an expert music identification engine (Shazam & Hum-to-Search specialist covering Indian Bollywood, Punjabi, Bengali, Tamil, Telugu, K-Pop, and Global music).
+Listen carefully to the audio clip (which may be a song playing on speakers, someone singing, or someone humming a melody)${
+        cleanHint ? ` and also consider this lyric/melody hint: "${cleanHint}"` : ''
+      }.
+Identify the most likely song and artist. If the audio is silent or unidentifiable, set confidence to "low" and suggest the closest plausible query or empty title.
+Return strict JSON with title, artist, album, confidence ("high" | "medium" | "low"), reason (short 1-sentence note on what you heard), and searchQuery (clean YouTube Music search query like "Title Artist").`,
+    });
+
+    const response = await generateGeminiWithRetry(() =>
+      ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: { parts },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              artist: { type: Type.STRING },
+              album: { type: Type.STRING },
+              confidence: { type: Type.STRING },
+              reason: { type: Type.STRING },
+              searchQuery: { type: Type.STRING },
+            },
+            required: ['title', 'artist', 'confidence', 'reason', 'searchQuery'],
+          },
+        },
+      })
+    );
+
+    const parsed = parseJsonSafe(response.text);
+    const title = String(parsed.title || '').trim();
+    const artist = String(parsed.artist || '').trim();
+    const album = String(parsed.album || '').trim();
+    const confidence = String(parsed.confidence || 'medium').toLowerCase();
+    const reason = String(parsed.reason || '').trim();
+    const searchQuery = String(parsed.searchQuery || `${title} ${artist}` || cleanHint).trim();
+
+    let matches: YouTubeResultItem[] = [];
+    if (searchQuery.length >= 2) {
+      try {
+        const structured = await searchYouTubeMusicStructured(searchQuery, 'songs');
+        matches = (structured.songs.length > 0 ? structured.songs : structured.results).slice(0, 5);
+        if (matches.length === 0) {
+          matches = (await searchYouTubeInnertube(searchQuery, 5)).slice(0, 5);
+        }
+      } catch {
+        matches = [];
+      }
+    }
+
+    res.json({
+      recognized: Boolean(title || matches.length > 0),
+      title: title || matches[0]?.title || '',
+      artist: artist || matches[0]?.artist || '',
+      album,
+      confidence,
+      reason,
+      searchQuery,
+      matches,
+    });
+  } catch (error) {
+    const cleanHint = String((req.body as { spokenHint?: string } | undefined)?.spokenHint || '').trim();
+    if (cleanHint.length >= 2) {
+      try {
+        const structured = await searchYouTubeMusicStructured(cleanHint, 'songs');
+        let matches = (structured.songs.length > 0 ? structured.songs : structured.results).slice(0, 5);
+        if (matches.length === 0) {
+          matches = (await searchYouTubeInnertube(cleanHint, 5)).slice(0, 5);
+        }
+        if (matches.length > 0) {
+          res.json({
+            recognized: true,
+            title: matches[0].title,
+            artist: matches[0].artist,
+            album: matches[0].album || '',
+            confidence: 'medium',
+            reason: 'Matched directly from your lyric/melody hint.',
+            searchQuery: cleanHint,
+            matches,
+          });
+          return;
+        }
+      } catch {
+        // fall through to formatted error
+      }
+    }
+    const formatted = formatGeminiError(error, 'Could not recognize song right now.');
+    console.error('Recognize song API error:', formatted.message);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// --- Live Lyrics Translation & Phonetic Romanization (with 24h In-Memory Cache) ---
+const serverLyricsTranslationCache = new Map<string, { translated: string[]; expiresAt: number }>();
+
+const LYRIC_TARGET_LABELS: Record<string, string> = {
+  romanize: 'Phonetic Romanization (Latin alphabet transliteration so anyone can sing along naturally; keep already-English lines clean and unchanged)',
+  en: 'Natural, poetic English translation',
+  hi: 'Natural Hindi (Devanagari) translation',
+  bn: 'Natural Bengali (বাংলা) translation',
+  es: 'Natural Spanish translation',
+  ko: 'Natural Korean translation',
+  ja: 'Natural Japanese translation',
+};
+
+async function fallbackTranslateLyrics(lines: string[], mode: string): Promise<string[]> {
+  const tl = mode === 'romanize' ? 'en' : mode;
+  const out: string[] = new Array(lines.length).fill('');
+  // Batch in chunks of 18 lines joined by newline so line alignment stays exact
+  const CHUNK_SIZE = 18;
+  for (let start = 0; start < lines.length; start += CHUNK_SIZE) {
+    const slice = lines.slice(start, start + CHUNK_SIZE);
+    const nonEmpty = slice.map((s) => s.trim() || '—');
+    const joined = nonEmpty.join('\n');
+    try {
+      const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(
+        tl
+      )}&dt=t&dt=rm&q=${encodeURIComponent(joined)}`;
+      const r = await fetch(url, {
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(7000),
+      });
+      if (!r.ok) continue;
+      const data = (await r.json()) as unknown[];
+      const sentences = Array.isArray(data?.[0]) ? (data[0] as unknown[][]) : [];
+      if (mode === 'romanize') {
+        // Google returns full source transliteration in the final tuple element [3]
+        const romanPieces = sentences
+          .map((seg) => (typeof seg?.[3] === 'string' && seg[3].trim() ? seg[3] : ''))
+          .filter(Boolean);
+        const romanJoined = romanPieces.join('');
+        const splitRoman = romanJoined ? romanJoined.split('\n') : [];
+        for (let i = 0; i < slice.length; i++) {
+          const orig = slice[i].trim();
+          out[start + i] = orig ? (splitRoman[i]?.trim() || orig) : '';
+        }
+      } else {
+        const transJoined = sentences
+          .map((seg) => (typeof seg?.[0] === 'string' ? seg[0] : ''))
+          .join('');
+        const splitTrans = transJoined.split('\n');
+        for (let i = 0; i < slice.length; i++) {
+          const orig = slice[i].trim();
+          out[start + i] = orig ? (splitTrans[i]?.trim() || orig) : '';
+        }
+      }
+    } catch {
+      for (let i = 0; i < slice.length; i++) {
+        out[start + i] = slice[i];
+      }
+    }
+  }
+  return out;
+}
+
+app.post('/api/ai/translate-lyrics', async (req, res) => {
+  try {
+    const { lines, targetMode, title, artist } = req.body as {
+      lines?: string[];
+      targetMode?: string;
+      title?: string;
+      artist?: string;
+    };
+
+    if (!Array.isArray(lines) || lines.length === 0) {
+      res.status(400).json({ error: 'Lyrics lines are required.' });
+      return;
+    }
+
+    const mode = String(targetMode || 'romanize').toLowerCase();
+    const targetDesc = LYRIC_TARGET_LABELS[mode] || LYRIC_TARGET_LABELS.en;
+    const clipped = lines.slice(0, 140).map((l) => String(l || '').slice(0, 220));
+    const cacheKey = `${mode}::${String(title || '').toLowerCase()}::${clipped.length}::${clipped[0] || ''}::${clipped[clipped.length - 1] || ''}`;
+
+    const hit = serverLyricsTranslationCache.get(cacheKey);
+    if (hit && Date.now() < hit.expiresAt) {
+      res.json({ translated: hit.translated, targetMode: mode, cached: true });
+      return;
+    }
+
+    let translated: string[] = [];
+    try {
+      const ai = getAiClient();
+      const numbered = clipped.map((l, idx) => `${idx}: ${l}`).join('\n');
+
+      const response = await generateGeminiWithRetry(() =>
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: `Song: "${String(title || '').slice(0, 100)}" by "${String(artist || '').slice(0, 80)}".
+Task: Produce ${targetDesc} for EVERY numbered lyric line below.
+CRITICAL: Return a JSON array "translated" with EXACTLY ${clipped.length} strings, one for each input index 0..${clipped.length - 1} in exact order. For blank or musical-symbol lines, return an empty string "".
+
+Lines:
+${numbered}`,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                translated: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+              },
+              required: ['translated'],
+            },
+          },
+        })
+      );
+
+      const parsed = parseJsonSafe(response.text);
+      const rawArr = Array.isArray(parsed.translated) ? (parsed.translated as string[]) : [];
+      translated = clipped.map((_, i) => String(rawArr[i] || '').trim());
+    } catch {
+      translated = await fallbackTranslateLyrics(clipped, mode);
+    }
+
+    serverLyricsTranslationCache.set(cacheKey, {
+      translated,
+      expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+    });
+
+    res.json({ translated, targetMode: mode, cached: false });
+  } catch (error) {
+    const formatted = formatGeminiError(error, 'Could not translate lyrics right now.');
+    console.error('Translate lyrics API error:', formatted.message);
+    res.status(formatted.status).json({ error: formatted.message });
   }
 });
 

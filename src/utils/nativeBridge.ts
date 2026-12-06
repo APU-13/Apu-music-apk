@@ -2,17 +2,23 @@ import {
   directFetchAccountProfile,
   directFetchAppleMotionCover,
   directFetchBrowse,
+  directFetchCharts,
   directFetchExplore,
   directFetchHome,
   directFetchLyrics,
   directFetchMoodCategory,
+  directFetchPersonalLibrary,
   directFetchSuggest,
   directFetchTrack,
+  directFetchUpNext,
   directScrobbleListenBrainz,
   directSearchYouTubeMusic,
   type NativeHttpOptions,
   type NativeHttpResponse,
+  type NativePersonalLibraryResult,
 } from './ytMusicClient';
+
+export type HapticStyle = 'tick' | 'light' | 'medium' | 'edge';
 
 export interface NativeGoogleAccount {
   uid: string;
@@ -27,6 +33,20 @@ export interface NativePlaybackUpdate {
   positionSec: number;
   durationSec: number;
   trackId: string;
+  autoMixActive?: boolean;
+  autoMixPhase?: 'out' | 'in' | '';
+  autoMixNextTitle?: string;
+}
+
+export interface NativePlaybackSnapshot {
+  active: boolean;
+  isPlaying: boolean;
+  isBuffering: boolean;
+  positionSec: number;
+  durationSec: number;
+  trackId: string;
+  title?: string;
+  artist?: string;
 }
 
 export interface NativeDownloadItem {
@@ -106,7 +126,19 @@ interface ApuNativePluginInterface {
     shuffle: boolean;
     stopAtTrackEnd: boolean;
     quality: string;
+    automixEnabled?: boolean;
+    automixSec?: number;
   }) => Promise<void>;
+  getPlaybackState: () => Promise<{
+    active: boolean;
+    isPlaying?: boolean;
+    isBuffering?: boolean;
+    positionSec?: number;
+    durationSec?: number;
+    trackId?: string;
+    title?: string;
+    artist?: string;
+  }>;
   pause: () => Promise<void>;
   resume: () => Promise<void>;
   stop: () => Promise<void>;
@@ -139,6 +171,25 @@ interface ApuNativePluginInterface {
   listDownloads: () => Promise<{ downloads: NativeDownloadItem[] }>;
   deleteDownload: (opts: { id: string }) => Promise<{ removed: boolean }>;
   scanLocalMusic: () => Promise<{ tracks: NativeLocalTrack[] }>;
+  hapticImpact?: (opts: { style: HapticStyle }) => Promise<void>;
+  setBluetoothAutoPlay?: (opts: { enabled: boolean }) => Promise<void>;
+  setPhoneRingtone?: (opts: {
+    title: string;
+    base64Wav?: string;
+    trackId?: string;
+    videoId?: string;
+    localUri?: string;
+    startSec: number;
+    endSec: number;
+    type: 'ringtone' | 'notification' | 'alarm';
+  }) => Promise<{ success: boolean; needsPermission?: boolean; message?: string; uri?: string }>;
+  downloadAndInstallUpdate?: (opts: {
+    url: string;
+    version: string;
+  }) => Promise<{ success: boolean; needsPermission?: boolean; message?: string }>;
+  shareInstalledApk?: (opts: {
+    message?: string;
+  }) => Promise<{ success: boolean; fileName?: string; message?: string }>;
   addListener: (
     eventName: string,
     listenerFunc: (data: Record<string, unknown>) => void
@@ -256,6 +307,20 @@ export function installNativeFetchBridge(): void {
           return jsonResponse(data);
         }
 
+        if (path === '/api/youtube/charts') {
+          const chartType = params.get('type') || 'india-top50';
+          const data = await directFetchCharts(nativeHttp, chartType);
+          return jsonResponse(data);
+        }
+
+        if (path === '/api/youtube/up-next') {
+          const videoId = params.get('videoId') || '';
+          const title = params.get('title') || '';
+          const artist = params.get('artist') || '';
+          const data = await directFetchUpNext(nativeHttp, videoId, title, artist);
+          return jsonResponse(data);
+        }
+
         if (path.startsWith('/api/youtube/browse/')) {
           const browseId = decodeURIComponent(path.slice('/api/youtube/browse/'.length));
           const data = await directFetchBrowse(nativeHttp, browseId);
@@ -294,6 +359,53 @@ export function installNativeFetchBridge(): void {
           const bodyObj = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
           const res = await directScrobbleListenBrainz(nativeHttp, bodyObj);
           return jsonResponse(res, res.ok ? 200 : 502);
+        }
+
+        if (path === '/api/app/latest-release') {
+          const ghHeaders = {
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'APU-Music-Updater/1.9',
+          };
+          let rel: Record<string, unknown> | null = null;
+          const latestRes = await nativeHttp(
+            'https://api.github.com/repos/APU-13/Apu-music-apk/releases/latest',
+            { headers: ghHeaders }
+          );
+          if (latestRes.status >= 200 && latestRes.status < 300) {
+            rel = JSON.parse(latestRes.body || '{}') as Record<string, unknown>;
+          } else {
+            const listRes = await nativeHttp(
+              'https://api.github.com/repos/APU-13/Apu-music-apk/releases?per_page=1',
+              { headers: ghHeaders }
+            );
+            if (listRes.status >= 200 && listRes.status < 300) {
+              const arr = JSON.parse(listRes.body || '[]') as Array<Record<string, unknown>>;
+              if (Array.isArray(arr) && arr.length > 0) rel = arr[0];
+            }
+          }
+          if (!rel) return jsonResponse({ error: 'No GitHub releases found yet.' }, 404);
+          const tagName = String(rel.tag_name || '').trim();
+          const version = tagName.replace(/^v/i, '') || '1.9.0';
+          const assets = Array.isArray(rel.assets)
+            ? (rel.assets as Array<Record<string, unknown>>)
+            : [];
+          const apkAsset =
+            assets.find((a) => typeof a.name === 'string' && a.name.toLowerCase().endsWith('.apk')) ||
+            assets[0];
+          return jsonResponse({
+            tagName: tagName || `v${version}`,
+            version,
+            releaseName: String(rel.name || `APU Music ${version}`),
+            body: String(rel.body || '').slice(0, 4000),
+            publishedAt: String(rel.published_at || rel.created_at || ''),
+            htmlUrl: String(rel.html_url || 'https://github.com/APU-13/Apu-music-apk/releases/latest'),
+            apkDownloadUrl: String(
+              apkAsset?.browser_download_url || 'https://github.com/APU-13/Apu-music-apk/releases/latest'
+            ),
+            apkFileName: String(apkAsset?.name || `APU-Music-${version}.apk`),
+            apkSizeBytes: Number(apkAsset?.size || 0),
+            downloadCount: Number(apkAsset?.download_count || 0),
+          });
         }
       }
     } catch (err) {
@@ -402,10 +514,33 @@ export async function nativeSyncQueue(opts: {
   shuffle: boolean;
   stopAtTrackEnd: boolean;
   quality: string;
+  automixEnabled?: boolean;
+  automixSec?: number;
 }): Promise<void> {
   const plugin = getPlugin();
   if (!plugin?.syncQueue) return;
   await plugin.syncQueue(opts).catch(() => {});
+}
+
+export async function nativeGetPlaybackState(): Promise<NativePlaybackSnapshot | null> {
+  const plugin = getPlugin();
+  if (!plugin?.getPlaybackState) return null;
+  try {
+    const res = await plugin.getPlaybackState();
+    if (!res?.active || !res.trackId) return null;
+    return {
+      active: true,
+      isPlaying: Boolean(res.isPlaying),
+      isBuffering: Boolean(res.isBuffering),
+      positionSec: Number(res.positionSec || 0),
+      durationSec: Number(res.durationSec || 0),
+      trackId: String(res.trackId),
+      title: res.title ? String(res.title) : undefined,
+      artist: res.artist ? String(res.artist) : undefined,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function nativePause(): Promise<void> {
@@ -481,6 +616,60 @@ export async function nativeScanLocalMusic(): Promise<NativeLocalTrack[]> {
   return Array.isArray(res?.tracks) ? res.tracks : [];
 }
 
+let lastTickHapticMs = 0;
+
+/**
+ * Triggers crisp hardware haptic feedback via Android VibratorManager / VibrationEffect
+ * (with subtle vibration fallback on Android mobile web browsers).
+ */
+export function nativeHaptic(style: HapticStyle = 'light'): void {
+  if (typeof window === 'undefined') return;
+  if (style === 'tick') {
+    const now = performance.now();
+    if (now - lastTickHapticMs < 35) return;
+    lastTickHapticMs = now;
+  }
+
+  const plugin = getPlugin();
+  if (plugin?.hapticImpact) {
+    void plugin.hapticImpact({ style }).catch(() => {});
+    return;
+  }
+
+  // Gentle tactile fallback on Android mobile web browsers when vibration API is available
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      const ms = style === 'tick' ? 5 : style === 'medium' ? 14 : style === 'edge' ? 12 : 9;
+      navigator.vibrate(ms);
+    }
+  } catch {
+    // Ignore restricted browsers
+  }
+}
+
+export async function nativeSetBluetoothAutoPlay(enabled: boolean): Promise<void> {
+  await getPlugin()?.setBluetoothAutoPlay?.({ enabled }).catch(() => {});
+}
+
+export async function nativeSetPhoneRingtone(opts: {
+  title: string;
+  base64Wav?: string;
+  trackId?: string;
+  videoId?: string;
+  localUri?: string;
+  startSec: number;
+  endSec: number;
+  type: 'ringtone' | 'notification' | 'alarm';
+}): Promise<{ success: boolean; needsPermission?: boolean; message?: string; uri?: string } | null> {
+  const plugin = getPlugin();
+  if (!plugin?.setPhoneRingtone) return null;
+  try {
+    return await plugin.setPhoneRingtone(opts);
+  } catch {
+    return { success: false, message: 'Ringtone service unavailable on this device.' };
+  }
+}
+
 export async function nativeResolveVideoStream(videoId: string): Promise<{
   url: string;
   resolution: string;
@@ -496,6 +685,51 @@ export async function nativeResolveVideoStream(videoId: string): Promise<{
   }
 }
 
+export async function nativeFetchPersonalLibrary(): Promise<NativePersonalLibraryResult | null> {
+  if (!hasNativeAndroidEngine()) return null;
+  try {
+    return await directFetchPersonalLibrary(nativeHttp);
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeGetAppVersion(): Promise<string | null> {
+  const plugin = getPlugin();
+  if (!plugin) return null;
+  try {
+    const caps = await plugin.getCapabilities();
+    return caps?.version || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeDownloadAndInstallUpdate(
+  url: string,
+  version: string
+): Promise<{ success: boolean; needsPermission?: boolean; message?: string } | null> {
+  const plugin = getPlugin();
+  if (!plugin?.downloadAndInstallUpdate) return null;
+  try {
+    return await plugin.downloadAndInstallUpdate({ url, version });
+  } catch {
+    return { success: false, message: 'In-app installer is unavailable on this device.' };
+  }
+}
+
+export async function nativeShareInstalledApk(
+  message?: string
+): Promise<{ success: boolean; fileName?: string; message?: string } | null> {
+  const plugin = getPlugin();
+  if (!plugin?.shareInstalledApk) return null;
+  try {
+    return await plugin.shareInstalledApk({ message });
+  } catch {
+    return { success: false, message: 'Could not open Android APK share sheet.' };
+  }
+}
+
 export function subscribeNativeEvents(handlers: {
   onPlaybackUpdate?: (ev: NativePlaybackUpdate) => void;
   onTrackChanged?: (trackId: string) => void;
@@ -504,6 +738,7 @@ export function subscribeNativeEvents(handlers: {
   onMediaPrev?: () => void;
   onPlaybackError?: (trackId: string, message: string) => void;
   onDownloadProgress?: (id: string, percent: number) => void;
+  onUpdateDownloadProgress?: (percent: number) => void;
 }): () => void {
   const plugin = getPlugin();
   if (!plugin) return () => {};
@@ -513,12 +748,16 @@ export function subscribeNativeEvents(handlers: {
   if (handlers.onPlaybackUpdate) {
     handles.push(
       plugin.addListener('playbackUpdate', (d) => {
+        const rawPhase = String(d.autoMixPhase || '');
         handlers.onPlaybackUpdate?.({
           isPlaying: Boolean(d.isPlaying),
           isBuffering: Boolean(d.isBuffering),
           positionSec: Number(d.positionSec || 0),
           durationSec: Number(d.durationSec || 0),
           trackId: String(d.trackId || ''),
+          autoMixActive: Boolean(d.autoMixActive),
+          autoMixPhase: rawPhase === 'out' || rawPhase === 'in' ? rawPhase : '',
+          autoMixNextTitle: String(d.autoMixNextTitle || ''),
         });
       })
     );
@@ -555,6 +794,13 @@ export function subscribeNativeEvents(handlers: {
     handles.push(
       plugin.addListener('downloadProgress', (d) => {
         handlers.onDownloadProgress?.(String(d.id || ''), Number(d.percent || 0));
+      })
+    );
+  }
+  if (handlers.onUpdateDownloadProgress) {
+    handles.push(
+      plugin.addListener('updateDownloadProgress', (d) => {
+        handlers.onUpdateDownloadProgress?.(Number(d.percent || 0));
       })
     );
   }

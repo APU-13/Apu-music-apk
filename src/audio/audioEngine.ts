@@ -1,13 +1,13 @@
 import { ADAPTIVE_ENV_OFFSETS, EQ_FREQUENCIES } from '../data/catalog';
-import type { AdaptiveEnvMode } from '../types/music';
+import type { AdaptiveEnvMode, SpatialAudioMode } from '../types/music';
 
 /**
  * Audiophile Web Audio Engine powering APU Music:
  * - Real 15-band Parametric Equalizer (BiquadFilterNode chain)
  * - Adaptive Environmental Equalization (preset curves + live microphone dB sensing)
- * - ReplayGain loudness normalization
- * - Real-time FFT AnalyserNode for spectrum visualization
- * - Smooth Sleep Timer volume fade-out
+ * - Real-time Karaoke Vocal Remover (center-channel phase cancellation + bass retention)
+ * - Spatial 8D Auto-Orbit Panner & Concert Hall / Arena Impulse Reverb
+ * - ReplayGain loudness normalization & FFT Spectrum Analyser
  */
 class ApuAudioEngine {
   private audioEl: HTMLAudioElement | null = null;
@@ -17,7 +17,24 @@ class ApuAudioEngine {
   private filters: BiquadFilterNode[] = [];
   private compressor: DynamicsCompressorNode | null = null;
   private masterGain: GainNode | null = null;
+  private dryGain: GainNode | null = null;
+  private wetGain: GainNode | null = null;
+  private convolver: ConvolverNode | null = null;
+  private reverbMix = 0;
   private analyser: AnalyserNode | null = null;
+
+  // Karaoke Vocal Remover nodes (Dry path vs Phase-Cancelled Side + Bass Retention)
+  private karaokeDryGain: GainNode | null = null;
+  private karaokeWetGain: GainNode | null = null;
+  private karaokeSumNode: GainNode | null = null;
+  private karaokeVocalCut = 0;
+
+  // Spatial 8D Orbit & Hall nodes
+  private spatialPanner: StereoPannerNode | null = null;
+  private spatialLfo: OscillatorNode | null = null;
+  private spatialLfoDepth: GainNode | null = null;
+  private spatialMode: SpatialAudioMode = 'off';
+  private activeImpulseStyle: 'studio' | 'concert' | 'arena' = 'studio';
 
   private userEqGains: number[] = new Array(15).fill(0);
   private adaptiveMode: AdaptiveEnvMode = 'off';
@@ -103,7 +120,7 @@ class ApuAudioEngine {
     const replayGain = ctx.createGain();
     this.replayGainNode = replayGain;
 
-    // Create 15 real BiquadFilterNodes matching LastWave-native's 15-band EQ
+    // 15-band Parametric EQ
     const filters: BiquadFilterNode[] = EQ_FREQUENCIES.map((freq, idx) => {
       const filter = ctx.createBiquadFilter();
       if (idx === 0) filter.type = 'lowshelf';
@@ -118,6 +135,45 @@ class ApuAudioEngine {
     });
     this.filters = filters;
 
+    // Real-Time Karaoke Vocal Remover Stage (Dry Stereo vs L-R Phase-Cancelled Instrumental + Low Bass Retention)
+    const karaokeDryGain = ctx.createGain();
+    karaokeDryGain.gain.value = 1 - this.karaokeVocalCut;
+    this.karaokeDryGain = karaokeDryGain;
+
+    const karaokeWetGain = ctx.createGain();
+    karaokeWetGain.gain.value = this.karaokeVocalCut;
+    this.karaokeWetGain = karaokeWetGain;
+
+    const karaokeSumNode = ctx.createGain();
+    karaokeSumNode.gain.value = 1;
+    this.karaokeSumNode = karaokeSumNode;
+
+    const splitter = ctx.createChannelSplitter(2);
+    const invertR = ctx.createGain();
+    invertR.gain.value = -1;
+    const sideMix = ctx.createGain();
+    sideMix.gain.value = 0.92;
+    const sideHighPass = ctx.createBiquadFilter();
+    sideHighPass.type = 'highpass';
+    sideHighPass.frequency.value = 165;
+
+    const bassKeep = ctx.createBiquadFilter();
+    bassKeep.type = 'lowpass';
+    bassKeep.frequency.value = 185;
+    const bassKeepGain = ctx.createGain();
+    bassKeepGain.gain.value = 0.85;
+
+    // Wire Karaoke internal bus
+    splitter.connect(sideMix, 0);
+    splitter.connect(invertR, 1);
+    invertR.connect(sideMix);
+    sideMix.connect(sideHighPass);
+    sideHighPass.connect(karaokeWetGain);
+    bassKeep.connect(bassKeepGain);
+    bassKeepGain.connect(karaokeWetGain);
+    karaokeDryGain.connect(karaokeSumNode);
+    karaokeWetGain.connect(karaokeSumNode);
+
     const compressor = ctx.createDynamicsCompressor();
     compressor.threshold.value = -6;
     compressor.knee.value = 12;
@@ -126,30 +182,149 @@ class ApuAudioEngine {
     compressor.release.value = 0.15;
     this.compressor = compressor;
 
+    // Spatial 8D Hardware-Timed LFO StereoPanner
+    const spatialPanner = ctx.createStereoPanner();
+    spatialPanner.pan.value = 0;
+    this.spatialPanner = spatialPanner;
+
+    const spatialLfo = ctx.createOscillator();
+    spatialLfo.type = 'sine';
+    spatialLfo.frequency.value = 0.13; // ~7.7s smooth 360-degree head orbit
+    const spatialLfoDepth = ctx.createGain();
+    spatialLfoDepth.gain.value = this.spatialMode === '8d' ? 0.82 : 0;
+    spatialLfo.connect(spatialLfoDepth);
+    spatialLfoDepth.connect(spatialPanner.pan);
+    spatialLfo.start();
+    this.spatialLfo = spatialLfo;
+    this.spatialLfoDepth = spatialLfoDepth;
+
     const masterGain = ctx.createGain();
     masterGain.gain.value = this.baseVolume * this.fadeMultiplier;
     this.masterGain = masterGain;
+
+    const dryGain = ctx.createGain();
+    dryGain.gain.value = 1;
+    this.dryGain = dryGain;
+
+    const wetGain = ctx.createGain();
+    wetGain.gain.value = 0;
+    this.wetGain = wetGain;
 
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 256;
     analyser.smoothingTimeConstant = 0.82;
     this.analyser = analyser;
 
-    // Connect chain: source -> replayGain -> 15 EQ filters -> compressor -> masterGain -> analyser -> destination
+    // Chain: source -> replayGain -> 15 EQ -> Karaoke(dry + wet) -> compressor -> spatialPanner -> (dry + reverb) -> masterGain -> analyser -> destination
     source.connect(replayGain);
     let prev: AudioNode = replayGain;
     for (const f of filters) {
       prev.connect(f);
       prev = f;
     }
-    prev.connect(compressor);
-    compressor.connect(masterGain);
+    prev.connect(karaokeDryGain);
+    prev.connect(splitter);
+    prev.connect(bassKeep);
+    karaokeSumNode.connect(compressor);
+    compressor.connect(spatialPanner);
+    spatialPanner.connect(dryGain);
+    dryGain.connect(masterGain);
+
     masterGain.connect(analyser);
     analyser.connect(ctx.destination);
 
     this.applyCombinedEq();
     this.applyReplayGain();
+    this.applySpatialAndReverb();
     this.startSkipSilenceLoop();
+  }
+
+  private buildImpulseBuffer(style: 'studio' | 'concert' | 'arena'): AudioBuffer | null {
+    if (!this.ctx) return null;
+    const sr = this.ctx.sampleRate;
+    const durationSec = style === 'arena' ? 3.4 : style === 'concert' ? 2.4 : 1.75;
+    const decayExp = style === 'arena' ? 1.85 : style === 'concert' ? 2.15 : 2.55;
+    const len = Math.floor(sr * durationSec);
+    const impulse = this.ctx.createBuffer(2, len, sr);
+    for (let ch = 0; ch < 2; ch++) {
+      const data = impulse.getChannelData(ch);
+      const stereoOffset = ch === 0 ? 1 : 0.96;
+      for (let i = 0; i < len; i++) {
+        const decay = Math.pow(1 - i / len, decayExp);
+        data[i] = (Math.random() * 2 - 1) * decay * 0.55 * stereoOffset;
+      }
+    }
+    return impulse;
+  }
+
+  private ensureReverbNode(style: 'studio' | 'concert' | 'arena' = 'studio'): void {
+    if (!this.ctx || !this.spatialPanner || !this.wetGain || !this.masterGain) return;
+    try {
+      if (!this.convolver) {
+        const conv = this.ctx.createConvolver();
+        conv.buffer = this.buildImpulseBuffer(style);
+        this.convolver = conv;
+        this.activeImpulseStyle = style;
+        this.spatialPanner.connect(conv);
+        conv.connect(this.wetGain);
+        this.wetGain.connect(this.masterGain);
+      } else if (this.activeImpulseStyle !== style) {
+        this.convolver.buffer = this.buildImpulseBuffer(style);
+        this.activeImpulseStyle = style;
+      }
+    } catch {
+      // Ignore if AudioContext unavailable
+    }
+  }
+
+  private applySpatialAndReverb(): void {
+    const modeReverb =
+      this.spatialMode === 'arena'
+        ? 0.65
+        : this.spatialMode === 'concert'
+        ? 0.48
+        : this.spatialMode === '8d'
+        ? 0.28
+        : 0;
+    const effectiveMix = Math.max(this.reverbMix, modeReverb);
+    const impulseStyle: 'studio' | 'concert' | 'arena' =
+      this.spatialMode === 'arena'
+        ? 'arena'
+        : this.spatialMode === 'concert'
+        ? 'concert'
+        : 'studio';
+
+    if (effectiveMix > 0.01 && this.ctx) {
+      this.ensureReverbNode(impulseStyle);
+    }
+    if (this.ctx && this.dryGain && this.wetGain) {
+      const now = this.ctx.currentTime;
+      this.dryGain.gain.setTargetAtTime(1 - effectiveMix * 0.36, now, 0.04);
+      this.wetGain.gain.setTargetAtTime(effectiveMix * 0.72, now, 0.04);
+    }
+    if (this.ctx && this.spatialLfoDepth) {
+      const now = this.ctx.currentTime;
+      this.spatialLfoDepth.gain.setTargetAtTime(this.spatialMode === '8d' ? 0.82 : 0, now, 0.12);
+    }
+  }
+
+  public setReverbMix(mix01: number): void {
+    this.reverbMix = Math.max(0, Math.min(1, mix01));
+    this.applySpatialAndReverb();
+  }
+
+  public setSpatialMode(mode: SpatialAudioMode): void {
+    this.spatialMode = mode;
+    this.applySpatialAndReverb();
+  }
+
+  public setKaraokeVocalCut(amount01: number): void {
+    this.karaokeVocalCut = Math.max(0, Math.min(1, amount01));
+    if (this.ctx && this.karaokeDryGain && this.karaokeWetGain) {
+      const now = this.ctx.currentTime;
+      this.karaokeDryGain.gain.setTargetAtTime(1 - this.karaokeVocalCut * 0.94, now, 0.04);
+      this.karaokeWetGain.gain.setTargetAtTime(this.karaokeVocalCut * 1.15, now, 0.04);
+    }
   }
 
   public setPlaybackRate(rate: number): void {
@@ -244,9 +419,11 @@ class ApuAudioEngine {
   }
 
   private updateOutputGain(): void {
-    const target = this.baseVolume * this.fadeMultiplier;
+    const target = Math.max(0, Math.min(1, this.baseVolume * this.fadeMultiplier));
     if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.03);
+      const now = this.ctx.currentTime;
+      this.masterGain.gain.cancelScheduledValues(now);
+      this.masterGain.gain.setTargetAtTime(target, now, 0.012);
     } else if (this.audioEl) {
       this.audioEl.volume = target;
     }

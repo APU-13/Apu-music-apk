@@ -7,6 +7,40 @@ const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
+googleProvider.addScope('https://www.googleapis.com/auth/youtube.readonly');
+googleProvider.setCustomParameters({ prompt: 'select_account', include_granted_scopes: 'true' });
+
+const GOOGLE_YT_TOKEN_KEY = 'apu_google_yt_access_token';
+const GOOGLE_YT_TOKEN_EXP_KEY = 'apu_google_yt_token_exp';
+
+export function getStoredGoogleYouTubeToken(): string | null {
+  try {
+    const token =
+      sessionStorage.getItem(GOOGLE_YT_TOKEN_KEY) || localStorage.getItem(GOOGLE_YT_TOKEN_KEY);
+    const exp = Number(
+      sessionStorage.getItem(GOOGLE_YT_TOKEN_EXP_KEY) ||
+        localStorage.getItem(GOOGLE_YT_TOKEN_EXP_KEY) ||
+        '0'
+    );
+    if (token && exp > Date.now()) {
+      return token;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+export function clearStoredGoogleYouTubeToken(): void {
+  try {
+    sessionStorage.removeItem(GOOGLE_YT_TOKEN_KEY);
+    sessionStorage.removeItem(GOOGLE_YT_TOKEN_EXP_KEY);
+    localStorage.removeItem(GOOGLE_YT_TOKEN_KEY);
+    localStorage.removeItem(GOOGLE_YT_TOKEN_EXP_KEY);
+  } catch {
+    // ignore
+  }
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -61,10 +95,24 @@ export function handleFirestoreError(
 }
 
 export async function signInWithGoogle() {
-  return signInWithPopup(auth, googleProvider);
+  const result = await signInWithPopup(auth, googleProvider);
+  try {
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (credential?.accessToken) {
+      const expStr = String(Date.now() + 55 * 60 * 1000);
+      sessionStorage.setItem(GOOGLE_YT_TOKEN_KEY, credential.accessToken);
+      sessionStorage.setItem(GOOGLE_YT_TOKEN_EXP_KEY, expStr);
+      localStorage.setItem(GOOGLE_YT_TOKEN_KEY, credential.accessToken);
+      localStorage.setItem(GOOGLE_YT_TOKEN_EXP_KEY, expStr);
+    }
+  } catch {
+    // ignore credential storage issues
+  }
+  return result;
 }
 
 export async function signOutAccount() {
+  clearStoredGoogleYouTubeToken();
   return signOut(auth);
 }
 

@@ -198,7 +198,7 @@ class YouTubeStreamEngine {
               this.configureIframePermissions(p);
               try {
                 p.unMute();
-                p.setVolume(this.desiredVolume);
+                p.setVolume(Math.round(this.desiredVolume * this.fadeMultiplier));
                 p.setPlaybackRate(this.desiredRate);
               } catch {
                 // ignore
@@ -210,10 +210,11 @@ class YouTubeStreamEngine {
               if (ev.data === 1) {
                 this.clearWatchdog();
                 try {
-                  if (this.desiredVolume > 0 && p.isMuted?.()) {
+                  const effective = Math.round(this.desiredVolume * this.fadeMultiplier);
+                  if (effective > 0 && p.isMuted?.()) {
                     p.unMute();
                   }
-                  p.setVolume(this.desiredVolume);
+                  p.setVolume(effective);
                 } catch {
                   // ignore
                 }
@@ -325,15 +326,30 @@ class YouTubeStreamEngine {
     }
   }
 
+  private fadeMultiplier = 1;
+  private lastAppliedYtVolume = -1;
+
   public setVolume(vol01: number): void {
     this.desiredVolume = Math.round(Math.max(0, Math.min(1, vol01)) * 100);
+    this.applyEffectiveVolume();
+  }
+
+  public setFadeMultiplier(mult: number): void {
+    this.fadeMultiplier = Math.max(0, Math.min(1, mult));
+    this.applyEffectiveVolume();
+  }
+
+  private applyEffectiveVolume(): void {
+    const effective = Math.round(this.desiredVolume * this.fadeMultiplier);
+    if (effective === this.lastAppliedYtVolume) return;
+    this.lastAppliedYtVolume = effective;
     try {
-      if (this.desiredVolume === 0) {
+      if (effective === 0) {
         this.player?.mute();
       } else {
         this.player?.unMute();
       }
-      this.player?.setVolume(this.desiredVolume);
+      this.player?.setVolume(effective);
     } catch {
       // ignore before ready
     }

@@ -31,6 +31,9 @@ jobs:
         run: npm install --legacy-peer-deps
 
       - name: Build web UI bundle
+        env:
+          VITE_APP_VERSION: 1.9.${{ github.run_number }}
+          VITE_APP_BUILD: ${{ github.run_number }}
         run: npm run build
 
       - name: Initialize Capacitor Android project
@@ -59,6 +62,9 @@ jobs:
           node -e 'require("fs").writeFileSync("android/app/src/main/res/values/ic_launcher_background.xml", "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <color name=\"ic_launcher_background\">#000000</color>\n</resources>\n");'
 
       - name: Integrate APU Music Native Android Engine (Media3 + NewPipe + OkHttp + Google Login)
+        env:
+          APP_VERSION_NAME: 1.9.${{ github.run_number }}
+          APP_VERSION_CODE: ${{ github.run_number }}
         run: node scripts/patch-android-native.mjs
 
       - name: Compile & Sign Release APK
@@ -104,11 +110,15 @@ jobs:
           name: APU Music 1.9 (Build ${{ github.run_number }})
           body: |
             Standalone signed Android APK for **APU Music 1.9** by **APU**.
-            - Direct On-Device YouTube Music Search, Home, Explore, Artist/Album & Synced Lyrics
-            - Native AndroidX Media3 (ExoPlayer) Foreground Service with lock-screen & background audio playback
-            - Playable Motion Cover & Music Video inside the Now Playing album frame
-            - Lossless, High, Medium & Low offline downloads saved to phone storage
-            - Native Google / YouTube Music Sign-In, Favorite Artists & Favorite Songs
-            - Android Hardware Equalizer, Bass Boost, Skip Silence & Local Phone Music Scanner
+
+            ### What's Inside
+            - **Vertical Playable Canvas & Video Switcher** — Official tall motion art with H.264 stream selection & verified YouTube Shorts fallback
+            - **60fps Word-by-Word Glow Lyrics** — Syllable-synced glowing lyrics with per-song timing offset, **Karaoke Vocal Remover**, and **Live Translation / Romanization**
+            - **Vibe Reels & Instant Hum / Song ID** — 30-second vertical music discovery feed and instant humming/lyric song recognition
+            - **Spatial 8D, Concert Hall & Live Arena + Headphone Auto-EQ** — 15-band parametric EQ, automatic headphone profiles, and Slowed + Reverb / Nightcore lab
+            - **Music Alarm Clock** — Smart wake-up volume fade (`30s / 60s / 120s`) with snooze overlay
+            - **Explore Trending Charts & Sound Atlas** — India Top 50, Global Top 50, YT Shorts Top 50, Top Artists & 12 regional/global language charts
+            - **Full Google & YouTube Personalization** — Syncs previously liked YouTube songs, playlists with cover mosaics, favorite artists & YouTube Up Next
+            - **Native AndroidX Media3 Engine** — Bulletproof screen-off playback, Home Widget, Lock Screen controls, Ringtone Maker, Offline Downloads & in-app GitHub Auto-Updater
           files: APU-Music-1.9.apk
           make_latest: true

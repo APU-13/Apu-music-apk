@@ -59,6 +59,36 @@
         );
       })();
     </script>
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('apu_music_theme_v1');
+          if (saved !== 'light' && saved !== 'dark') {
+            var rawSettings = localStorage.getItem('apu_music_settings_v1');
+            if (rawSettings) {
+              var parsed = JSON.parse(rawSettings);
+              if (parsed && (parsed.theme === 'light' || parsed.theme === 'dark')) {
+                saved = parsed.theme;
+              }
+            }
+          }
+          if (saved !== 'light' && saved !== 'dark') {
+            saved =
+              window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches
+                ? 'light'
+                : 'dark';
+          }
+          var root = document.documentElement;
+          if (saved === 'dark') {
+            root.classList.add('dark');
+          } else {
+            root.classList.remove('dark');
+          }
+          root.style.colorScheme = saved;
+          root.setAttribute('data-theme', saved);
+        } catch (e) {}
+      })();
+    </script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover" />
     <title>APU Music — High-Resolution Liquid Glass Audio Player</title>
     <meta name="description" content="High-resolution music player with Liquid Glass design, 15-band parametric EQ, synced lyrics, offline playback vault, AI mood playlists, voice control, and real-time cloud sync." />

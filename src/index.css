@@ -220,8 +220,150 @@ input[type="range"].apu-player-range:hover::-webkit-slider-thumb {
   transform: scale(1.22);
 }
 
+/* ============================================================================
+   APPLE-GRADE SPRING TAP & CARD MOTION SYSTEM (60fps, Zero-Glitch)
+   Uses standalone CSS `scale` and `translate` so it NEVER collides with
+   Tailwind `-translate-y-1/2`, `translate-x-*`, or `transform` utilities.
+   ============================================================================ */
+:root {
+  --apu-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --apu-spring-bounce: cubic-bezier(0.34, 1.4, 0.64, 1);
+  --apu-press-in: cubic-bezier(0.2, 0, 0, 1);
+}
+
+@layer base {
+  button:not(:disabled):not([data-no-press]):not([class*="inset-0"]),
+  a[role="button"]:not([data-no-press]) {
+    scale: 1;
+    translate: 0 0;
+  }
+}
+
+/* Every interactive button gets smooth Apple spring press-in & release */
+button:not(:disabled):not([data-no-press]):not([class*="inset-0"]),
+a[role="button"]:not([data-no-press]) {
+  backface-visibility: hidden;
+  transition:
+    scale 320ms var(--apu-spring-bounce),
+    translate 280ms var(--apu-spring),
+    transform 280ms var(--apu-spring),
+    opacity 220ms var(--apu-spring),
+    background-color 220ms var(--apu-spring),
+    border-color 220ms var(--apu-spring),
+    color 200ms var(--apu-spring),
+    box-shadow 260ms var(--apu-spring);
+}
+
+/* Crisp Apple iOS tap-down compression */
+button:not(:disabled):not([data-no-press]):not([class*="inset-0"]):active,
+a[role="button"]:not([data-no-press]):active {
+  scale: 0.945;
+  opacity: 0.86;
+  transition:
+    scale 85ms var(--apu-press-in),
+    opacity 85ms var(--apu-press-in),
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+
+/* Weightier, more refined Apple App Store / Music squish for larger card buttons */
+button[class*="rounded-2xl"]:not(:disabled):not([data-no-press]):not([class*="inset-0"]):active,
+button[class*="rounded-3xl"]:not(:disabled):not([data-no-press]):not([class*="inset-0"]):active,
+.apu-card:active {
+  scale: 0.975;
+  opacity: 0.92;
+}
+
+/* Smooth glass/surface card polish across static and interactive cards */
+.apu-card,
+[class*="rounded-2xl"][class*="border"],
+[class*="rounded-3xl"][class*="border"] {
+  transition:
+    scale 340ms var(--apu-spring-bounce),
+    translate 300ms var(--apu-spring),
+    transform 300ms var(--apu-spring),
+    background-color 260ms var(--apu-spring),
+    border-color 260ms var(--apu-spring),
+    box-shadow 300ms var(--apu-spring),
+    opacity 260ms var(--apu-spring);
+}
+
+/* Desktop fine-pointer subtle hover lift (never triggers sticky hover on mobile touch) */
+@media (hover: hover) and (pointer: fine) {
+  button[class*="rounded-2xl"]:not(:disabled):not([data-no-press]):not([class*="inset-0"]):hover,
+  button[class*="rounded-3xl"]:not(:disabled):not([data-no-press]):not([class*="inset-0"]):hover,
+  .apu-card:hover {
+    translate: 0 -1.5px;
+  }
+
+  button[class*="rounded-2xl"]:not(:disabled):not([data-no-press]):not([class*="inset-0"]):active,
+  button[class*="rounded-3xl"]:not(:disabled):not([data-no-press]):not([class*="inset-0"]):active,
+  .apu-card:active {
+    translate: 0 0;
+  }
+}
+
+/* Smooth Apple accordion / expandable card container (zero height-clipping stutter) */
+.apu-expand-grid {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 360ms var(--apu-spring),
+    opacity 260ms var(--apu-spring),
+    margin-top 320ms var(--apu-spring);
+}
+
+.apu-expand-grid[data-expanded="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.apu-expand-grid > .apu-expand-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* Crisp Apple panel / view entrance */
+@keyframes apuSpringEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.apu-spring-enter {
+  animation: apuSpringEnter 280ms var(--apu-spring) both;
+}
+
+@keyframes apuCinemaPillDrain {
+  from {
+    transform: scaleX(1);
+    opacity: 0.95;
+  }
+  85% {
+    opacity: 0.7;
+  }
+  to {
+    transform: scaleX(0);
+    opacity: 0;
+  }
+}
+
+.apu-cinema-drain {
+  transform-origin: left center;
+  animation: apuCinemaPillDrain 5000ms linear forwards;
+  will-change: transform, opacity;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .apu-fluid-mesh {
+  .apu-fluid-mesh,
+  .apu-spring-enter,
+  .apu-cinema-drain {
     animation: none !important;
   }
   *, *::before, *::after {

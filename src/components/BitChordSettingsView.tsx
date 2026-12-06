@@ -2,10 +2,12 @@ import React, { useRef, useState } from 'react';
 import {
   ArrowLeft,
   BarChart3,
+  Car,
   ChevronRight,
   Cloud,
   Cpu,
   Download,
+  ExternalLink,
   FolderOpen,
   Globe,
   HardDrive,
@@ -15,6 +17,7 @@ import {
   Moon,
   Palette,
   Radio,
+  Scissors,
   Search,
   Server,
   Sliders,
@@ -22,7 +25,8 @@ import {
   Upload,
   UserCheck,
   Volume2,
-  ExternalLink,
+  Wand2,
+  Wrench,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type {
@@ -79,6 +83,11 @@ interface BitChordSettingsViewProps {
   onExportBackup: () => void;
   onImportBackup: (jsonText: string) => void;
   onClearHistory: () => void;
+  onOpenCarMode?: () => void;
+  onOpenPitchLab?: () => void;
+  onOpenImportExport?: () => void;
+  onOpenLibraryTools?: () => void;
+  onOpenRingtoneMaker?: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -181,6 +190,11 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
   onExportBackup,
   onImportBackup,
   onClearHistory,
+  onOpenCarMode,
+  onOpenPitchLab,
+  onOpenImportExport,
+  onOpenLibraryTools,
+  onOpenRingtoneMaker,
   onNotify,
 }) => {
   const isNativeApk = hasNativeAndroidEngine();
@@ -227,9 +241,9 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
     {
       id: 'playback',
       title: 'Playback',
-      subtitle: `EQ: ${settings.eqPreset} · Crossfade ${settings.crossfadeSec}s · ${prefs.playbackSpeed}x`,
+      subtitle: `EQ: ${settings.eqPreset} · AutoMix · Bluetooth & Car Mode`,
       icon: Headphones,
-      keywords: 'playback equalizer crossfade automix skip silence speed sleep timer replaygain loudness autoplay',
+      keywords: 'playback equalizer crossfade automix skip silence speed pitch reverb bluetooth car mode widget sleep timer replaygain loudness autoplay',
     },
     {
       id: 'content',
@@ -242,10 +256,10 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
       id: 'appearance',
       title: 'Appearance & Player',
       subtitle: `${settings.theme === 'dark' ? 'Dark' : 'Light'} · ${
-        prefs.animatedCoverArt ? 'Animated Cover' : 'Static Cover'
+        prefs.audioVisualizerEnabled ? 'Visualizer ON' : 'Visualizer OFF'
       } · ${prefs.playerTheme}`,
       icon: Palette,
-      keywords: 'appearance dark light theme font animated cover fullscreen liquid glass blur lyrics translation duration',
+      keywords: 'appearance dark light theme font visualizer waveform ambient animated cover fullscreen liquid glass blur lyrics translation duration',
     },
     {
       id: 'performance',
@@ -570,6 +584,12 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
               onChange={(v) => onUpdatePrefs({ syncDownloadedPlaylists: v })}
             />
             <ToggleRow
+              title="Smart Offline Cache"
+              subtitle="Automatically download tracks you play 3+ times for instant offline playback"
+              checked={Boolean(prefs.smartOfflineCache)}
+              onChange={(v) => onUpdatePrefs({ smartOfflineCache: v })}
+            />
+            <ToggleRow
               title="Export Compatible Audio Files"
               subtitle="Store downloads in standard M4A / WebM containers readable by external players"
               checked={prefs.exportCompatibleDownloads}
@@ -633,6 +653,63 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
               </div>
               <ChevronRight className="w-4 h-4 text-zinc-400" />
             </button>
+
+            {onOpenCarMode && (
+              <button
+                type="button"
+                onClick={onOpenCarMode}
+                className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-zinc-100/70 dark:hover:bg-white/[0.04]"
+              >
+                <div className="flex items-center gap-3">
+                  <Car className="w-5 h-5 text-[#fa2d48]" />
+                  <div>
+                    <p className="text-sm font-semibold">Car Mode</p>
+                    <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
+                      High-contrast large controls for safe driving
+                    </p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-zinc-400" />
+              </button>
+            )}
+
+            {onOpenPitchLab && (
+              <button
+                type="button"
+                onClick={onOpenPitchLab}
+                className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-zinc-100/70 dark:hover:bg-white/[0.04]"
+              >
+                <div className="flex items-center gap-3">
+                  <Wand2 className="w-5 h-5 text-[#fa2d48]" />
+                  <div>
+                    <p className="text-sm font-semibold">Pitch &amp; Speed Lab</p>
+                    <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
+                      Slowed + Reverb, Nightcore, and custom studio tempo
+                    </p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-zinc-400" />
+              </button>
+            )}
+
+            {onOpenRingtoneMaker && (
+              <button
+                type="button"
+                onClick={onOpenRingtoneMaker}
+                className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-zinc-100/70 dark:hover:bg-white/[0.04]"
+              >
+                <div className="flex items-center gap-3">
+                  <Scissors className="w-5 h-5 text-[#fa2d48]" />
+                  <div>
+                    <p className="text-sm font-semibold">Ringtone Maker</p>
+                    <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
+                      Trim any downloaded or local song and set as phone ringtone
+                    </p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-zinc-400" />
+              </button>
+            )}
           </div>
 
           <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
@@ -662,8 +739,8 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
             </div>
 
             <ToggleRow
-              title="AutoMix Smart DJ Fade (Beta)"
-              subtitle="Smooth beat-matched tempo glide between songs"
+              title="AutoMix Smooth Transitions"
+              subtitle="Seamlessly blend between songs and show live AutoMix status in the player"
               checked={prefs.automixBeta}
               onChange={(v) => onUpdatePrefs({ automixBeta: v })}
             />
@@ -692,11 +769,30 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
               onChange={(v) => onUpdatePrefs({ autoplay: v })}
             />
             <ToggleRow
+              title="Bluetooth & Headset Auto-Play"
+              subtitle="Resume music automatically when Bluetooth headphones or car audio connect"
+              checked={Boolean(prefs.bluetoothAutoPlay)}
+              onChange={(v) => onUpdatePrefs({ bluetoothAutoPlay: v })}
+            />
+            <ToggleRow
+              title="Smart Offline Cache"
+              subtitle="Auto-cache favorite songs played 3+ times for instant gapless offline playback"
+              checked={Boolean(prefs.smartOfflineCache)}
+              onChange={(v) => onUpdatePrefs({ smartOfflineCache: v })}
+            />
+            <ToggleRow
               title="Sleep Timer Fade-Out"
               subtitle="Gradually lowers volume over the last 30 seconds"
               checked={prefs.sleepTimerFadeOut}
               onChange={(v) => onUpdatePrefs({ sleepTimerFadeOut: v })}
             />
+
+            <div className="p-4 space-y-1 bg-zinc-50/70 dark:bg-white/[0.02]">
+              <p className="text-xs font-semibold">Android Home Screen Music Widget</p>
+              <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
+                Long-press your Android home screen → Widgets → APU Music to pin live cover art &amp; quick controls.
+              </p>
+            </div>
 
             <div className="p-4 space-y-2">
               <div className="flex items-center justify-between">
@@ -844,6 +940,12 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
           </div>
 
           <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
+            <ToggleRow
+              title="Live Audio Visualizer / Ambient Waveform"
+              subtitle="Show album-colored live waveform inside Now Playing (pauses automatically when idle)"
+              checked={Boolean(prefs.audioVisualizerEnabled)}
+              onChange={(v) => onUpdatePrefs({ audioVisualizerEnabled: v })}
+            />
             <ToggleRow
               title="Animated Cover Art"
               subtitle="Play animated motion cover video loops inside the album photo"
@@ -1193,6 +1295,41 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
               checked={prefs.replayGenres}
               onChange={(v) => onUpdatePrefs({ replayGenres: v })}
             />
+
+            {onOpenImportExport && (
+              <button
+                type="button"
+                onClick={onOpenImportExport}
+                className="w-full p-4 flex items-center justify-between text-left hover:bg-zinc-100/70 dark:hover:bg-white/[0.04]"
+              >
+                <div>
+                  <p className="text-sm font-semibold">Import &amp; Export Playlists</p>
+                  <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
+                    Bring in Spotify, YouTube, or M3U playlists and export M3U8 files
+                  </p>
+                </div>
+                <ChevronRight className="w-4 h-4 text-zinc-400" />
+              </button>
+            )}
+
+            {onOpenLibraryTools && (
+              <button
+                type="button"
+                onClick={onOpenLibraryTools}
+                className="w-full p-4 flex items-center justify-between text-left hover:bg-zinc-100/70 dark:hover:bg-white/[0.04]"
+              >
+                <div className="flex items-center gap-3">
+                  <Wrench className="w-4 h-4 text-[#fa2d48]" />
+                  <div>
+                    <p className="text-sm font-semibold">Duplicate Cleaner &amp; Tag Editor</p>
+                    <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
+                      Remove duplicate tracks and edit custom titles, artists, or covers
+                    </p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-zinc-400" />
+              </button>
+            )}
 
             <button
               type="button"

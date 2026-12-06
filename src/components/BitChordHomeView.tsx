@@ -10,11 +10,14 @@ import {
   Pause,
   Play,
   Plus,
+  RefreshCw,
   Shuffle,
   Sparkles,
+  UserCheck,
   WifiOff,
 } from 'lucide-react';
-import type { FavoriteArtist, ScrobbleEntry, Track } from '../types/music';
+import type { FavoriteArtist, ScrobbleEntry, Track, UserPlaylist } from '../types/music';
+import type { UserPersonalizationProfile } from '../services/googlePersonalization';
 import { apiUrl } from '../utils/apiBase';
 import { ytItemToTrack, type YouTubeResultItem } from './YouTubeStreamView';
 
@@ -80,6 +83,15 @@ interface BitChordHomeViewProps {
   hideRecents?: boolean;
   hideHomeVideos?: boolean;
   userName?: string | null;
+  userPhotoUrl?: string | null;
+  isSignedIn?: boolean;
+  isSyncingGoogle?: boolean;
+  personalization?: UserPersonalizationProfile | null;
+  playlists?: UserPlaylist[];
+  onSignIn?: () => void;
+  onRefreshGoogleSync?: () => void;
+  onOpenPlaylist?: (playlist: UserPlaylist) => void;
+  onOpenLikedSongs?: () => void;
 }
 
 const MUSIC_QUOTES: readonly string[] = [
@@ -225,6 +237,15 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
   hideRecents = false,
   hideHomeVideos = false,
   userName,
+  userPhotoUrl,
+  isSignedIn = false,
+  isSyncingGoogle = false,
+  personalization,
+  playlists = [],
+  onSignIn,
+  onRefreshGoogleSync,
+  onOpenPlaylist,
+  onOpenLikedSongs,
 }) => {
   const [greeting, setGreeting] = useState<string>(() => getGreeting());
   const [quoteDeck, setQuoteDeck] = useState<QuoteDeckState>(() => loadOrAdvanceQuoteDeck(false));
@@ -234,6 +255,8 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
   const [shelves, setShelves] = useState<HomeShelf[]>([]);
   const [loadingHome, setLoadingHome] = useState(false);
   const [homeError, setHomeError] = useState<string | null>(null);
+  const [personalMixTracks, setPersonalMixTracks] = useState<Track[]>([]);
+  const [loadingPersonalMix, setLoadingPersonalMix] = useState(false);
 
   const [openedCollection, setOpenedCollection] = useState<BrowseCollection | null>(null);
   const [collectionLoading, setCollectionLoading] = useState(false);
@@ -305,6 +328,37 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
     return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeMoodParams, isOnline, effectiveOfflineMode]);
+
+  // Fetch personalized "Made Just For {FirstName}" mix based on the user's synced Google listening taste
+  const personalQuery = personalization?.recommendedQuery || '';
+  useEffect(() => {
+    if (!isSignedIn || !personalQuery || !isOnline || effectiveOfflineMode) {
+      setPersonalMixTracks([]);
+      return;
+    }
+    const controller = new AbortController();
+    setLoadingPersonalMix(true);
+    void fetch(
+      apiUrl(`/api/youtube/search?q=${encodeURIComponent(personalQuery)}&filter=songs`),
+      { signal: controller.signal }
+    )
+      .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
+      .then(({ ok, d }) => {
+        if (!ok) return;
+        const list = Array.isArray(d.songs)
+          ? (d.songs as YouTubeResultItem[]).slice(0, 12).map(ytItemToTrack)
+          : [];
+        setPersonalMixTracks(list);
+      })
+      .catch(() => {
+        // ignore abort or transient failure
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoadingPersonalMix(false);
+      });
+
+    return () => controller.abort();
+  }, [isSignedIn, personalQuery, isOnline, effectiveOfflineMode]);
 
   // "Listen Again" / Jump Back In tiles (real user listening history + favorites)
   const listenAgainTracks = useMemo(() => {
@@ -600,9 +654,19 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
       <section className="space-y-4">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0 space-y-1.5">
-            <p className="text-xs font-semibold uppercase tracking-wider apu-accent-text">
-              {firstName ? `${greeting}, ${firstName}` : greeting}
-            </p>
+            <div className="flex items-center gap-2.5">
+              {isSignedIn && userPhotoUrl && (
+                <img
+                  src={userPhotoUrl}
+                  alt={userName || 'Account avatar'}
+                  referrerPolicy="no-referrer"
+                  className="w-7 h-7 rounded-full object-cover ring-2 ring-[#fa243c]/50 shrink-0"
+                />
+              )}
+              <p className="text-xs font-semibold uppercase tracking-wider apu-accent-text truncate">
+                {firstName ? `${greeting}, ${firstName}` : greeting}
+              </p>
+            </div>
             <h1 className="text-3xl sm:text-4xl font-display font-bold tracking-tight">
               Home
             </h1>
@@ -629,6 +693,151 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
             AI Mood Mix
           </button>
         </div>
+
+        {/* PERSONALIZED GOOGLE ACCOUNT SPACE (Synced Playlists, Liked Songs & Listening Taste) */}
+        {isSignedIn ? (
+          <div className="rounded-3xl p-4 sm:p-5 bg-gradient-to-br from-[#fa243c]/12 via-zinc-100/90 to-zinc-100/60 dark:from-[#fa243c]/18 dark:via-[#1c1c1e] dark:to-[#161618] border border-zinc-200/70 dark:border-white/10 space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-zinc-900 dark:text-white flex items-center gap-1.5">
+                  <UserCheck className="w-3.5 h-3.5 text-[#fa243c]" />
+                  {firstName ? `${firstName}’s Personal Space` : 'Your Personal Space'}
+                </p>
+                <p className="text-[11px] text-zinc-600 dark:text-zinc-400 mt-0.5">
+                  {isSyncingGoogle
+                    ? 'Fetching your Google playlists, liked songs & listening taste...'
+                    : personalization?.topArtists?.length
+                    ? `Tuned to ${personalization.topArtists.slice(0, 3).join(', ')}`
+                    : `${likedTrackIds.length} liked songs · ${playlists.length} playlists synced with your Google account`}
+                </p>
+              </div>
+              {onRefreshGoogleSync && isOnline && !effectiveOfflineMode && (
+                <button
+                  type="button"
+                  disabled={isSyncingGoogle}
+                  onClick={onRefreshGoogleSync}
+                  className="min-h-[32px] px-3 rounded-xl bg-white/80 dark:bg-white/10 hover:bg-white dark:hover:bg-white/15 border border-zinc-200/80 dark:border-white/10 text-[11px] font-semibold text-zinc-800 dark:text-zinc-200 inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isSyncingGoogle ? 'animate-spin' : ''}`} />
+                  {isSyncingGoogle ? 'Syncing...' : 'Sync Google'}
+                </button>
+              )}
+            </div>
+
+            {/* Auto-detected Taste DNA Tags */}
+            {personalization && personalization.tasteTags.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {personalization.tasteTags.map((tag) => (
+                  <span
+                    key={tag}
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-white/75 dark:bg-white/10 text-zinc-800 dark:text-zinc-200 border border-zinc-200/60 dark:border-white/10"
+                  >
+                    {tag}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {/* Quick-Launch Liked Songs & Synced Playlists */}
+            <div className="flex gap-2.5 overflow-x-auto pb-0.5 -mx-0.5 px-0.5">
+              <button
+                type="button"
+                onClick={onOpenLikedSongs}
+                className="shrink-0 min-w-[158px] p-3 rounded-2xl bg-gradient-to-br from-[#fa243c] to-[#be123c] text-white text-left shadow-sm hover:opacity-95 transition-opacity"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center -space-x-1.5">
+                    {likedTrackIds
+                      .map((id) => trackMap.get(id)?.coverUrl)
+                      .filter(Boolean)
+                      .slice(0, 3)
+                      .map((cover, idx) => (
+                        <img
+                          key={`liked-thumb-${idx}`}
+                          src={cover}
+                          alt=""
+                          className="w-6 h-6 rounded-md object-cover ring-1 ring-white/40"
+                        />
+                      ))}
+                    {!likedTrackIds.some((id) => trackMap.get(id)?.coverUrl) && (
+                      <Heart className="w-4 h-4 fill-current" />
+                    )}
+                  </div>
+                  <span className="text-[10px] font-semibold opacity-90">
+                    {likedTrackIds.length} songs
+                  </span>
+                </div>
+                <p className="font-display font-bold text-xs mt-2.5 truncate">Liked Songs</p>
+                <p className="text-[10px] text-white/80 truncate">
+                  {likedTrackIds.length > 0 ? 'YouTube & saved favorites' : 'Tap to view or sync likes'}
+                </p>
+              </button>
+
+              {playlists.slice(0, 8).map((pl) => {
+                const resolvedTracks = pl.trackIds
+                  .map((id) => trackMap.get(id))
+                  .filter((t): t is Track => Boolean(t));
+                const firstCover = resolvedTracks[0]?.coverUrl;
+                const displayCount = resolvedTracks.length || pl.trackIds.length;
+                return (
+                  <button
+                    key={`home-pl-${pl.id}`}
+                    type="button"
+                    onClick={() => onOpenPlaylist?.(pl)}
+                    className="shrink-0 min-w-[162px] max-w-[192px] p-3 rounded-2xl bg-white/85 dark:bg-white/[0.07] hover:bg-white dark:hover:bg-white/[0.12] border border-zinc-200/70 dark:border-white/10 text-left transition-colors"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      {firstCover ? (
+                        <img
+                          src={firstCover}
+                          alt={pl.name}
+                          className="w-7 h-7 rounded-lg object-cover shadow-sm"
+                        />
+                      ) : (
+                        <span
+                          className="w-7 h-7 rounded-lg shrink-0 flex items-center justify-center text-[10px] font-bold text-white shadow-sm"
+                          style={{ backgroundColor: pl.accentColor || '#fa243c' }}
+                        >
+                          {pl.name.slice(0, 1).toUpperCase()}
+                        </span>
+                      )}
+                      <span className="text-[10px] font-mono text-zinc-500 dark:text-zinc-400">
+                        {displayCount} {displayCount === 1 ? 'track' : 'tracks'}
+                      </span>
+                    </div>
+                    <p className="font-display font-semibold text-xs text-zinc-900 dark:text-white mt-2 truncate">
+                      {pl.name}
+                    </p>
+                    <p className="text-[10px] text-zinc-500 dark:text-zinc-400 truncate">
+                      {pl.mood || 'Synced Playlist'}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : (
+          onSignIn &&
+          isOnline && (
+            <div className="rounded-3xl p-4 sm:p-5 bg-gradient-to-r from-[#fa243c]/12 via-zinc-100/90 to-zinc-100/60 dark:from-[#fa243c]/18 dark:via-[#1c1c1e] dark:to-[#161618] border border-zinc-200/70 dark:border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0 space-y-0.5">
+                <p className="text-sm font-display font-bold text-zinc-900 dark:text-white">
+                  Make APU Music truly yours
+                </p>
+                <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                  Sign in with your Google account to automatically import your playlists, liked songs, favorite artists, and get smarter YouTube recommendations.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={onSignIn}
+                className="min-h-[40px] px-4 rounded-xl apu-accent-bg text-white text-xs font-bold shadow-sm hover:opacity-95 transition-opacity whitespace-nowrap shrink-0 self-start sm:self-center"
+              >
+                Sign In with Google
+              </button>
+            </div>
+          )
+        )}
 
         {/* Horizontal Mood Filter Chips */}
         {!hideHomeMoods && !effectiveOfflineMode && isOnline && chips.length > 0 && (
@@ -664,6 +873,83 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
           </div>
         )}
       </section>
+
+      {/* 1A. MADE JUST FOR {FIRSTNAME} — PERSONALIZED FROM GOOGLE ACCOUNT TASTE */}
+      {isSignedIn && !effectiveOfflineMode && isOnline && (personalMixTracks.length > 0 || loadingPersonalMix) && (
+        <section className="space-y-3.5">
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-[11px] font-semibold uppercase tracking-wider apu-accent-text">
+                Personalized Mix
+              </p>
+              <h2 className="text-xl sm:text-2xl font-display font-bold tracking-tight truncate">
+                {firstName ? `Made Just For ${firstName}` : 'Made Just For You'}
+              </h2>
+            </div>
+            {personalMixTracks.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onPlayTrack(personalMixTracks[0], personalMixTracks)}
+                className="min-h-[36px] px-3.5 rounded-xl apu-accent-bg text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-95 transition-opacity shrink-0"
+              >
+                <Play className="w-3.5 h-3.5 fill-current" />
+                Play Mix
+              </button>
+            )}
+          </div>
+
+          {loadingPersonalMix && personalMixTracks.length === 0 ? (
+            <div className="p-6 rounded-2xl bg-zinc-100/80 dark:bg-[#1c1c1e] flex items-center gap-2.5 text-xs text-zinc-500 dark:text-zinc-400">
+              <Loader2 className="w-4 h-4 animate-spin text-[#fa243c]" />
+              Curating tracks based on your listening taste...
+            </div>
+          ) : (
+            <div className="flex gap-3.5 overflow-x-auto pb-2 -mx-1 px-1">
+              {personalMixTracks.map((track) => {
+                const active = track.id === currentTrack.id;
+                return (
+                  <button
+                    key={`personal-mix-${track.id}`}
+                    type="button"
+                    onClick={() =>
+                      active ? onTogglePlay() : onPlayTrack(track, personalMixTracks)
+                    }
+                    className="group w-36 sm:w-40 shrink-0 text-left space-y-2"
+                  >
+                    <div className="relative aspect-square rounded-2xl overflow-hidden bg-zinc-200 dark:bg-[#1c1c1e] shadow-sm">
+                      <img
+                        src={track.coverUrl}
+                        alt={track.title}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                      />
+                      <div className="absolute bottom-2 right-2 w-8 h-8 rounded-full bg-black/65 backdrop-blur-md text-white flex items-center justify-center group-hover:bg-[#fa243c] transition-colors">
+                        {active && isPlaying ? (
+                          <Pause className="w-3.5 h-3.5 fill-current" />
+                        ) : (
+                          <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                        )}
+                      </div>
+                    </div>
+                    <div className="min-w-0 px-0.5">
+                      <p
+                        className={`text-xs font-semibold truncate ${
+                          active ? 'apu-accent-text' : 'text-zinc-900 dark:text-white'
+                        }`}
+                      >
+                        {track.title}
+                      </p>
+                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                        {track.artist}
+                      </p>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* 1B. BITCHORD TOP PICKS FOR YOU (Signature 3:4 Editorial Cards fading into cover edge color) */}
       {!hideTopPicks && !effectiveOfflineMode && isOnline && quickPicks.length > 0 && (

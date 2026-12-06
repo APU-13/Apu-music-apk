@@ -1,30 +1,40 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
 import {
+  AlarmClock,
   ArrowDown,
   ArrowUp,
   AudioLines,
+  Car,
   Check,
   ChevronDown,
+  Clapperboard,
   Clock,
   Disc3,
   Download,
+  Eye,
+  EyeOff,
   Film,
   Gauge,
   Heart,
   History,
+  Image as ImageIcon,
+  Languages,
   ListMusic,
   Loader2,
   MessageSquareQuote,
   Mic,
   Moon,
+  MoreHorizontal,
   Music2,
+  Orbit,
   Pause,
   Play,
   Radio,
   RefreshCw,
   Repeat,
   Repeat1,
+  Scissors,
   Share2,
   Shuffle,
   SkipBack,
@@ -36,6 +46,7 @@ import {
   UserPlus,
   Volume2,
   VolumeX,
+  Wand2,
   X,
 } from 'lucide-react';
 import type {
@@ -43,13 +54,26 @@ import type {
   BitChordPreferences,
   LyricStyle,
   ScrobbleEntry,
+  SpatialAudioMode,
   Track,
 } from '../types/music';
 import type { AlbumPalette } from '../utils/albumTheme';
 import { apiUrl } from '../utils/apiBase';
-import { hasNativeAndroidEngine, nativeResolveVideoStream } from '../utils/nativeBridge';
+import {
+  hasNativeAndroidEngine,
+  nativeHaptic,
+  nativeResolveVideoStream,
+} from '../utils/nativeBridge';
+import { AudioVisualizerCanvas } from './AudioVisualizerCanvas';
+import { SmoothVolumeSlider } from './SmoothVolumeSlider';
 
 export type NowPlayingPanelMode = 'player' | 'lyrics' | 'queue';
+
+export interface AutoMixLiveStatus {
+  active: boolean;
+  phase: 'out' | 'in' | '';
+  nextTitle: string;
+}
 
 interface NowPlayingViewProps {
   isOpen: boolean;
@@ -76,13 +100,16 @@ interface NowPlayingViewProps {
   showVideoCanvas: boolean;
   isLoadingLyrics: boolean;
   sleepRemainingSec: number | null;
+  autoMixStatus?: AutoMixLiveStatus;
   prefs: BitChordPreferences;
   onTogglePlay: () => void;
   onNext: () => void;
   onPrev: () => void;
   onSeek: (sec: number) => void;
+  onLiveVolume?: (vol: number) => void;
   onChangeVolume: (vol: number) => void;
   onToggleMute: () => void;
+  onToggleAutoMix?: () => void;
   onToggleLike: () => void;
   onToggleFavoriteArtist: () => void;
   onDownloadWithQuality: (quality: AudioQualityTier) => void;
@@ -103,6 +130,134 @@ interface NowPlayingViewProps {
   onOpenShare: () => void;
   onOpenVoice: () => void;
   onOpenJam?: () => void;
+  onStartRadio?: () => void;
+  onOpenPitchLab?: () => void;
+  onOpenCarMode?: () => void;
+  onOpenRingtoneMaker?: () => void;
+  onOpenLyricsCard?: () => void;
+  ytSuggestions?: Track[];
+  ytSuggestionsLoading?: boolean;
+  isSignedIn?: boolean;
+  userName?: string | null;
+  onSignIn?: () => void;
+  onPlaySuggestion?: (track: Track, list: Track[]) => void;
+  onQueueAllSuggestions?: (tracks: Track[]) => void;
+  karaokeVocalCut?: number;
+  onChangeKaraokeVocalCut?: (val: number) => void;
+  spatialMode?: SpatialAudioMode;
+  onChangeSpatialMode?: (mode: SpatialAudioMode) => void;
+  onOpenRecognizer?: () => void;
+  onOpenMusicAlarm?: () => void;
+}
+
+interface WordTiming {
+  word: string;
+  start: number;
+  end: number;
+}
+
+const LYRIC_TRANSLATE_MODES = [
+  { id: 'original', label: 'Original' },
+  { id: 'romanize', label: 'Romanized' },
+  { id: 'en', label: 'English' },
+  { id: 'hi', label: 'Hindi' },
+  { id: 'bn', label: 'Bengali' },
+  { id: 'es', label: 'Spanish' },
+] as const;
+
+type LyricTranslateMode = (typeof LYRIC_TRANSLATE_MODES)[number]['id'];
+
+const LYRIC_OFFSET_STORAGE_PREFIX = 'apu_lyric_offset_v1_';
+
+function loadTrackLyricOffset(trackId: string): number {
+  try {
+    const raw = localStorage.getItem(`${LYRIC_OFFSET_STORAGE_PREFIX}${trackId}`);
+    const num = Number(raw);
+    if (Number.isFinite(num) && Math.abs(num) <= 5) return num;
+  } catch {
+    // ignore storage errors
+  }
+  return 0;
+}
+
+function saveTrackLyricOffset(trackId: string, sec: number): void {
+  try {
+    localStorage.setItem(`${LYRIC_OFFSET_STORAGE_PREFIX}${trackId}`, String(Math.round(sec * 100) / 100));
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Computes natural vocal phrasing word-by-word windows for a lyric line.
+ * Supports Enhanced LRC inline `<mm:ss.xx>word` tags natively, and otherwise uses
+ * syllable/character weighting with instrumental-gap clamping so words stay locked to singing cadence.
+ */
+function computeLineWordTimings(lineText: string, lineStart: number, nextLineStart: number): WordTiming[] {
+  // 1. Check Enhanced LRC word timestamps: <00:12.34>Hello <00:12.80>world
+  const enhancedRegex = /<(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?>([^<]+)/g;
+  const enhancedMatches = Array.from(lineText.matchAll(enhancedRegex));
+  if (enhancedMatches.length >= 2) {
+    const parsed: WordTiming[] = [];
+    for (let i = 0; i < enhancedMatches.length; i++) {
+      const m = enhancedMatches[i];
+      const mins = Number(m[1]);
+      const secs = Number(m[2]);
+      const frac = m[3] ? Number(m[3].padEnd(3, '0')) / 1000 : 0;
+      const start = mins * 60 + secs + frac;
+      const word = m[4].trim();
+      if (!word) continue;
+      let end = start + 0.45;
+      if (i + 1 < enhancedMatches.length) {
+        const nm = enhancedMatches[i + 1];
+        const nFrac = nm[3] ? Number(nm[3].padEnd(3, '0')) / 1000 : 0;
+        end = Math.max(start + 0.08, Number(nm[1]) * 60 + Number(nm[2]) + nFrac);
+      } else if (nextLineStart > start) {
+        end = Math.min(nextLineStart, start + 0.9);
+      }
+      parsed.push({ word, start, end });
+    }
+    if (parsed.length > 0) return parsed;
+  }
+
+  // 2. Natural syllable + punctuation weighted cadence synced to line start & next line start
+  const cleanText = lineText.replace(/<\d{1,2}:\d{2}(?:\.\d{1,3})?>/g, '').trim();
+  const words = cleanText.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [];
+
+  const rawGap = Math.max(0.7, nextLineStart - lineStart);
+  // Cap active singing window so words finish naturally before long instrumental breaks/interludes
+  const maxNaturalSingSec = Math.max(2.0, words.length * 0.58 + 0.65);
+  const singDuration = Math.min(rawGap * 0.94, maxNaturalSingSec);
+
+  const SHORT_FUNCTION_WORDS = new Set([
+    'a', 'i', 'in', 'on', 'to', 'of', 'at', 'by', 'is', 'it', 'be', 'or', 'so', 'my', 'me', 'we', 'he', 'do', 'no',
+    'the', 'and', 'for', 'but', 'tu', 'se', 'ke', 'ki', 'ka', 'ho', 'na', 'ya', 'jo', 'ye',
+  ]);
+
+  const weights = words.map((w) => {
+    const lettersOnly = w.replace(/[^a-zA-Z0-9\u0900-\u0d7f]/g, '');
+    const lower = lettersOnly.toLowerCase();
+    const vowelGroups = (lower.match(/[aeiouy\u0905-\u0914\u093e-\u094c]+/g) || []).length;
+    const estSyllables = Math.max(1, vowelGroups || Math.ceil(lettersOnly.length / 3));
+    let weight = SHORT_FUNCTION_WORDS.has(lower)
+      ? 0.55
+      : 0.55 + estSyllables * 0.52 + Math.min(lettersOnly.length, 10) * 0.06;
+    // Slight vocal phrasing breath on punctuation
+    if (/[,;—–-]$/.test(w)) weight += 0.35;
+    else if (/[.!?]$/.test(w)) weight += 0.25;
+    return weight;
+  });
+
+  const totalWeight = weights.reduce((acc, v) => acc + v, 0) || 1;
+  let cursor = lineStart;
+  return words.map((word, idx) => {
+    const dur = (weights[idx] / totalWeight) * singDuration;
+    const start = cursor;
+    const end = cursor + Math.max(0.08, dur);
+    cursor = end;
+    return { word, start, end };
+  });
 }
 
 function fmt(sec: number): string {
@@ -175,13 +330,16 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
   showVideoCanvas,
   isLoadingLyrics,
   sleepRemainingSec,
+  autoMixStatus,
   prefs,
   onTogglePlay,
   onNext,
   onPrev,
   onSeek,
+  onLiveVolume,
   onChangeVolume,
   onToggleMute,
+  onToggleAutoMix,
   onToggleLike,
   onToggleFavoriteArtist,
   onDownloadWithQuality,
@@ -202,16 +360,122 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
   onOpenShare,
   onOpenVoice,
   onOpenJam,
+  onStartRadio,
+  onOpenPitchLab,
+  onOpenCarMode,
+  onOpenRingtoneMaker,
+  onOpenLyricsCard,
+  ytSuggestions = [],
+  ytSuggestionsLoading = false,
+  isSignedIn = false,
+  userName,
+  onSignIn,
+  onPlaySuggestion,
+  onQueueAllSuggestions,
+  karaokeVocalCut = 0,
+  onChangeKaraokeVocalCut,
+  spatialMode = 'off',
+  onChangeSpatialMode,
+  onOpenRecognizer,
+  onOpenMusicAlarm,
 }) => {
   const [panel, setPanel] = useState<NowPlayingPanelMode>(initialPanel);
   const [queueSubTab, setQueueSubTab] = useState<'upnext' | 'history'>('upnext');
   const [downloadSheetOpen, setDownloadSheetOpen] = useState(false);
   const [qualitySheetOpen, setQualitySheetOpen] = useState(false);
+  const [moreSheetOpen, setMoreSheetOpen] = useState(false);
+  const [heartBurst, setHeartBurst] = useState(false);
 
-  // Animated Cover Art (Motion HLS .m3u8) state
+  // Live Lyrics Translation / Romanization & Fine-Tune Word Sync state
+  const [translateMode, setTranslateMode] = useState<LyricTranslateMode>('original');
+  const [translatedLines, setTranslatedLines] = useState<string[] | null>(null);
+  const [isTranslatingLyrics, setIsTranslatingLyrics] = useState(false);
+  const [translateError, setTranslateError] = useState<string | null>(null);
+  const translationCacheRef = useRef<Map<string, string[]>>(new Map());
+  const [lyricSyncOffset, setLyricSyncOffset] = useState<number>(() => loadTrackLyricOffset(track.id));
+  const [smoothLyricTime, setSmoothLyricTime] = useState<number>(currentTime);
+  const lyricClockAnchorRef = useRef<{ baseTime: number; perfNow: number }>({
+    baseTime: currentTime,
+    perfNow: performance.now(),
+  });
+
+  // Compact-by-default Lyrics Tools Card (Karaoke + Timing + Translate): expands smoothly on tap & auto-collapses after use
+  const [lyricsToolsExpanded, setLyricsToolsExpanded] = useState(false);
+  const lyricsToolsCardRef = useRef<HTMLDivElement | null>(null);
+  const lyricsToolsCollapseTimerRef = useRef<number | null>(null);
+  const isDraggingKaraokeSliderRef = useRef(false);
+
+  const cancelLyricsToolsAutoCollapse = () => {
+    if (lyricsToolsCollapseTimerRef.current !== null) {
+      window.clearTimeout(lyricsToolsCollapseTimerRef.current);
+      lyricsToolsCollapseTimerRef.current = null;
+    }
+  };
+
+  const scheduleLyricsToolsAutoCollapse = (delayMs = 2100) => {
+    cancelLyricsToolsAutoCollapse();
+    lyricsToolsCollapseTimerRef.current = window.setTimeout(() => {
+      if (!isDraggingKaraokeSliderRef.current) {
+        setLyricsToolsExpanded(false);
+      }
+    }, delayMs);
+  };
+
+  useEffect(() => {
+    if (!lyricsToolsExpanded) {
+      cancelLyricsToolsAutoCollapse();
+      return;
+    }
+    const handlePointerDownOutside = (e: PointerEvent) => {
+      const card = lyricsToolsCardRef.current;
+      if (card && !card.contains(e.target as Node)) {
+        cancelLyricsToolsAutoCollapse();
+        setLyricsToolsExpanded(false);
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDownOutside, true);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDownOutside, true);
+      cancelLyricsToolsAutoCollapse();
+    };
+  }, [lyricsToolsExpanded]);
+
+  useEffect(() => {
+    if (!isOpen || panel !== 'lyrics') {
+      cancelLyricsToolsAutoCollapse();
+      setLyricsToolsExpanded(false);
+    }
+  }, [isOpen, panel]);
+
+  // Zero-re-render ref-driven swipe & double-tap gesture state for Now Playing artwork
+  const coverFrameRef = useRef<HTMLDivElement | null>(null);
+  const gestureStartRef = useRef<{ x: number; y: number; time: number; moved: boolean } | null>(null);
+  const lastTapAtRef = useRef<number>(0);
+  const suppressNextClickRef = useRef<boolean>(false);
+  const heartBurstTimerRef = useRef<number | null>(null);
+
+  // Animated Cover Art (Motion HLS .m3u8) + Full-Bleed Vertical Playable Video Canvas state
   const [motionCoverUrl, setMotionCoverUrl] = useState<string | null>(null);
+  const [verticalPortraitUrl, setVerticalPortraitUrl] = useState<string | null>(null);
+  const [verticalShortId, setVerticalShortId] = useState<string | null>(null);
+  const [verticalSourceLabel, setVerticalSourceLabel] = useState<string>('');
+  const [verticalLoading, setVerticalLoading] = useState(false);
+  const [canvasViewPref, setCanvasViewPref] = useState<'auto' | 'canvas' | 'song'>('auto');
+  const [cinemaHintVisible, setCinemaHintVisible] = useState(false);
+  const [cinemaHintCycle, setCinemaHintCycle] = useState(0);
+  const cinemaHintTimerRef = useRef<number | null>(null);
+  const [cleanCinemaMode, setCleanCinemaMode] = useState(false);
   const [motionReady, setMotionReady] = useState(false);
+  const [verticalHlsReady, setVerticalHlsReady] = useState(false);
+  const [verticalHlsFailed, setVerticalHlsFailed] = useState(false);
+  const [verticalIframeLoaded, setVerticalIframeLoaded] = useState(false);
   const motionVideoRef = useRef<HTMLVideoElement | null>(null);
+  const verticalHlsVideoRef = useRef<HTMLVideoElement | null>(null);
+  const verticalIframeRef = useRef<HTMLIFrameElement | null>(null);
+
+  // Native Android Playable Vertical Short MP4 (resolved via NewPipeExtractor for Canvas mode)
+  const [nativeVerticalUrl, setNativeVerticalUrl] = useState<string | null>(null);
+  const nativeVerticalVideoRef = useRef<HTMLVideoElement | null>(null);
 
   // Native Android Playable Music Video inside Album Cover state
   const [nativeVideoUrl, setNativeVideoUrl] = useState<string | null>(null);
@@ -227,11 +491,103 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
   const isYouTube = track.source === 'youtube' && Boolean(track.youtubeVideoId);
 
   useEffect(() => {
+    return () => {
+      if (heartBurstTimerRef.current !== null) {
+        window.clearTimeout(heartBurstTimerRef.current);
+      }
+    };
+  }, []);
+
+  const triggerHeartBurst = () => {
+    setHeartBurst(true);
+    if (heartBurstTimerRef.current !== null) {
+      window.clearTimeout(heartBurstTimerRef.current);
+    }
+    heartBurstTimerRef.current = window.setTimeout(() => {
+      setHeartBurst(false);
+      heartBurstTimerRef.current = null;
+    }, 550);
+  };
+
+  const handleCoverTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+    gestureStartRef.current = { x: t.clientX, y: t.clientY, time: Date.now(), moved: false };
+    if (coverFrameRef.current) {
+      coverFrameRef.current.style.transition = 'none';
+    }
+  };
+
+  const handleCoverTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    const start = gestureStartRef.current;
+    if (!start || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - start.x;
+    const dy = t.clientY - start.y;
+    if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+      start.moved = true;
+    }
+    const el = coverFrameRef.current;
+    if (!el) return;
+    if (Math.abs(dx) >= Math.abs(dy)) {
+      const clampedX = Math.max(-110, Math.min(110, dx * 0.68));
+      el.style.transform = `translate3d(${clampedX}px, 0px, 0px) rotate(${(clampedX * 0.035).toFixed(2)}deg)`;
+    } else if (dy > 0) {
+      const clampedY = Math.min(115, dy * 0.65);
+      el.style.transform = `translate3d(0px, ${clampedY}px, 0px) scale(${Math.max(0.92, 1 - clampedY * 0.0006).toFixed(3)})`;
+    }
+  };
+
+  const handleCoverTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    const start = gestureStartRef.current;
+    gestureStartRef.current = null;
+    const el = coverFrameRef.current;
+    if (el) {
+      el.style.transition = 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)';
+      el.style.transform = 'translate3d(0px, 0px, 0px)';
+    }
+    if (!start) return;
+    const t = e.changedTouches[0];
+    if (!t) return;
+    const dx = t.clientX - start.x;
+    const dy = t.clientY - start.y;
+
+    if (Math.abs(dx) > 72 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+      suppressNextClickRef.current = true;
+      nativeHaptic('medium');
+      if (dx < 0) onNext();
+      else onPrev();
+      return;
+    }
+    if (dy > 95 && dy > Math.abs(dx) * 1.35) {
+      suppressNextClickRef.current = true;
+      nativeHaptic('light');
+      onClose();
+      return;
+    }
+
+    // Double-tap detection to Like with heart burst
+    if (!start.moved) {
+      const now = Date.now();
+      if (now - lastTapAtRef.current < 280) {
+        lastTapAtRef.current = 0;
+        suppressNextClickRef.current = true;
+        nativeHaptic('medium');
+        if (!isLiked) onToggleLike();
+        triggerHeartBurst();
+      } else {
+        lastTapAtRef.current = now;
+      }
+    }
+  };
+
+  useEffect(() => {
     if (isOpen) {
       setPanel(initialPanel);
     } else {
       setDownloadSheetOpen(false);
       setQualitySheetOpen(false);
+      setMoreSheetOpen(false);
     }
   }, [isOpen, initialPanel]);
 
@@ -242,41 +598,87 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
       if (e.key === 'Escape') {
         if (downloadSheetOpen) setDownloadSheetOpen(false);
         else if (qualitySheetOpen) setQualitySheetOpen(false);
+        else if (moreSheetOpen) setMoreSheetOpen(false);
         else onClose();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [isOpen, downloadSheetOpen, qualitySheetOpen, onClose]);
+  }, [isOpen, downloadSheetOpen, qualitySheetOpen, moreSheetOpen, onClose]);
 
-  // 1. Fetch BitChord Apple Music Motion Artwork (.m3u8) for animated album cover
+  // 1. Fetch Vertical Playable Video (Official Tall Motion HLS + Verified Embeddable 9:16 Short + Fallback Video) for EVERY song!
   useEffect(() => {
     setMotionCoverUrl(null);
+    setVerticalPortraitUrl(null);
+    setVerticalShortId(null);
+    setVerticalSourceLabel('');
     setMotionReady(false);
-    if (!isOpen || !prefs.animatedCoverArt || prefs.reduceAnimation) return;
+    setVerticalHlsReady(false);
+    setVerticalHlsFailed(false);
+    setVerticalIframeLoaded(false);
+    setNativeVerticalUrl(null);
+    setCleanCinemaMode(false);
+    if (!isOpen || prefs.reduceAnimation) {
+      setVerticalLoading(false);
+      return;
+    }
 
     const controller = new AbortController();
+    setVerticalLoading(true);
     const params = new URLSearchParams({
       title: track.title,
       artist: track.artist,
       album: track.album || '',
     });
+    if (track.youtubeVideoId) {
+      params.set('videoId', track.youtubeVideoId);
+    }
 
     void fetch(apiUrl(`/api/canvas/apple?${params.toString()}`), {
       signal: controller.signal,
     })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (!data || controller.signal.aborted) return;
-        const chosen = prefs.fullScreenCoverArt
-          ? data.portraitUrl || data.videoUrl
-          : data.videoUrl || data.portraitUrl;
-        if (typeof chosen === 'string' && chosen.startsWith('http')) {
-          setMotionCoverUrl(chosen);
+        if (controller.signal.aborted) return;
+        const chosenSquare =
+          typeof data?.videoUrl === 'string' && data.videoUrl.startsWith('http')
+            ? data.videoUrl
+            : null;
+        const chosenPortrait =
+          typeof data?.portraitUrl === 'string' && data.portraitUrl.startsWith('http')
+            ? data.portraitUrl
+            : null;
+        const shortId =
+          typeof data?.verticalShortId === 'string' && /^[a-zA-Z0-9_-]{11}$/.test(data.verticalShortId)
+            ? data.verticalShortId
+            : track.youtubeVideoId && /^[a-zA-Z0-9_-]{11}$/.test(track.youtubeVideoId)
+            ? track.youtubeVideoId
+            : null;
+
+        if (chosenSquare || chosenPortrait) {
+          setMotionCoverUrl(prefs.fullScreenCoverArt ? chosenPortrait || chosenSquare : chosenSquare || chosenPortrait);
+        }
+        if (chosenPortrait) {
+          setVerticalPortraitUrl(chosenPortrait);
+        }
+        if (shortId) {
+          setVerticalShortId(shortId);
+        }
+        if (typeof data?.source === 'string' && data.source !== 'none') {
+          setVerticalSourceLabel(data.source);
+        } else if (shortId) {
+          setVerticalSourceLabel('Vertical Video Canvas');
         }
       })
       .catch(() => {
-        // Silent graceful fallback to static album cover
+        // Fallback directly to track's YouTube video if available so Canvas still works
+        if (!controller.signal.aborted && track.youtubeVideoId) {
+          setVerticalShortId(track.youtubeVideoId);
+          setVerticalSourceLabel('Music Video Canvas');
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setVerticalLoading(false);
       });
 
     return () => controller.abort();
@@ -286,15 +688,66 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
     track.title,
     track.artist,
     track.album,
-    prefs.animatedCoverArt,
+    track.youtubeVideoId,
     prefs.fullScreenCoverArt,
     prefs.reduceAnimation,
   ]);
 
-  // Attach HLS.js to Motion Artwork <video>
+  const effectiveVerticalHls = verticalPortraitUrl && !verticalHlsFailed ? verticalPortraitUrl : null;
+  const hasVerticalVideo = Boolean(effectiveVerticalHls || verticalShortId);
+  const isVerticalCanvasActive =
+    panel === 'player' &&
+    !showVideoCanvas &&
+    !prefs.reduceAnimation &&
+    hasVerticalVideo &&
+    (canvasViewPref === 'canvas' || (canvasViewPref === 'auto' && prefs.animatedCoverArt));
+
+  // Show the floating Cinema pill only for the first 5 seconds, then gracefully dissolve it away
+  useEffect(() => {
+    if (cinemaHintTimerRef.current !== null) {
+      window.clearTimeout(cinemaHintTimerRef.current);
+      cinemaHintTimerRef.current = null;
+    }
+    if (!isOpen || !isVerticalCanvasActive) {
+      setCinemaHintVisible(false);
+      return;
+    }
+    setCinemaHintVisible(true);
+    setCinemaHintCycle((c) => c + 1);
+    cinemaHintTimerRef.current = window.setTimeout(() => {
+      setCinemaHintVisible(false);
+      cinemaHintTimerRef.current = null;
+    }, 5000);
+    return () => {
+      if (cinemaHintTimerRef.current !== null) {
+        window.clearTimeout(cinemaHintTimerRef.current);
+        cinemaHintTimerRef.current = null;
+      }
+    };
+  }, [isOpen, isVerticalCanvasActive, track.id, cleanCinemaMode]);
+
+  // Helper: pick highest H.264 (avc1) HLS level so Chrome/Edge/Android WebView never stall on HEVC (hvc1)
+  const selectBestAvcLevel = (hlsInstance: Hls) => {
+    const levels = hlsInstance.levels || [];
+    let bestAvcIdx = -1;
+    let bestBitrate = -1;
+    levels.forEach((lvl, idx) => {
+      const codec = (lvl.videoCodec || lvl.codecSet || '').toLowerCase();
+      const isAvc = codec.includes('avc1') || (!codec.includes('hvc1') && !codec.includes('hev1'));
+      if (isAvc && (lvl.bitrate || 0) >= bestBitrate) {
+        bestBitrate = lvl.bitrate || 0;
+        bestAvcIdx = idx;
+      }
+    });
+    if (bestAvcIdx >= 0) {
+      hlsInstance.currentLevel = bestAvcIdx;
+    }
+  };
+
+  // Attach HLS.js to Song-mode Motion Artwork <video>
   useEffect(() => {
     const videoEl = motionVideoRef.current;
-    if (!videoEl || !motionCoverUrl || showVideoCanvas || !isOpen) {
+    if (!videoEl || !motionCoverUrl || showVideoCanvas || isVerticalCanvasActive || !isOpen) {
       setMotionReady(false);
       return;
     }
@@ -315,7 +768,8 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
       hls.loadSource(motionCoverUrl);
       hls.attachMedia(videoEl);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        if (isPlaying) void videoEl.play().catch(() => {});
+        if (hls) selectBestAvcLevel(hls);
+        void videoEl.play().catch(() => {});
       });
       hls.on(Hls.Events.ERROR, (_ev, data) => {
         if (data.fatal) {
@@ -334,18 +788,129 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
         videoEl.load();
       }
     };
-  }, [motionCoverUrl, showVideoCanvas, isOpen]);
+  }, [motionCoverUrl, showVideoCanvas, isVerticalCanvasActive, isOpen]);
 
-  // Pause/Resume Motion Artwork cleanly with music playback
+  // Attach HLS.js to Full-Bleed Vertical Canvas <video> (with H.264 selection & automatic fallback to verticalShortId on error!)
+  useEffect(() => {
+    const videoEl = verticalHlsVideoRef.current;
+    if (!videoEl || !effectiveVerticalHls || !isVerticalCanvasActive || !isOpen) {
+      setVerticalHlsReady(false);
+      return;
+    }
+
+    let hls: Hls | null = null;
+    const onPlaying = () => setVerticalHlsReady(true);
+    const onError = () => {
+      setVerticalHlsReady(false);
+      setVerticalHlsFailed(true);
+    };
+    videoEl.addEventListener('playing', onPlaying);
+    videoEl.addEventListener('error', onError);
+
+    if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
+      videoEl.src = effectiveVerticalHls;
+      void videoEl.play().catch(() => {});
+    } else if (Hls.isSupported()) {
+      hls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: false,
+        startLevel: -1,
+      });
+      hls.loadSource(effectiveVerticalHls);
+      hls.attachMedia(videoEl);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (hls) selectBestAvcLevel(hls);
+        void videoEl.play().catch(() => {});
+      });
+      hls.on(Hls.Events.ERROR, (_ev, data) => {
+        if (data.fatal) {
+          setVerticalHlsReady(false);
+          setVerticalHlsFailed(true);
+          hls?.destroy();
+        }
+      });
+    } else {
+      setVerticalHlsFailed(true);
+    }
+
+    return () => {
+      videoEl.removeEventListener('playing', onPlaying);
+      videoEl.removeEventListener('error', onError);
+      if (hls) {
+        hls.destroy();
+      } else {
+        videoEl.removeAttribute('src');
+        videoEl.load();
+      }
+    };
+  }, [effectiveVerticalHls, isVerticalCanvasActive, isOpen]);
+
+  // On Android APK: resolve direct MP4 for 9:16 Vertical Short when no Apple Tall HLS exists
+  useEffect(() => {
+    setNativeVerticalUrl(null);
+    if (!isOpen || !isVerticalCanvasActive || !isNativeApk || effectiveVerticalHls || !verticalShortId) {
+      return;
+    }
+    let cancelled = false;
+    void nativeResolveVideoStream(verticalShortId)
+      .then((res) => {
+        if (!cancelled && res?.url) {
+          setNativeVerticalUrl(res.url);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, isVerticalCanvasActive, isNativeApk, effectiveVerticalHls, verticalShortId]);
+
+  // Pause/Resume Motion Artwork, Full-Bleed Vertical HLS, Native Vertical MP4 & Web Vertical Short iframe with music playback
   useEffect(() => {
     const v = motionVideoRef.current;
-    if (!v || !motionCoverUrl || showVideoCanvas) return;
-    if (isPlaying) {
-      void v.play().catch(() => {});
-    } else {
-      v.pause();
+    if (v && motionCoverUrl && !showVideoCanvas && !isVerticalCanvasActive) {
+      if (isPlaying) void v.play().catch(() => {});
+      else v.pause();
     }
-  }, [isPlaying, motionCoverUrl, showVideoCanvas]);
+
+    const vh = verticalHlsVideoRef.current;
+    if (vh && effectiveVerticalHls && isVerticalCanvasActive) {
+      if (isPlaying) void vh.play().catch(() => {});
+      else vh.pause();
+    }
+
+    const nv = nativeVerticalVideoRef.current;
+    if (nv && nativeVerticalUrl && isVerticalCanvasActive) {
+      nv.muted = true;
+      if (isPlaying) void nv.play().catch(() => {});
+      else nv.pause();
+    }
+
+    const iframe = verticalIframeRef.current;
+    if (iframe && iframe.contentWindow && verticalShortId && isVerticalCanvasActive && !effectiveVerticalHls && !isNativeApk) {
+      try {
+        iframe.contentWindow.postMessage(
+          JSON.stringify({
+            event: 'command',
+            func: isPlaying ? 'playVideo' : 'pauseVideo',
+            args: [],
+          }),
+          '*'
+        );
+      } catch {
+        // ignore cross-origin before iframe ready
+      }
+    }
+  }, [
+    isPlaying,
+    motionCoverUrl,
+    effectiveVerticalHls,
+    verticalShortId,
+    nativeVerticalUrl,
+    showVideoCanvas,
+    isVerticalCanvasActive,
+    isNativeApk,
+    verticalIframeLoaded,
+  ]);
 
   // 2. On Android APK: Resolve real playable MP4 Music Video when Video mode is enabled!
   useEffect(() => {
@@ -408,16 +973,123 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
     }
   }, [currentTime, nativeVideoUrl, showVideoCanvas]);
 
-  // Active lyric line calculation
+  // Reset translation & load per-track sync offset when track changes
+  useEffect(() => {
+    setTranslateMode('original');
+    setTranslatedLines(null);
+    setTranslateError(null);
+    setLyricSyncOffset(loadTrackLyricOffset(track.id));
+  }, [track.id]);
+
+  // Fetch AI Lyrics Translation or Romanization whenever translateMode changes
+  useEffect(() => {
+    if (translateMode === 'original' || !track.lyrics || track.lyrics.length === 0) {
+      setTranslatedLines(null);
+      setTranslateError(null);
+      setIsTranslatingLyrics(false);
+      return;
+    }
+    const cacheKey = `${track.id}::${translateMode}::${track.lyrics.length}`;
+    const cached = translationCacheRef.current.get(cacheKey);
+    if (cached) {
+      setTranslatedLines(cached);
+      setTranslateError(null);
+      setIsTranslatingLyrics(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setIsTranslatingLyrics(true);
+    setTranslateError(null);
+
+    void fetch(apiUrl('/api/ai/translate-lyrics'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        lines: track.lyrics.map((l) => l.text),
+        mode: translateMode === 'romanize' ? 'romanize' : 'translate',
+        targetLanguage:
+          translateMode === 'en'
+            ? 'English'
+            : translateMode === 'hi'
+            ? 'Hindi'
+            : translateMode === 'bn'
+            ? 'Bengali'
+            : translateMode === 'es'
+            ? 'Spanish'
+            : 'English',
+        title: track.title,
+        artist: track.artist,
+      }),
+    })
+      .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
+      .then(({ ok, d }) => {
+        if (controller.signal.aborted) return;
+        if (!ok || !Array.isArray(d?.translatedLines)) {
+          setTranslateError(d?.error || 'Could not translate lyrics right now.');
+          return;
+        }
+        translationCacheRef.current.set(cacheKey, d.translatedLines);
+        setTranslatedLines(d.translatedLines);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setTranslateError('Translation unavailable offline.');
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setIsTranslatingLyrics(false);
+      });
+
+    return () => controller.abort();
+  }, [translateMode, track.id, track.lyrics, track.title, track.artist]);
+
+  // 60fps High-Precision Audio Clock Interpolation for silky word-by-word lyric glow
+  useEffect(() => {
+    lyricClockAnchorRef.current = { baseTime: currentTime, perfNow: performance.now() };
+    setSmoothLyricTime(currentTime);
+  }, [currentTime, track.id]);
+
+  useEffect(() => {
+    if (!isOpen || panel !== 'lyrics' || !isPlaying) return;
+    let rafId = 0;
+    const tick = () => {
+      const anchor = lyricClockAnchorRef.current;
+      const elapsedSec = ((performance.now() - anchor.perfNow) / 1000) * (playbackSpeed || 1);
+      // Clamp extrapolation slightly so paused/buffering audio never drifts far ahead
+      const next = anchor.baseTime + Math.min(elapsedSec, 0.45);
+      setSmoothLyricTime(next);
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [isOpen, panel, isPlaying, playbackSpeed]);
+
+  const syncedLyricClock = Math.max(0, smoothLyricTime + lyricSyncOffset);
+
+  // Active lyric line calculation locked to high-res clock + per-track offset
   const activeLyricIndex = useMemo(() => {
     if (!track.lyrics || track.lyrics.length === 0) return -1;
-    let idx = 0;
+    let idx = -1;
     for (let i = 0; i < track.lyrics.length; i++) {
-      if (currentTime >= track.lyrics[i].time - 0.15) idx = i;
+      if (syncedLyricClock >= track.lyrics[i].time - 0.08) idx = i;
       else break;
     }
     return idx;
-  }, [track.lyrics, currentTime]);
+  }, [track.lyrics, syncedLyricClock]);
+
+  // Precompute word-by-word timing maps for every lyric line (zero per-frame allocations!)
+  const lyricWordTimings = useMemo(() => {
+    if (!track.lyrics || track.lyrics.length === 0) return [] as WordTiming[][];
+    return track.lyrics.map((line, i) => {
+      const nextStart =
+        i + 1 < track.lyrics.length
+          ? track.lyrics[i + 1].time
+          : Math.max(duration || line.time + 4.5, line.time + 4.5);
+      return computeLineWordTimings(line.text, line.time, nextStart);
+    });
+  }, [track.lyrics, duration]);
 
   useEffect(() => {
     if (panel === 'lyrics' && activeLineRef.current) {
@@ -456,7 +1128,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
       aria-label="Now Playing"
       className="fixed inset-0 z-50 flex flex-col bg-[#08080a] text-white overflow-hidden select-none"
     >
-      {/* Dynamic Album-Color Ambient Backdrop (60fps GPU-friendly blur & dual radial gradient) */}
+      {/* Dynamic Album-Color Ambient Backdrop + Full-Bleed Vertical Playable Video Canvas */}
       <div className="absolute inset-0 pointer-events-none overflow-hidden apu-gpu-layer" aria-hidden="true">
         {(() => {
           const primaryRgb = albumPalette?.accentRgb ?? track.accentRgb ?? '250, 36, 60';
@@ -465,7 +1137,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
           if (prefs.playerTheme === 'legacy') {
             return (
               <div
-                className="absolute inset-0 transition-all duration-1000"
+                className="absolute inset-0 transition-opacity duration-700"
                 style={{
                   background: `radial-gradient(circle at 25% 18%, rgba(${primaryRgb}, 0.56), transparent 56%), radial-gradient(circle at 82% 80%, rgba(${secondaryRgb}, 0.36), transparent 54%), ${deepBg}`,
                 }}
@@ -486,7 +1158,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
               />
               {!prefs.disableBlendEffects && (
                 <div
-                  className="absolute inset-0 transition-all duration-1000"
+                  className="absolute inset-0 transition-opacity duration-700"
                   style={{
                     background: `radial-gradient(circle at 28% 16%, rgba(${primaryRgb}, 0.44), transparent 56%), radial-gradient(circle at 82% 76%, rgba(${secondaryRgb}, 0.28), transparent 54%), linear-gradient(180deg, rgba(10,10,12,0.45) 0%, rgba(8,8,10,0.84) 64%, rgba(8,8,10,0.96) 100%)`,
                   }}
@@ -495,10 +1167,104 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
             </>
           );
         })()}
+
+        {/* FULL-BLEED VERTICAL PLAYABLE VIDEO LAYER (Official Tall HLS Motion OR Verified 9:16 Clip) */}
+        {isVerticalCanvasActive && (
+          <div className="absolute inset-0 flex items-center justify-center overflow-hidden bg-black/50">
+            <div className="relative w-full h-full sm:max-w-[540px] sm:aspect-[9/16] sm:h-full overflow-hidden shadow-[0_0_90px_rgba(0,0,0,0.9)]">
+              {/* Cinematic Ken Burns High-Res Cover Underlay so Canvas is NEVER blank while video buffers */}
+              <img
+                src={track.coverUrl}
+                alt=""
+                referrerPolicy="no-referrer"
+                className="absolute inset-0 w-full h-full object-cover scale-110 brightness-75 saturate-125 transition-transform duration-[12000ms] ease-out"
+                style={{
+                  transform: isPlaying ? 'scale(1.16)' : 'scale(1.06)',
+                }}
+              />
+
+              {/* Tier 1: Official Tall Motion Canvas (Apple HLS .m3u8 with H.264 priority) */}
+              {effectiveVerticalHls ? (
+                <video
+                  ref={verticalHlsVideoRef}
+                  muted
+                  loop
+                  playsInline
+                  autoPlay
+                  className={`relative z-[1] w-full h-full object-cover transition-opacity duration-500 ${
+                    verticalHlsReady ? 'opacity-100' : 'opacity-0'
+                  }`}
+                />
+              ) : verticalShortId ? (
+                isNativeApk ? (
+                  /* Tier 2 (Android APK): Native Direct MP4 9:16 Vertical Short */
+                  nativeVerticalUrl ? (
+                    <video
+                      ref={nativeVerticalVideoRef}
+                      src={nativeVerticalUrl}
+                      muted
+                      loop
+                      playsInline
+                      autoPlay
+                      className="relative z-[1] w-full h-full object-cover"
+                    />
+                  ) : null
+                ) : (
+                  /* Tier 2 (Web): Chromeless Full-Bleed Vertical Video Embed (always autoplay muted; real song audio stays uninterrupted) */
+                  <iframe
+                    ref={verticalIframeRef}
+                    key={`vertical-short-${verticalShortId}`}
+                    src={`https://www.youtube.com/embed/${verticalShortId}?autoplay=1&mute=1&controls=0&loop=1&playlist=${verticalShortId}&playsinline=1&modestbranding=1&rel=0&iv_load_policy=3&disablekb=1&fs=0&enablejsapi=1&origin=${encodeURIComponent(
+                      window.location.origin
+                    )}`}
+                    onLoad={() => {
+                      setVerticalIframeLoaded(true);
+                      const iframe = verticalIframeRef.current;
+                      if (iframe?.contentWindow) {
+                        try {
+                          iframe.contentWindow.postMessage(
+                            JSON.stringify({
+                              event: 'command',
+                              func: isPlaying ? 'playVideo' : 'pauseVideo',
+                              args: [],
+                            }),
+                            '*'
+                          );
+                        } catch {
+                          // ignore
+                        }
+                      }
+                    }}
+                    title={`${track.title} vertical video canvas`}
+                    allow="autoplay; encrypted-media; picture-in-picture"
+                    className={`relative z-[1] w-full h-full border-0 pointer-events-none transition-opacity duration-500 ${
+                      verticalSourceLabel === 'Music Video Canvas'
+                        ? 'scale-[2.35]'
+                        : 'scale-[1.2]'
+                    } ${verticalIframeLoaded ? 'opacity-100' : 'opacity-0'}`}
+                  />
+                )
+              ) : null}
+
+              {/* Measured Cinematic Contrast Scrim for 4.5:1 Legibility Over Live Video */}
+              <div
+                className={`absolute inset-0 z-[2] transition-opacity duration-300 ${
+                  cleanCinemaMode
+                    ? 'bg-gradient-to-b from-black/35 via-transparent to-black/75'
+                    : 'bg-gradient-to-b from-black/68 via-black/15 to-black/92'
+                }`}
+              />
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Top Bar: Dismiss Handle, Song/Video Switcher or Mode Switcher, Utility Actions */}
-      <header className="relative z-10 flex items-center justify-between gap-2 px-4 sm:px-8 pt-4 pb-2 shrink-0">
+      <header
+        className={`relative z-10 flex items-center justify-between gap-2 px-4 sm:px-8 pt-4 pb-2 shrink-0 transition-opacity duration-300 ${
+          isVerticalCanvasActive && cleanCinemaMode ? 'opacity-0 pointer-events-none' : 'opacity-100'
+        }`}
+      >
         <button
           type="button"
           onClick={onClose}
@@ -560,11 +1326,12 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
 
           <button
             type="button"
-            onClick={onOpenShare}
+            onClick={() => setMoreSheetOpen(true)}
             className="min-h-[44px] min-w-[44px] rounded-full bg-white/10 hover:bg-white/15 backdrop-blur-md flex items-center justify-center transition-colors"
-            aria-label="Share track"
+            aria-label="More options"
+            title="More options"
           >
-            <Share2 className="w-4 h-4" />
+            <MoreHorizontal className="w-5 h-5" />
           </button>
         </div>
       </header>
@@ -574,41 +1341,157 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
         {/* PANEL 1: BITCHORD / APPLE MUSIC PLAYER VIEW */}
         {panel === 'player' && (
           <div className="flex-1 flex flex-col justify-between max-w-xl w-full mx-auto py-1 sm:py-3 gap-4 sm:gap-5">
-            {/* BitChord Song ↔ Video Switcher right above Album Photo */}
-            {isYouTube && (
-              <div className="flex items-center justify-center">
-                <div className="inline-flex items-center p-0.5 rounded-xl bg-white/10 backdrop-blur-md border border-white/10">
+            {/* Song ↔ Vertical Canvas ↔ Full Video Switcher */}
+            {(isYouTube || hasVerticalVideo || verticalLoading) && (
+              <div
+                className={`flex items-center justify-center transition-opacity duration-300 ${
+                  isVerticalCanvasActive && cleanCinemaMode ? 'opacity-0 pointer-events-none' : 'opacity-100'
+                }`}
+              >
+                <div className="inline-flex items-center p-0.5 rounded-xl bg-black/35 backdrop-blur-md border border-white/15">
                   <button
                     type="button"
-                    onClick={() => handleSelectVideoMode(false)}
-                    className={`min-h-[30px] px-3.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${
-                      !showVideoCanvas
+                    onClick={() => {
+                      setCanvasViewPref('song');
+                      setCleanCinemaMode(false);
+                      handleSelectVideoMode(false);
+                    }}
+                    className={`min-h-[30px] px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${
+                      !showVideoCanvas && !isVerticalCanvasActive
                         ? 'bg-white text-black shadow-sm'
-                        : 'text-white/75 hover:text-white'
+                        : 'text-white/80 hover:text-white'
                     }`}
                   >
                     <Music2 className="w-3.5 h-3.5" />
                     Song
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => handleSelectVideoMode(true)}
-                    className={`min-h-[30px] px-3.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${
-                      showVideoCanvas
-                        ? 'apu-accent-bg text-white shadow-sm'
-                        : 'text-white/75 hover:text-white'
-                    }`}
-                  >
-                    <Film className="w-3.5 h-3.5" />
-                    Video
-                  </button>
+
+                  {(hasVerticalVideo || verticalLoading) && (
+                    <button
+                      type="button"
+                      disabled={!hasVerticalVideo}
+                      onClick={() => {
+                        setCanvasViewPref('canvas');
+                        handleSelectVideoMode(false);
+                      }}
+                      className={`min-h-[30px] px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${
+                        isVerticalCanvasActive
+                          ? 'apu-accent-bg text-white shadow-sm'
+                          : hasVerticalVideo
+                          ? 'text-white/85 hover:text-white'
+                          : 'text-white/45 cursor-wait'
+                      }`}
+                    >
+                      {verticalLoading && !hasVerticalVideo ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Clapperboard className="w-3.5 h-3.5" />
+                      )}
+                      <span>Canvas</span>
+                    </button>
+                  )}
+
+                  {isYouTube && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCleanCinemaMode(false);
+                        handleSelectVideoMode(true);
+                      }}
+                      className={`min-h-[30px] px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${
+                        showVideoCanvas
+                          ? 'apu-accent-bg text-white shadow-sm'
+                          : 'text-white/80 hover:text-white'
+                      }`}
+                    >
+                      <Film className="w-3.5 h-3.5" />
+                      Video
+                    </button>
+                  )}
                 </div>
               </div>
             )}
 
-            {/* PLAYABLE VIDEO / ANIMATED MOTION ALBUM COVER FRAME */}
+            {/* PLAYABLE VIDEO / FULL-BLEED VERTICAL CANVAS STAGE / ANIMATED MOTION ALBUM COVER FRAME */}
             <div className="flex-1 flex items-center justify-center min-h-[220px]">
-              {showVideoCanvas && isYouTube ? (
+              {isVerticalCanvasActive ? (
+                /* Open Interactive Vertical Video Viewport (Swipe skip · Double-tap like · Single-tap Clean Cinema Mode) */
+                <div
+                  ref={coverFrameRef}
+                  onTouchStart={handleCoverTouchStart}
+                  onTouchMove={handleCoverTouchMove}
+                  onTouchEnd={handleCoverTouchEnd}
+                  onDoubleClick={() => {
+                    nativeHaptic('medium');
+                    if (!isLiked) onToggleLike();
+                    triggerHeartBurst();
+                  }}
+                  onClick={() => {
+                    if (suppressNextClickRef.current) {
+                      suppressNextClickRef.current = false;
+                      return;
+                    }
+                    setCleanCinemaMode((prev) => !prev);
+                  }}
+                  className="relative w-full h-full min-h-[260px] flex flex-col items-center justify-end cursor-pointer touch-pan-y select-none"
+                >
+                  {/* Double-tap Heart Burst overlay */}
+                  {heartBurst && (
+                    <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                      <div className="w-24 h-24 rounded-full bg-[#fa2d48]/25 backdrop-blur-sm flex items-center justify-center animate-ping">
+                        <Heart className="w-12 h-12 text-[#fa2d48] fill-current" />
+                      </div>
+                      <Heart className="w-14 h-14 text-white fill-[#fa2d48] absolute drop-shadow-[0_6px_24px_rgba(250,45,72,0.85)]" />
+                    </div>
+                  )}
+
+                  {/* Ephemeral 5-second Liquid-Glass Cinema Pill (dissolves cleanly so vertical video stays unobstructed) */}
+                  <div className="flex items-center gap-2 mb-1">
+                    <button
+                      type="button"
+                      tabIndex={cinemaHintVisible ? 0 : -1}
+                      aria-hidden={!cinemaHintVisible}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        nativeHaptic('light');
+                        setCleanCinemaMode((prev) => !prev);
+                      }}
+                      className={`relative overflow-hidden min-h-[32px] px-3.5 rounded-full bg-black/50 hover:bg-black/70 backdrop-blur-xl border border-white/18 text-[11px] font-medium text-white/95 inline-flex items-center gap-2 shadow-[0_8px_28px_rgba(0,0,0,0.45)] transition-[opacity,transform,filter] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                        cinemaHintVisible
+                          ? 'opacity-100 translate-y-0 blur-0 pointer-events-auto'
+                          : 'opacity-0 translate-y-2 blur-[4px] pointer-events-none'
+                      }`}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          cleanCinemaMode
+                            ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]'
+                            : 'apu-accent-bg shadow-[0_0_8px_rgba(var(--apu-accent-rgb),0.9)] animate-pulse'
+                        }`}
+                      />
+                      {cleanCinemaMode ? (
+                        <>
+                          <Eye className="w-3.5 h-3.5 text-white/90" />
+                          <span>Tap anywhere for Controls</span>
+                        </>
+                      ) : (
+                        <>
+                          <EyeOff className="w-3.5 h-3.5 text-white/90" />
+                          <span>{verticalSourceLabel || 'Vertical Canvas'} · Tap for Cinema</span>
+                        </>
+                      )}
+                      {cinemaHintVisible && (
+                        <span
+                          key={cinemaHintCycle}
+                          aria-hidden="true"
+                          className="apu-cinema-drain absolute bottom-0 left-0 right-0 h-[2px] rounded-full bg-gradient-to-r from-[#fa243c] via-white/90 to-[#fa243c]/60"
+                        />
+                      )}
+                    </button>
+                  </div>
+                </div>
+              ) : showVideoCanvas && isYouTube ? (
                 /* Playable Music Video inside the Album Cover Frame! */
                 isNativeApk ? (
                   <div
@@ -681,13 +1564,26 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   </div>
                 )
               ) : (
-                /* BitChord Animated Motion Cover (HLS .m3u8) + One-Tap Video Cover Toggle */
+                /* BitChord Animated Motion Cover (HLS .m3u8) + 60fps Swipe/Double-Tap Gestures */
                 <div
+                  ref={coverFrameRef}
+                  onTouchStart={handleCoverTouchStart}
+                  onTouchMove={handleCoverTouchMove}
+                  onTouchEnd={handleCoverTouchEnd}
+                  onDoubleClick={() => {
+                    nativeHaptic('medium');
+                    if (!isLiked) onToggleLike();
+                    triggerHeartBurst();
+                  }}
                   onClick={() => {
+                    if (suppressNextClickRef.current) {
+                      suppressNextClickRef.current = false;
+                      return;
+                    }
                     if (isYouTube) handleSelectVideoMode(true);
                     else onTogglePlay();
                   }}
-                  className={`relative w-full overflow-hidden shadow-[0_28px_80px_rgba(0,0,0,0.72)] border border-white/15 bg-zinc-900 cursor-pointer group transition-transform duration-500 ${
+                  className={`relative w-full overflow-hidden shadow-[0_28px_80px_rgba(0,0,0,0.72)] border border-white/15 bg-zinc-900 cursor-pointer group transition-transform duration-500 will-change-transform touch-pan-y ${
                     prefs.fullScreenCoverArt
                       ? 'max-w-[390px] aspect-[4/5] rounded-3xl'
                       : 'max-w-[340px] sm:max-w-[380px] aspect-square rounded-3xl'
@@ -725,11 +1621,21 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                     />
                   )}
 
+                  {/* Double-tap Heart Burst overlay */}
+                  {heartBurst && (
+                    <div className="absolute inset-0 flex items-center justify-center pointer-events-none bg-black/15">
+                      <div className="w-24 h-24 rounded-full bg-[#fa2d48]/25 backdrop-blur-sm flex items-center justify-center animate-ping">
+                        <Heart className="w-12 h-12 text-[#fa2d48] fill-current" />
+                      </div>
+                      <Heart className="w-14 h-14 text-white fill-[#fa2d48] absolute drop-shadow-[0_6px_24px_rgba(250,45,72,0.85)]" />
+                    </div>
+                  )}
+
                   {/* Subtle bottom gradient for clean interactive Video trigger */}
                   {isYouTube && (
                     <div className="absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/70 via-black/25 to-transparent flex items-end justify-between p-3.5">
                       <span className="text-[11px] font-medium text-white/80">
-                        {motionReady ? 'Animated Cover' : 'Tap cover for Video'}
+                        {motionReady ? 'Animated Cover' : 'Swipe skip · Double-tap like'}
                       </span>
                       <button
                         type="button"
@@ -750,7 +1656,13 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
             </div>
 
             {/* Track Title, Favorite Song, Artist + Favorite Artist & Live Lyric Peek */}
-            <div className="space-y-2.5">
+            <div
+              className={`space-y-2.5 transition-all duration-300 ${
+                isVerticalCanvasActive && cleanCinemaMode
+                  ? 'opacity-95 translate-y-2'
+                  : 'opacity-100'
+              }`}
+            >
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0 flex-1">
                   <h2
@@ -790,7 +1702,10 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
-                    onClick={onToggleLike}
+                    onClick={() => {
+                      nativeHaptic('medium');
+                      onToggleLike();
+                    }}
                     className={`min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center transition-colors ${
                       isLiked
                         ? 'bg-[#fa2d48]/20 text-[#fa2d48]'
@@ -823,10 +1738,39 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   “{activeLyricText}”
                 </button>
               )}
+              {/* Optional Live Audio Visualizer / Ambient Waveform (controlled via Settings) */}
+              {prefs.audioVisualizerEnabled && (
+                <div className="pt-1">
+                  <AudioVisualizerCanvas
+                    enabled={Boolean(prefs.audioVisualizerEnabled)}
+                    isPlaying={isPlaying}
+                    primaryRgb={albumPalette?.accentRgb ?? track.accentRgb ?? '250, 36, 60'}
+                    secondaryRgb={albumPalette?.secondaryRgb ?? '168, 85, 247'}
+                    bpm={track.bpm}
+                  />
+                </div>
+              )}
             </div>
 
             {/* Scrubber & Timestamps */}
-            <div className="space-y-1.5">
+            <div
+              className={`space-y-1.5 transition-opacity duration-300 ${
+                isVerticalCanvasActive && cleanCinemaMode ? 'opacity-0 pointer-events-none' : 'opacity-100'
+              }`}
+            >
+              {autoMixStatus?.active && (
+                <div className="flex items-center justify-center pb-0.5">
+                  <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full apu-accent-soft border apu-accent-ring text-[11px] font-semibold text-white shadow-lg">
+                    <span className="w-2 h-2 rounded-full apu-accent-bg animate-ping shrink-0" />
+                    <Sparkles className="w-3 h-3 apu-accent-text shrink-0" />
+                    <span className="truncate max-w-[230px]">
+                      {autoMixStatus.phase === 'out' && autoMixStatus.nextTitle
+                        ? `AutoMix · Mixing into ${autoMixStatus.nextTitle}`
+                        : 'AutoMix · Smoothly blending'}
+                    </span>
+                  </div>
+                </div>
+              )}
               <div className="relative h-6 flex items-center">
                 <div className="w-full h-1.5 rounded-full bg-white/20 overflow-hidden">
                   <div
@@ -845,7 +1789,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   className="absolute inset-0 w-full opacity-0 cursor-pointer"
                 />
               </div>
-                <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-white/60">
+              <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-white/60">
                 <span>{fmt(currentTime)}</span>
                 <button
                   type="button"
@@ -873,10 +1817,17 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
             </div>
 
             {/* Primary Transport Controls */}
-            <div className="flex items-center justify-between gap-2 px-1">
+            <div
+              className={`flex items-center justify-between gap-2 px-1 transition-opacity duration-300 ${
+                isVerticalCanvasActive && cleanCinemaMode ? 'opacity-0 pointer-events-none' : 'opacity-100'
+              }`}
+            >
               <button
                 type="button"
-                onClick={onToggleShuffle}
+                onClick={() => {
+                  nativeHaptic('light');
+                  onToggleShuffle();
+                }}
                 className={`min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center transition-colors ${
                   shuffle ? 'apu-accent-text' : 'text-white/60 hover:text-white'
                 }`}
@@ -887,7 +1838,10 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
 
               <button
                 type="button"
-                onClick={onPrev}
+                onClick={() => {
+                  nativeHaptic('medium');
+                  onPrev();
+                }}
                 className="min-h-[48px] min-w-[48px] rounded-full flex items-center justify-center hover:bg-white/10 active:scale-95 transition-all"
                 aria-label="Previous track"
               >
@@ -896,7 +1850,10 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
 
               <button
                 type="button"
-                onClick={onTogglePlay}
+                onClick={() => {
+                  nativeHaptic('medium');
+                  onTogglePlay();
+                }}
                 className="w-16 h-16 sm:w-[70px] sm:h-[70px] rounded-full bg-white text-black flex items-center justify-center shadow-2xl hover:scale-105 active:scale-95 transition-transform"
                 aria-label={isPlaying ? 'Pause' : 'Play'}
               >
@@ -909,7 +1866,10 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
 
               <button
                 type="button"
-                onClick={onNext}
+                onClick={() => {
+                  nativeHaptic('medium');
+                  onNext();
+                }}
                 className="min-h-[48px] min-w-[48px] rounded-full flex items-center justify-center hover:bg-white/10 active:scale-95 transition-all"
                 aria-label="Next track"
               >
@@ -918,7 +1878,10 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
 
               <button
                 type="button"
-                onClick={onCycleRepeat}
+                onClick={() => {
+                  nativeHaptic('light');
+                  onCycleRepeat();
+                }}
                 className={`min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center transition-colors ${
                   repeatMode !== 'off' ? 'apu-accent-text' : 'text-white/60 hover:text-white'
                 }`}
@@ -928,12 +1891,21 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
               </button>
             </div>
 
-            {/* Volume Slider (respects BitChord Hide Volume Bar toggle) */}
+            {/* Volume Slider (zero-lag 60fps local slider; respects Hide Volume Bar toggle) */}
             {!prefs.hideVolumeBar && (
-              <div className="flex items-center gap-3 px-1">
+              <div
+                className={`flex items-center gap-3 px-1 pb-1 transition-opacity duration-300 ${
+                  isVerticalCanvasActive && cleanCinemaMode
+                    ? 'opacity-0 pointer-events-none'
+                    : 'opacity-100'
+                }`}
+              >
                 <button
                   type="button"
-                  onClick={onToggleMute}
+                  onClick={() => {
+                    nativeHaptic('light');
+                    onToggleMute();
+                  }}
                   className="text-white/65 hover:text-white transition-colors"
                   aria-label={muted ? 'Unmute' : 'Mute'}
                 >
@@ -943,148 +1915,30 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                     <Volume2 className="w-4 h-4" />
                   )}
                 </button>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.01}
-                  value={muted ? 0 : volume}
-                  onChange={(e) => onChangeVolume(Number(e.target.value))}
-                  aria-label="Volume"
-                  className="apu-range flex-1"
+                <SmoothVolumeSlider
+                  value={volume}
+                  muted={muted}
+                  onLiveChange={(v) => (onLiveVolume ? onLiveVolume(v) : onChangeVolume(v))}
+                  onCommit={onChangeVolume}
+                  trackBgClass="bg-white/20"
+                  fillClass="bg-white"
+                  ariaLabel="Volume"
                 />
               </div>
             )}
-
-            {/* Bottom Utility Bar (Audio Quality, Download Quality, Video, Speed, EQ, Sleep, Jam, Voice) */}
-            <div className="flex items-center justify-between gap-1 pt-2 border-t border-white/10 overflow-x-auto">
-              <button
-                type="button"
-                onClick={() => setQualitySheetOpen(true)}
-                className="min-h-[42px] px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-semibold apu-accent-soft border apu-accent-ring transition-colors whitespace-nowrap shrink-0"
-                aria-label="Switch streaming audio quality"
-              >
-                <AudioLines className="w-4 h-4" />
-                <span>
-                  {DOWNLOAD_TIERS.find((t) => t.id === prefs.audioQualityWifi)?.label || 'Lossless'}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setDownloadSheetOpen(true)}
-                className={`min-h-[42px] px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                  isDownloaded
-                    ? 'text-emerald-400 bg-emerald-500/15'
-                    : 'text-white/80 hover:text-white hover:bg-white/10'
-                }`}
-                aria-label="Download with quality picker"
-              >
-                {isDownloading ? (
-                  <Loader2 className="w-4 h-4 animate-spin apu-accent-text" />
-                ) : isDownloaded ? (
-                  <Check className="w-4 h-4" />
-                ) : (
-                  <Download className="w-4 h-4" />
-                )}
-                <span>
-                  {isDownloading
-                    ? 'Saving...'
-                    : isDownloaded
-                    ? 'Offline'
-                    : 'Download'}
-                </span>
-              </button>
-
-              {isYouTube && (
-                <button
-                  type="button"
-                  onClick={onToggleVideoCanvas}
-                  className={`min-h-[42px] px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    showVideoCanvas
-                      ? 'apu-accent-bg text-white'
-                      : 'text-white/75 hover:text-white hover:bg-white/10'
-                  }`}
-                >
-                  <Film className="w-4 h-4" />
-                  <span>Video</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={onCycleSpeed}
-                className="min-h-[42px] px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-mono font-medium text-white/75 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap shrink-0"
-                title="Cycle playback speed"
-              >
-                <Gauge className="w-4 h-4" />
-                <span>{playbackSpeed}×</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onOpenEq();
-                }}
-                className="min-h-[42px] px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-medium text-white/75 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap shrink-0"
-              >
-                <Sliders className="w-4 h-4" />
-                <span>EQ</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={onOpenSleepTimer}
-                className={`min-h-[42px] px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                  sleepRemainingSec !== null
-                    ? 'text-[#ff375f] bg-[#fa2d48]/20'
-                    : 'text-white/75 hover:text-white hover:bg-white/10'
-                }`}
-              >
-                <Moon className="w-4 h-4" />
-                <span>
-                  {sleepRemainingSec !== null ? `${Math.ceil(sleepRemainingSec / 60)}m` : 'Sleep'}
-                </span>
-              </button>
-
-              {prefs.showListenTogetherButton && onOpenJam && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClose();
-                    onOpenJam();
-                  }}
-                  className="min-h-[42px] px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-medium text-white/75 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap shrink-0"
-                  aria-label="Listen Together"
-                >
-                  <Radio className="w-4 h-4" />
-                  <span className="hidden sm:inline">Jam</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={onOpenVoice}
-                className="min-h-[42px] px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-medium text-white/75 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap shrink-0"
-                aria-label="Voice control"
-              >
-                <Mic className="w-4 h-4" />
-              </button>
-            </div>
           </div>
         )}
 
-        {/* PANEL 2: APPLE MUSIC / BITCHORD SYNCED LYRICS VIEW */}
+        {/* PANEL 2: WORD-BY-WORD GLOW SYNCED LYRICS, KARAOKE VOCAL REMOVER & LIVE TRANSLATION */}
         {panel === 'lyrics' && (
-          <div className="flex-1 flex flex-col max-w-2xl w-full mx-auto py-3 gap-4 min-h-0">
-            <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex-1 flex flex-col max-w-2xl w-full mx-auto py-2 gap-3 min-h-0">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex items-center gap-3 min-w-0">
                 <img
                   src={track.coverUrl}
                   alt={track.title}
                   referrerPolicy="no-referrer"
-                  className="w-11 h-11 rounded-xl object-cover shrink-0 shadow-md"
+                  className="w-10 h-10 rounded-xl object-cover shrink-0 shadow-md"
                 />
                 <div className="min-w-0">
                   <p className="font-display font-bold text-sm truncate">{track.title}</p>
@@ -1095,20 +1949,27 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
-                <div className="flex items-center gap-1 p-1 rounded-xl bg-white/10">
-                  {(['flow', 'halo', 'letter'] as LyricStyle[]).map((style) => (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex items-center gap-0.5 p-1 rounded-xl bg-white/10">
+                  {(
+                    [
+                      { id: 'glow', label: 'Glow' },
+                      { id: 'flow', label: 'Flow' },
+                      { id: 'halo', label: 'Halo' },
+                      { id: 'letter', label: 'Letter' },
+                    ] as const
+                  ).map((style) => (
                     <button
-                      key={style}
+                      key={style.id}
                       type="button"
-                      onClick={() => onChangeLyricStyle(style)}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold capitalize transition-colors ${
-                        lyricStyle === style
-                          ? 'bg-white text-black'
+                      onClick={() => onChangeLyricStyle(style.id)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors ${
+                        lyricStyle === style.id
+                          ? 'bg-white text-black shadow-sm'
                           : 'text-white/70 hover:text-white'
                       }`}
                     >
-                      {style}
+                      {style.label}
                     </button>
                   ))}
                 </div>
@@ -1116,15 +1977,284 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   type="button"
                   onClick={onFetchLiveLyrics}
                   disabled={isLoadingLyrics}
-                  className="min-h-[34px] px-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium flex items-center gap-1.5"
+                  className="min-h-[32px] px-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium flex items-center gap-1.5"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${isLoadingLyrics ? 'animate-spin' : ''}`} />
-                  LRCLIB
+                  Sync
                 </button>
+                {onOpenLyricsCard && track.lyrics.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={onOpenLyricsCard}
+                    className="min-h-[32px] px-2.5 rounded-xl apu-accent-bg text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm"
+                  >
+                    <ImageIcon className="w-3.5 h-3.5" />
+                    Card
+                  </button>
+                )}
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto py-6 space-y-5 pr-2">
+            {/* Compact-by-Default Expandable Karaoke + Timing + Live Translation Card */}
+            <div
+              ref={lyricsToolsCardRef}
+              className={`rounded-2xl border backdrop-blur-md transition-[background-color,border-color,padding,box-shadow] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                lyricsToolsExpanded
+                  ? 'bg-white/[0.09] border-white/18 p-3 shadow-[0_12px_32px_rgba(0,0,0,0.32)]'
+                  : 'bg-white/[0.05] hover:bg-white/[0.08] border-white/10 px-3 py-1.5'
+              }`}
+            >
+              {/* Compact Always-Visible Trigger Pill Row */}
+              <button
+                type="button"
+                onClick={() => {
+                  nativeHaptic('light');
+                  setLyricsToolsExpanded((prev) => {
+                    const next = !prev;
+                    if (!next) cancelLyricsToolsAutoCollapse();
+                    return next;
+                  });
+                }}
+                aria-expanded={lyricsToolsExpanded}
+                aria-label={
+                  lyricsToolsExpanded
+                    ? 'Collapse Karaoke, Timing and Translation controls'
+                    : 'Expand Karaoke, Timing and Translation controls'
+                }
+                className="w-full flex items-center justify-between gap-2 text-left py-0.5"
+              >
+                <div className="flex items-center gap-1.5 min-w-0 overflow-hidden">
+                  {onChangeKaraokeVocalCut && (
+                    <span
+                      className={`px-2 py-0.5 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 transition-colors ${
+                        karaokeVocalCut > 0
+                          ? 'bg-[#fa2d48] text-white'
+                          : 'bg-white/10 text-white/80'
+                      }`}
+                    >
+                      <Mic className="w-3 h-3" />
+                      {karaokeVocalCut > 0
+                        ? `Karaoke ${Math.round(karaokeVocalCut * 100)}%`
+                        : 'Karaoke'}
+                    </span>
+                  )}
+
+                  {track.lyrics.length > 0 && (
+                    <span
+                      className={`px-2 py-0.5 rounded-lg text-[11px] font-mono tabular-nums inline-flex items-center gap-1 shrink-0 transition-colors ${
+                        Math.abs(lyricSyncOffset) > 0.01
+                          ? 'bg-amber-400/20 text-amber-200 border border-amber-300/25'
+                          : 'bg-white/[0.07] text-white/70'
+                      }`}
+                    >
+                      <Clock className="w-2.5 h-2.5" />
+                      {lyricSyncOffset > 0
+                        ? `+${lyricSyncOffset.toFixed(1)}s`
+                        : lyricSyncOffset < 0
+                        ? `${lyricSyncOffset.toFixed(1)}s`
+                        : 'Sync'}
+                    </span>
+                  )}
+
+                  {track.lyrics.length > 0 && (
+                    <span
+                      className={`px-2 py-0.5 rounded-lg text-[11px] font-medium inline-flex items-center gap-1 truncate transition-colors ${
+                        translateMode !== 'original'
+                          ? 'bg-white text-black font-semibold'
+                          : 'bg-white/[0.07] text-white/75'
+                      }`}
+                    >
+                      {isTranslatingLyrics ? (
+                        <Loader2 className="w-3 h-3 animate-spin text-[#fa2d48] shrink-0" />
+                      ) : (
+                        <Languages className="w-3 h-3 text-[#fa2d48] shrink-0" />
+                      )}
+                      <span className="truncate">
+                        {LYRIC_TRANSLATE_MODES.find((m) => m.id === translateMode)?.label ||
+                          'Original'}
+                      </span>
+                    </span>
+                  )}
+                </div>
+
+                <span className="w-6 h-6 rounded-full bg-white/10 flex items-center justify-center shrink-0 text-white/75">
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                      lyricsToolsExpanded ? 'rotate-180' : 'rotate-0'
+                    }`}
+                  />
+                </span>
+              </button>
+
+              {/* Smooth Apple Spring Expandable Controls Body */}
+              <div
+                className={`apu-expand-grid ${lyricsToolsExpanded ? 'mt-2.5' : 'mt-0'}`}
+                data-expanded={lyricsToolsExpanded ? 'true' : 'false'}
+                aria-hidden={!lyricsToolsExpanded}
+              >
+                <div className="apu-expand-inner space-y-2.5 pt-2 border-t border-white/10">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    {/* Karaoke Sing-Along Vocal Cut */}
+                    {onChangeKaraokeVocalCut && (
+                      <div className="flex items-center gap-2.5 flex-1 min-w-[210px]">
+                        <button
+                          type="button"
+                          tabIndex={lyricsToolsExpanded ? 0 : -1}
+                          onClick={() => {
+                            nativeHaptic('light');
+                            onChangeKaraokeVocalCut(karaokeVocalCut > 0 ? 0 : 0.85);
+                            scheduleLyricsToolsAutoCollapse(2000);
+                          }}
+                          className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1.5 shrink-0 transition-colors ${
+                            karaokeVocalCut > 0
+                              ? 'bg-[#fa2d48] text-white shadow-sm'
+                              : 'bg-white/10 text-white/80 hover:text-white'
+                          }`}
+                        >
+                          <Mic className="w-3 h-3" />
+                          Karaoke{' '}
+                          {karaokeVocalCut > 0 ? `${Math.round(karaokeVocalCut * 100)}%` : 'Off'}
+                        </button>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={5}
+                          tabIndex={lyricsToolsExpanded ? 0 : -1}
+                          value={Math.round(karaokeVocalCut * 100)}
+                          onPointerDown={() => {
+                            isDraggingKaraokeSliderRef.current = true;
+                            cancelLyricsToolsAutoCollapse();
+                          }}
+                          onPointerUp={() => {
+                            isDraggingKaraokeSliderRef.current = false;
+                            scheduleLyricsToolsAutoCollapse(2000);
+                          }}
+                          onTouchEnd={() => {
+                            isDraggingKaraokeSliderRef.current = false;
+                            scheduleLyricsToolsAutoCollapse(2000);
+                          }}
+                          onChange={(e) => {
+                            onChangeKaraokeVocalCut(Number(e.target.value) / 100);
+                            if (!isDraggingKaraokeSliderRef.current) {
+                              scheduleLyricsToolsAutoCollapse(2000);
+                            }
+                          }}
+                          aria-label="Karaoke vocal remover strength"
+                          className="apu-range flex-1 max-w-[140px]"
+                        />
+                      </div>
+                    )}
+
+                    {/* Word Sync Fine-Tune Offset (-0.2s / Reset / +0.2s) */}
+                    {track.lyrics.length > 0 && (
+                      <div className="flex items-center gap-1 text-[11px]">
+                        <span className="text-white/55 mr-0.5">Timing</span>
+                        <button
+                          type="button"
+                          tabIndex={lyricsToolsExpanded ? 0 : -1}
+                          onClick={() => {
+                            nativeHaptic('light');
+                            const next = Math.max(-4, Math.round((lyricSyncOffset - 0.2) * 10) / 10);
+                            setLyricSyncOffset(next);
+                            saveTrackLyricOffset(track.id, next);
+                            scheduleLyricsToolsAutoCollapse(2200);
+                          }}
+                          className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white/85 font-mono"
+                          title="Make lyrics appear 0.2s earlier"
+                        >
+                          −0.2s
+                        </button>
+                        <button
+                          type="button"
+                          tabIndex={lyricsToolsExpanded ? 0 : -1}
+                          onClick={() => {
+                            nativeHaptic('light');
+                            setLyricSyncOffset(0);
+                            saveTrackLyricOffset(track.id, 0);
+                            scheduleLyricsToolsAutoCollapse(1800);
+                          }}
+                          className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/15 text-white/75 font-mono tabular-nums min-w-[46px] text-center"
+                          title="Reset lyric sync offset"
+                        >
+                          {lyricSyncOffset > 0
+                            ? `+${lyricSyncOffset.toFixed(1)}s`
+                            : `${lyricSyncOffset.toFixed(1)}s`}
+                        </button>
+                        <button
+                          type="button"
+                          tabIndex={lyricsToolsExpanded ? 0 : -1}
+                          onClick={() => {
+                            nativeHaptic('light');
+                            const next = Math.min(4, Math.round((lyricSyncOffset + 0.2) * 10) / 10);
+                            setLyricSyncOffset(next);
+                            saveTrackLyricOffset(track.id, next);
+                            scheduleLyricsToolsAutoCollapse(2200);
+                          }}
+                          className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white/85 font-mono"
+                          title="Make lyrics appear 0.2s later"
+                        >
+                          +0.2s
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Live Lyrics Translation & Romanization Selector */}
+                  {track.lyrics.length > 0 && (
+                    <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                      <span className="text-[11px] text-white/60 inline-flex items-center gap-1 shrink-0 mr-1">
+                        {isTranslatingLyrics ? (
+                          <Loader2 className="w-3 h-3 animate-spin text-[#fa2d48]" />
+                        ) : (
+                          <Languages className="w-3 h-3 text-[#fa2d48]" />
+                        )}
+                        Translate:
+                      </span>
+                      {LYRIC_TRANSLATE_MODES.map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          tabIndex={lyricsToolsExpanded ? 0 : -1}
+                          onClick={() => {
+                            nativeHaptic('light');
+                            setTranslateMode(m.id);
+                            scheduleLyricsToolsAutoCollapse(1400);
+                          }}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                            translateMode === m.id
+                              ? 'bg-white text-black'
+                              : 'bg-white/[0.07] text-white/75 hover:bg-white/15 hover:text-white'
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {translateError && (
+                    <p className="text-[11px] text-amber-300/90">{translateError}</p>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div
+              onTouchMove={() => {
+                if (lyricsToolsExpanded) {
+                  cancelLyricsToolsAutoCollapse();
+                  setLyricsToolsExpanded(false);
+                }
+              }}
+              onWheel={() => {
+                if (lyricsToolsExpanded) {
+                  cancelLyricsToolsAutoCollapse();
+                  setLyricsToolsExpanded(false);
+                }
+              }}
+              className="flex-1 overflow-y-auto py-5 space-y-5 pr-2 apu-scroll-layer"
+            >
               {isLoadingLyrics ? (
                 <div className="h-full flex flex-col items-center justify-center text-white/60 gap-2 py-16">
                   <RefreshCw className="w-6 h-6 animate-spin text-[#fa2d48]" />
@@ -1151,25 +2281,96 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   const dist = Math.abs(i - activeLyricIndex);
                   const blurClass =
                     prefs.lyricsBlur && !isActive && dist >= 2 ? 'blur-[1.5px]' : '';
+                  const useWordGlow = lyricStyle === 'glow' || karaokeVocalCut > 0;
+                  const wordTimings = lyricWordTimings[i] || [];
+                  const translatedLine =
+                    translateMode !== 'original' && translatedLines?.[i] ? translatedLines[i] : null;
+                  const karaokeBoost = karaokeVocalCut > 0;
+
                   return (
                     <button
                       key={`${line.time}-${i}`}
                       ref={isActive ? activeLineRef : undefined}
                       type="button"
-                      onClick={() => onSeek(line.time)}
-                      className={`block w-full text-left font-display font-bold tracking-tight transition-all duration-300 ${blurClass} ${
+                      data-no-press="true"
+                      onClick={() => {
+                        if (lyricsToolsExpanded) {
+                          cancelLyricsToolsAutoCollapse();
+                          setLyricsToolsExpanded(false);
+                        }
+                        onSeek(Math.max(0, line.time - lyricSyncOffset));
+                      }}
+                      className={`block w-full text-left font-display font-bold tracking-tight transition-[opacity,transform,color] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] active:opacity-75 ${blurClass} ${
                         isActive
-                          ? lyricStyle === 'halo'
+                          ? karaokeBoost
+                            ? 'text-3xl sm:text-5xl leading-[1.18] origin-left'
+                            : lyricStyle === 'halo'
                             ? 'text-2xl sm:text-4xl text-white drop-shadow-[0_0_24px_rgba(255,255,255,0.65)] scale-[1.01] origin-left'
                             : lyricStyle === 'letter'
                             ? 'text-2xl sm:text-4xl text-[#ff375f] tracking-wide'
                             : 'text-2xl sm:text-4xl text-white scale-[1.01] origin-left'
                           : isPast
-                          ? 'text-xl sm:text-2xl text-white/30 hover:text-white/60'
-                          : 'text-xl sm:text-2xl text-white/45 hover:text-white/75'
+                          ? 'text-xl sm:text-2xl text-white/28 hover:text-white/60'
+                          : 'text-xl sm:text-2xl text-white/42 hover:text-white/75'
                       }`}
                     >
-                      {line.text}
+                      {isActive && useWordGlow && wordTimings.length > 0 ? (
+                        <span className="inline-flex flex-wrap gap-x-[0.28em] gap-y-1 leading-[1.22]">
+                          {wordTimings.map((wt, wi) => {
+                            const span = Math.max(0.06, wt.end - wt.start);
+                            const progress = Math.max(
+                              0,
+                              Math.min(1, (syncedLyricClock - wt.start) / span)
+                            );
+                            const pct = Math.round(progress * 100);
+                            const isCurrentWord = progress > 0.02 && progress < 0.98;
+                            const isDoneWord = progress >= 0.98;
+                            return (
+                              <span
+                                key={`${i}-w-${wi}`}
+                                className="inline-block will-change-transform transition-transform duration-150"
+                                style={{
+                                  backgroundImage: isDoneWord
+                                    ? 'linear-gradient(90deg, #ffffff 100%, #ffffff 100%)'
+                                    : progress <= 0.01
+                                    ? 'linear-gradient(90deg, rgba(255,255,255,0.34) 0%, rgba(255,255,255,0.34) 100%)'
+                                    : `linear-gradient(90deg, #ffffff 0%, #ffffff ${pct}%, rgba(255,255,255,0.34) ${Math.min(
+                                        100,
+                                        pct + 12
+                                      )}%, rgba(255,255,255,0.34) 100%)`,
+                                  WebkitBackgroundClip: 'text',
+                                  backgroundClip: 'text',
+                                  color: 'transparent',
+                                  transform: isCurrentWord
+                                    ? 'translateY(-1.5px) scale(1.03)'
+                                    : 'translateY(0px) scale(1)',
+                                  filter: isCurrentWord
+                                    ? 'drop-shadow(0 0 14px rgba(255, 255, 255, 0.88))'
+                                    : isDoneWord
+                                    ? 'drop-shadow(0 0 8px rgba(255, 255, 255, 0.35))'
+                                    : 'none',
+                                }}
+                              >
+                                {wt.word}
+                              </span>
+                            );
+                          })}
+                        </span>
+                      ) : (
+                        <span>{line.text.replace(/<\d{1,2}:\d{2}(?:\.\d{1,3})?>/g, '')}</span>
+                      )}
+
+                      {translatedLine && (
+                        <span
+                          className={`block font-sans font-medium tracking-normal mt-1.5 ${
+                            isActive
+                              ? 'text-sm sm:text-base text-white/85'
+                              : 'text-xs sm:text-sm text-white/45'
+                          }`}
+                        >
+                          {translatedLine}
+                        </span>
+                      )}
                     </button>
                   );
                 })
@@ -1182,7 +2383,10 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
               <div className="flex items-center gap-4">
                 <button
                   type="button"
-                  onClick={onPrev}
+                  onClick={() => {
+                    nativeHaptic('medium');
+                    onPrev();
+                  }}
                   className="p-2 text-white/80 hover:text-white"
                   aria-label="Previous"
                 >
@@ -1190,7 +2394,10 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={onTogglePlay}
+                  onClick={() => {
+                    nativeHaptic('medium');
+                    onTogglePlay();
+                  }}
                   className="w-12 h-12 rounded-full bg-white text-black flex items-center justify-center"
                   aria-label={isPlaying ? 'Pause' : 'Play'}
                 >
@@ -1202,7 +2409,10 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={onNext}
+                  onClick={() => {
+                    nativeHaptic('medium');
+                    onNext();
+                  }}
                   className="p-2 text-white/80 hover:text-white"
                   aria-label="Next"
                 >
@@ -1374,6 +2584,92 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                     })}
                   </div>
                 )}
+
+                {/* YOUTUBE MUSIC NEXT PLAY SUGGESTIONS + GOOGLE PERSONALIZATION PROMPT */}
+                <div className="pt-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 px-1">
+                    <div className="min-w-0">
+                      <p className="text-[11px] uppercase tracking-wider text-white/60 font-semibold flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-[#fa2d48]" />
+                        Suggested Next · YouTube Music
+                      </p>
+                      {isSignedIn && userName && (
+                        <p className="text-[11px] text-emerald-400/90 mt-0.5 truncate">
+                          Personalized for {userName.trim().split(/\s+/)[0]}
+                        </p>
+                      )}
+                    </div>
+                    {ytSuggestions.length > 0 && onQueueAllSuggestions && (
+                      <button
+                        type="button"
+                        onClick={() => onQueueAllSuggestions(ytSuggestions)}
+                        className="min-h-[30px] px-3 rounded-lg bg-white/12 hover:bg-white/20 text-[11px] font-semibold text-white transition-colors shrink-0"
+                      >
+                        Queue All
+                      </button>
+                    )}
+                  </div>
+
+                  {!isSignedIn && onSignIn && (
+                    <div className="p-3 rounded-2xl bg-gradient-to-r from-[#fa2d48]/18 via-white/[0.06] to-white/[0.04] border border-[#fa2d48]/30 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-white">
+                          Want smarter YouTube suggestions?
+                        </p>
+                        <p className="text-[11px] text-white/70 leading-snug mt-0.5">
+                          Add your Google account to sync your playlists, liked songs &amp; personalized Up Next queue.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={onSignIn}
+                        className="min-h-[34px] px-3.5 rounded-xl bg-white text-black hover:bg-white/90 text-xs font-bold shrink-0 transition-colors"
+                      >
+                        Sign In
+                      </button>
+                    </div>
+                  )}
+
+                  {ytSuggestionsLoading ? (
+                    <div className="p-5 rounded-2xl bg-white/[0.05] flex items-center justify-center gap-2 text-xs text-white/65">
+                      <Loader2 className="w-4 h-4 animate-spin text-[#fa2d48]" />
+                      Fetching YouTube Music suggestions...
+                    </div>
+                  ) : ytSuggestions.length === 0 ? (
+                    <div className="p-4 rounded-2xl bg-white/[0.04] text-xs text-white/55 text-center">
+                      Play any song online to see live YouTube Music next-play suggestions.
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {ytSuggestions.slice(0, 14).map((item) => (
+                        <button
+                          key={`yt-sug-${item.id}`}
+                          type="button"
+                          onClick={() =>
+                            onPlaySuggestion
+                              ? onPlaySuggestion(item, [item, ...ytSuggestions.filter((x) => x.id !== item.id)])
+                              : onPlayFromQueue(item.id)
+                          }
+                          className="w-full p-2.5 rounded-2xl bg-white/[0.05] hover:bg-white/[0.11] border border-white/[0.05] flex items-center gap-3 text-left transition-colors"
+                        >
+                          <img
+                            src={item.coverUrl}
+                            alt={item.title}
+                            referrerPolicy="no-referrer"
+                            className="w-10 h-10 rounded-xl object-cover shrink-0"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-sm font-medium truncate text-white">{item.title}</p>
+                            <p className="text-xs text-white/60 truncate">{item.artist}</p>
+                          </div>
+                          <span className="text-[11px] font-mono text-white/50 shrink-0">
+                            {fmt(item.duration)}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
             ) : (
               <div className="flex-1 overflow-y-auto space-y-1.5 pr-1">
@@ -1584,6 +2880,384 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   </button>
                 );
               })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* More Options Menu Sheet (Audio Quality, Download, Video, Speed, EQ, Sleep Timer, Jam, Voice, Share) */}
+      {moreSheetOpen && (
+        <div
+          className="fixed inset-0 z-[70] bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-3 sm:p-6"
+          onClick={() => setMoreSheetOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-3xl bg-[#161618] border border-white/15 shadow-2xl p-5 space-y-4 text-white"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <img
+                  src={track.coverUrl}
+                  alt={track.title}
+                  referrerPolicy="no-referrer"
+                  className="w-11 h-11 rounded-xl object-cover shrink-0"
+                />
+                <div className="min-w-0">
+                  <p className="font-display font-bold text-base truncate">{track.title}</p>
+                  <p className="text-xs text-white/65 truncate">{track.artist}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMoreSheetOpen(false)}
+                className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/15 flex items-center justify-center shrink-0"
+                aria-label="Close more options"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreSheetOpen(false);
+                  setQualitySheetOpen(true);
+                }}
+                className="p-3 rounded-2xl border apu-accent-ring apu-accent-soft flex items-center gap-2.5 text-left transition-colors"
+              >
+                <AudioLines className="w-4 h-4 shrink-0" />
+                <div className="min-w-0">
+                  <p className="text-xs font-display font-bold text-white truncate">Audio Quality</p>
+                  <p className="text-[11px] opacity-85 truncate">
+                    {DOWNLOAD_TIERS.find((t) => t.id === prefs.audioQualityWifi)?.label || 'Lossless'}
+                  </p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreSheetOpen(false);
+                  setDownloadSheetOpen(true);
+                }}
+                className={`p-3 rounded-2xl border flex items-center gap-2.5 text-left transition-colors ${
+                  isDownloaded
+                    ? 'border-emerald-400/30 bg-emerald-500/15 text-emerald-300'
+                    : 'border-white/10 bg-white/[0.05] hover:bg-white/[0.1] text-white'
+                }`}
+              >
+                {isDownloading ? (
+                  <Loader2 className="w-4 h-4 animate-spin apu-accent-text shrink-0" />
+                ) : isDownloaded ? (
+                  <Check className="w-4 h-4 shrink-0" />
+                ) : (
+                  <Download className="w-4 h-4 shrink-0" />
+                )}
+                <div className="min-w-0">
+                  <p className="text-xs font-display font-bold text-white truncate">
+                    {isDownloading ? 'Saving...' : isDownloaded ? 'Offline Saved' : 'Download'}
+                  </p>
+                  <p className="text-[11px] text-white/60 truncate">
+                    {isDownloaded
+                      ? (downloadedQuality || prefs.downloadQuality).toUpperCase()
+                      : 'All qualities'}
+                  </p>
+                </div>
+              </button>
+
+              {isYouTube && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onToggleVideoCanvas();
+                    setMoreSheetOpen(false);
+                  }}
+                  className={`p-3 rounded-2xl border flex items-center gap-2.5 text-left transition-colors ${
+                    showVideoCanvas
+                      ? 'border-transparent apu-accent-bg text-white'
+                      : 'border-white/10 bg-white/[0.05] hover:bg-white/[0.1] text-white'
+                  }`}
+                >
+                  <Film className="w-4 h-4 shrink-0" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-display font-bold truncate">Music Video</p>
+                    <p className="text-[11px] text-white/70 truncate">
+                      {showVideoCanvas ? 'Active' : 'Switch to video'}
+                    </p>
+                  </div>
+                </button>
+              )}
+
+              {onToggleAutoMix && (
+                <button
+                  type="button"
+                  onClick={onToggleAutoMix}
+                  className={`p-3 rounded-2xl border flex items-center gap-2.5 text-left transition-colors ${
+                    prefs.automixBeta
+                      ? 'apu-accent-ring apu-accent-soft'
+                      : 'border-white/10 bg-white/[0.05] hover:bg-white/[0.1] text-white'
+                  }`}
+                >
+                  <Sparkles className="w-4 h-4 shrink-0" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-display font-bold text-white truncate">AutoMix</p>
+                    <p className="text-[11px] text-white/65 truncate">
+                      {prefs.automixBeta ? 'On · Smooth blend' : 'Off'}
+                    </p>
+                  </div>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={onCycleSpeed}
+                className="p-3 rounded-2xl border border-white/10 bg-white/[0.05] hover:bg-white/[0.1] flex items-center gap-2.5 text-left transition-colors"
+              >
+                <Gauge className="w-4 h-4 shrink-0 text-white/80" />
+                <div className="min-w-0">
+                  <p className="text-xs font-display font-bold truncate">Speed</p>
+                  <p className="text-[11px] font-mono text-white/65 truncate">{playbackSpeed}×</p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreSheetOpen(false);
+                  onClose();
+                  onOpenEq();
+                }}
+                className="p-3 rounded-2xl border border-white/10 bg-white/[0.05] hover:bg-white/[0.1] flex items-center gap-2.5 text-left transition-colors"
+              >
+                <Sliders className="w-4 h-4 shrink-0 text-white/80" />
+                <div className="min-w-0">
+                  <p className="text-xs font-display font-bold truncate">Equalizer</p>
+                  <p className="text-[11px] text-white/60 truncate">15-band EQ</p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreSheetOpen(false);
+                  onOpenSleepTimer();
+                }}
+                className={`p-3 rounded-2xl border flex items-center gap-2.5 text-left transition-colors ${
+                  sleepRemainingSec !== null
+                    ? 'apu-accent-ring apu-accent-soft'
+                    : 'border-white/10 bg-white/[0.05] hover:bg-white/[0.1] text-white'
+                }`}
+              >
+                <Moon className="w-4 h-4 shrink-0" />
+                <div className="min-w-0">
+                  <p className="text-xs font-display font-bold text-white truncate">Sleep Timer</p>
+                  <p className="text-[11px] text-white/65 truncate">
+                    {sleepRemainingSec !== null
+                      ? `${Math.ceil(sleepRemainingSec / 60)} min left`
+                      : 'Off'}
+                  </p>
+                </div>
+              </button>
+
+              {prefs.showListenTogetherButton && onOpenJam && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreSheetOpen(false);
+                    onClose();
+                    onOpenJam();
+                  }}
+                  className="p-3 rounded-2xl border border-white/10 bg-white/[0.05] hover:bg-white/[0.1] flex items-center gap-2.5 text-left transition-colors"
+                >
+                  <Radio className="w-4 h-4 shrink-0 text-white/80" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-display font-bold truncate">Listen Together</p>
+                    <p className="text-[11px] text-white/60 truncate">Start a Jam</p>
+                  </div>
+                </button>
+              )}
+
+              {onStartRadio && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreSheetOpen(false);
+                    onStartRadio();
+                  }}
+                  className="p-3 rounded-2xl border border-white/10 bg-white/[0.05] hover:bg-white/[0.1] flex items-center gap-2.5 text-left transition-colors"
+                >
+                  <Radio className="w-4 h-4 shrink-0 apu-accent-text" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-display font-bold truncate">Start Song Radio</p>
+                    <p className="text-[11px] text-white/60 truncate">25+ similar songs</p>
+                  </div>
+                </button>
+              )}
+
+              {onOpenPitchLab && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreSheetOpen(false);
+                    onOpenPitchLab();
+                  }}
+                  className="p-3 rounded-2xl border border-white/10 bg-white/[0.05] hover:bg-white/[0.1] flex items-center gap-2.5 text-left transition-colors"
+                >
+                  <Wand2 className="w-4 h-4 shrink-0 text-white/80" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-display font-bold truncate">Pitch &amp; 8D Lab</p>
+                    <p className="text-[11px] text-white/60 truncate">Slowed · 8D · Hall</p>
+                  </div>
+                </button>
+              )}
+
+              {onChangeSpatialMode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const order: SpatialAudioMode[] = ['off', '8d', 'concert', 'arena'];
+                    const next = order[(order.indexOf(spatialMode) + 1) % order.length];
+                    onChangeSpatialMode(next);
+                  }}
+                  className={`p-3 rounded-2xl border flex items-center gap-2.5 text-left transition-colors ${
+                    spatialMode !== 'off'
+                      ? 'apu-accent-ring apu-accent-soft'
+                      : 'border-white/10 bg-white/[0.05] hover:bg-white/[0.1] text-white'
+                  }`}
+                >
+                  <Orbit className="w-4 h-4 shrink-0" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-display font-bold text-white truncate">Spatial 8D / Hall</p>
+                    <p className="text-[11px] text-white/65 truncate">
+                      {spatialMode === 'off'
+                        ? 'Studio Stereo'
+                        : spatialMode === '8d'
+                        ? '8D Spatial Orbit'
+                        : spatialMode === 'concert'
+                        ? 'Concert Hall'
+                        : 'Live Arena'}
+                    </p>
+                  </div>
+                </button>
+              )}
+
+              {onOpenRecognizer && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreSheetOpen(false);
+                    onOpenRecognizer();
+                  }}
+                  className="p-3 rounded-2xl border border-white/10 bg-white/[0.05] hover:bg-white/[0.1] flex items-center gap-2.5 text-left transition-colors"
+                >
+                  <AudioLines className="w-4 h-4 shrink-0 text-[#fa2d48]" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-display font-bold truncate">Hum / Song ID</p>
+                    <p className="text-[11px] text-white/60 truncate">Identify playing song</p>
+                  </div>
+                </button>
+              )}
+
+              {onOpenMusicAlarm && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreSheetOpen(false);
+                    onOpenMusicAlarm();
+                  }}
+                  className="p-3 rounded-2xl border border-white/10 bg-white/[0.05] hover:bg-white/[0.1] flex items-center gap-2.5 text-left transition-colors"
+                >
+                  <AlarmClock className="w-4 h-4 shrink-0 text-white/80" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-display font-bold truncate">Music Alarm</p>
+                    <p className="text-[11px] text-white/60 truncate">Wake-up song fade</p>
+                  </div>
+                </button>
+              )}
+
+              {onOpenCarMode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreSheetOpen(false);
+                    onOpenCarMode();
+                  }}
+                  className="p-3 rounded-2xl border border-white/10 bg-white/[0.05] hover:bg-white/[0.1] flex items-center gap-2.5 text-left transition-colors"
+                >
+                  <Car className="w-4 h-4 shrink-0 text-white/80" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-display font-bold truncate">Car Mode</p>
+                    <p className="text-[11px] text-white/60 truncate">Large drive controls</p>
+                  </div>
+                </button>
+              )}
+
+              {onOpenRingtoneMaker && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreSheetOpen(false);
+                    onClose();
+                    onOpenRingtoneMaker();
+                  }}
+                  className="p-3 rounded-2xl border border-white/10 bg-white/[0.05] hover:bg-white/[0.1] flex items-center gap-2.5 text-left transition-colors"
+                >
+                  <Scissors className="w-4 h-4 shrink-0 text-white/80" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-display font-bold truncate">Ringtone Maker</p>
+                    <p className="text-[11px] text-white/60 truncate">Cut &amp; set ringtone</p>
+                  </div>
+                </button>
+              )}
+
+              {onOpenLyricsCard && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreSheetOpen(false);
+                    onOpenLyricsCard();
+                  }}
+                  className="p-3 rounded-2xl border border-white/10 bg-white/[0.05] hover:bg-white/[0.1] flex items-center gap-2.5 text-left transition-colors"
+                >
+                  <ImageIcon className="w-4 h-4 shrink-0 text-white/80" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-display font-bold truncate">Lyrics Card</p>
+                    <p className="text-[11px] text-white/60 truncate">Shareable PNG card</p>
+                  </div>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreSheetOpen(false);
+                  onOpenVoice();
+                }}
+                className="p-3 rounded-2xl border border-white/10 bg-white/[0.05] hover:bg-white/[0.1] flex items-center gap-2.5 text-left transition-colors"
+              >
+                <Mic className="w-4 h-4 shrink-0 text-white/80" />
+                <div className="min-w-0">
+                  <p className="text-xs font-display font-bold truncate">Voice Control</p>
+                  <p className="text-[11px] text-white/60 truncate">Hands-free</p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreSheetOpen(false);
+                  onOpenShare();
+                }}
+                className="p-3 rounded-2xl border border-white/10 bg-white/[0.05] hover:bg-white/[0.1] flex items-center gap-2.5 text-left transition-colors col-span-2"
+              >
+                <Share2 className="w-4 h-4 shrink-0 text-white/80" />
+                <div className="min-w-0">
+                  <p className="text-xs font-display font-bold truncate">Share Track</p>
+                  <p className="text-[11px] text-white/60 truncate">Copy link or share card</p>
+                </div>
+              </button>
             </div>
           </div>
         </div>

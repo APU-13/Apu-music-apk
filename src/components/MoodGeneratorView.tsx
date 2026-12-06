@@ -134,8 +134,18 @@ export const MoodGeneratorView: React.FC<MoodGeneratorViewProps> = ({
       </form>
 
       {error && (
-        <div className="rounded-2xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-700 dark:text-red-300">
-          {error}
+        <div className="rounded-2xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-700 dark:text-red-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3 overflow-hidden">
+          <p className="break-words min-w-0 leading-relaxed">{error}</p>
+          {prompt.trim() && (
+            <button
+              type="button"
+              onClick={() => void handleGenerate(prompt)}
+              disabled={loading}
+              className="min-h-[36px] px-3.5 rounded-xl bg-red-500/20 hover:bg-red-500/30 text-red-700 dark:text-red-200 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors"
+            >
+              Retry
+            </button>
+          )}
         </div>
       )}
 

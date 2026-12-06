@@ -27,9 +27,11 @@ public final class ApuHttpClient {
             synchronized (ApuHttpClient.class) {
                 if (instance == null) {
                     instance = new OkHttpClient.Builder()
-                        .connectTimeout(15, TimeUnit.SECONDS)
-                        .readTimeout(25, TimeUnit.SECONDS)
-                        .writeTimeout(15, TimeUnit.SECONDS)
+                        .connectTimeout(20, TimeUnit.SECONDS)
+                        .readTimeout(35, TimeUnit.SECONDS)
+                        .writeTimeout(20, TimeUnit.SECONDS)
+                        .pingInterval(20, TimeUnit.SECONDS)
+                        .retryOnConnectionFailure(true)
                         .followRedirects(true)
                         .followSslRedirects(true)
                         .build();

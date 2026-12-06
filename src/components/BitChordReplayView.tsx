@@ -4,6 +4,7 @@ import {
   Check,
   Clock,
   Disc3,
+  Download,
   Pause,
   Play,
   Plus,
@@ -94,9 +95,90 @@ export const BitChordReplayView: React.FC<BitChordReplayViewProps> = ({
     onCopySummary(summary);
   };
 
+  const handleDownloadWrappedPoster = () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1080;
+    canvas.height = 1920;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const grad = ctx.createLinearGradient(0, 0, 1080, 1920);
+    grad.addColorStop(0, '#4c0f24');
+    grad.addColorStop(0.45, '#121216');
+    grad.addColorStop(1, '#050507');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 1080, 1920);
+
+    ctx.fillStyle = '#fa2d48';
+    ctx.font = '700 36px system-ui, sans-serif';
+    ctx.fillText(`APU MUSIC WRAPPED · ${year}`, 96, 180);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '800 84px system-ui, sans-serif';
+    ctx.fillText('Your Sound', 96, 300);
+    ctx.fillText('In Review.', 96, 396);
+
+    // Big stat cards
+    const statItems = [
+      { label: 'MINUTES LISTENED', val: String(stats.totalMinutes) },
+      { label: 'TOTAL PLAYS', val: String(stats.totalPlays) },
+      { label: 'UNIQUE ARTISTS', val: String(stats.uniqueArtists) },
+    ];
+    statItems.forEach((item, i) => {
+      const y = 510 + i * 190;
+      ctx.fillStyle = 'rgba(255,255,255,0.07)';
+      ctx.beginPath();
+      ctx.roundRect(96, y, 888, 156, 36);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.6)';
+      ctx.font = '700 24px system-ui, sans-serif';
+      ctx.fillText(item.label, 144, y + 58);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '800 62px system-ui, sans-serif';
+      ctx.fillText(item.val, 144, y + 128);
+    });
+
+    // Top Artist & Song
+    const topArtist = stats.topArtists[0]?.name || '—';
+    const topSong = stats.topSongs[0]?.entry.title || '—';
+    ctx.fillStyle = 'rgba(250,45,72,0.18)';
+    ctx.beginPath();
+    ctx.roundRect(96, 1130, 888, 420, 40);
+    ctx.fill();
+
+    ctx.fillStyle = '#ff6b81';
+    ctx.font = '700 26px system-ui, sans-serif';
+    ctx.fillText('#1 TOP ARTIST', 144, 1210);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '800 54px system-ui, sans-serif';
+    ctx.fillText(topArtist.slice(0, 24), 144, 1285);
+
+    ctx.fillStyle = '#ff6b81';
+    ctx.font = '700 26px system-ui, sans-serif';
+    ctx.fillText('#1 TOP SONG', 144, 1390);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '800 48px system-ui, sans-serif';
+    ctx.fillText(topSong.slice(0, 26), 144, 1465);
+
+    ctx.fillStyle = 'rgba(255,255,255,0.55)';
+    ctx.font = '600 28px system-ui, sans-serif';
+    ctx.fillText('APU Music 1.9 · Made with love from APU', 96, 1810);
+
+    canvas.toBlob((blob) => {
+      if (!blob) return;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `APU_Music_Wrapped_${year}.png`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      onCopySummary(`Saved APU Music Wrapped ${year} Story Card PNG!`);
+    }, 'image/png');
+  };
+
   return (
     <div className="space-y-8">
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <button
           type="button"
           onClick={onBack}
@@ -107,14 +189,24 @@ export const BitChordReplayView: React.FC<BitChordReplayViewProps> = ({
         </button>
 
         {stats.totalPlays > 0 && (
-          <button
-            type="button"
-            onClick={handleShare}
-            className="min-h-[40px] px-4 rounded-xl bg-[#fa2d48] text-white text-xs font-semibold inline-flex items-center gap-2 hover:bg-[#e11d38] transition-colors whitespace-nowrap"
-          >
-            <Share2 className="w-3.5 h-3.5" />
-            Share My Replay
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleDownloadWrappedPoster}
+              className="min-h-[40px] px-3.5 rounded-xl bg-zinc-200/85 dark:bg-white/10 hover:bg-zinc-300 dark:hover:bg-white/15 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Wrapped Story PNG
+            </button>
+            <button
+              type="button"
+              onClick={handleShare}
+              className="min-h-[40px] px-4 rounded-xl bg-[#fa2d48] text-white text-xs font-semibold inline-flex items-center gap-2 hover:bg-[#e11d38] transition-colors whitespace-nowrap"
+            >
+              <Share2 className="w-3.5 h-3.5" />
+              Share Summary
+            </button>
+          </div>
         )}
       </div>
 

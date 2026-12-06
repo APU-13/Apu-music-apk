@@ -18,6 +18,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.Log;
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
@@ -32,10 +33,12 @@ import androidx.media3.common.Player;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.okhttp.OkHttpDataSource;
+import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.session.MediaSession;
 import androidx.media3.session.MediaSessionService;
+import androidx.media3.session.MediaStyleNotificationHelper;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -49,16 +52,23 @@ import okhttp3.Response;
 
 /**
  * Full-fledged AndroidX Media3 (ExoPlayer) Foreground Playback Service for APU Music.
- * Powers uninterrupted background & screen-off playback (with explicit Foreground Media Notification,
- * CPU Partial WakeLock, Wi-Fi Lock, and Native Queue auto-advance even when Android freezes WebView JS!),
- * Android Media Notification + Bluetooth controls, NewPipeExtractor YouTube audio playback,
- * Offline file playback, Local MediaStore playback, Skip Silence, and Android Hardware Equalizer.
+ * Powers rock-solid screen-off & app-closed background playback, proactive next-track stream
+ * pre-resolution (zero 3-minute screen-off drops), native AutoMix smooth equal-power transitions,
+ * Notification Center & Lock Screen MediaStyle mini player, CPU Partial WakeLock, Wi-Fi Lock,
+ * NewPipeExtractor, Offline files, Local MediaStore playback, Skip Silence, and Hardware EQ.
  */
 @UnstableApi
 public class ApuPlaybackService extends MediaSessionService {
     private static final String TAG = "ApuPlaybackService";
     private static final String CHANNEL_ID = "apu_music_playback_channel";
     private static final int FOREGROUND_NOTIF_ID = 4201;
+    private static final long AUTOMIX_FADE_IN_MS = 2200L;
+    private static final int MAX_STREAM_RETRIES = 3;
+
+    public static final String ACTION_PREV = "com.apumusic.app.ACTION_PREV";
+    public static final String ACTION_TOGGLE_PLAY = "com.apumusic.app.ACTION_TOGGLE_PLAY";
+    public static final String ACTION_NEXT = "com.apumusic.app.ACTION_NEXT";
+    public static final String ACTION_RESUME_BT = "com.apumusic.app.ACTION_RESUME_BT";
 
     public static class QueueEntry {
         public final String id;
@@ -92,13 +102,32 @@ public class ApuPlaybackService extends MediaSessionService {
     }
 
     public interface PlaybackEventListener {
-        void onPlaybackUpdate(boolean isPlaying, boolean isBuffering, double positionSec, double durationSec, String trackId);
+        void onPlaybackUpdate(
+            boolean isPlaying,
+            boolean isBuffering,
+            double positionSec,
+            double durationSec,
+            String trackId,
+            boolean autoMixActive,
+            String autoMixPhase,
+            String autoMixNextTitle
+        );
         void onTrackChanged(String trackId);
         void onTrackEnded(String trackId);
         void onNextRequested();
         void onPrevRequested();
         void onPlaybackError(String trackId, String message);
     }
+
+    // Static queue mirror so syncQueue() called BEFORE service creation is NEVER dropped!
+    private static final Object STATIC_QUEUE_LOCK = new Object();
+    private static final List<QueueEntry> staticQueue = new ArrayList<>();
+    private static volatile String staticRepeatMode = "all";
+    private static volatile boolean staticShuffleEnabled = false;
+    private static volatile boolean staticStopAtTrackEnd = false;
+    private static volatile String staticQuality = "lossless";
+    private static volatile boolean staticAutomixEnabled = true;
+    private static volatile int staticAutomixSec = 6;
 
     private static volatile ApuPlaybackService activeInstance;
     private static volatile PlaybackEventListener listener;
@@ -127,24 +156,31 @@ public class ApuPlaybackService extends MediaSessionService {
     private volatile String currentArtist = "Ready to play";
     private volatile String currentQuality = "lossless";
     private volatile Bitmap currentArtBitmap = null;
-    private volatile boolean retriedOnceForTrack = false;
+    private volatile int retryCountForTrack = 0;
     private volatile int loadGeneration = 0;
     private volatile boolean isInForeground = false;
+    private volatile boolean isTransitioningTrack = false;
+    private volatile float userVolume = 1.0f;
 
-    // Native mirror of playback queue so screen-off track transitions NEVER stop when WebView JS sleeps!
-    private final Object queueLock = new Object();
-    private final List<QueueEntry> nativeQueue = new ArrayList<>();
-    private volatile String repeatMode = "all";
-    private volatile boolean shuffleEnabled = false;
-    private volatile boolean stopAtTrackEnd = false;
+    // Proactive next-track pre-resolution & native AutoMix state
+    private volatile String preloadedForTrackId = "";
+    private volatile String automixTriggeredForTrackId = "";
+    private volatile boolean automixPendingFadeIn = false;
+    private volatile long automixFadeInStartMs = 0L;
+    private volatile boolean automixActive = false;
+    private volatile String automixPhase = "";
+    private volatile String automixNextTitle = "";
+    private volatile QueueEntry plannedNextEntry = null;
 
     private final Runnable progressTicker = new Runnable() {
         @Override
         public void run() {
+            boolean fastTick = false;
             if (exoPlayer != null) {
+                fastTick = tickAutoMixAndPreload();
                 emitState();
             }
-            mainHandler.postDelayed(this, 600);
+            mainHandler.postDelayed(this, fastTick ? 220 : 550);
         }
     };
 
@@ -156,10 +192,55 @@ public class ApuPlaybackService extends MediaSessionService {
         return activeInstance;
     }
 
+    /**
+     * Always stores the queue statically so calls before service start are never lost.
+     */
+    public static void syncQueueStatic(
+        List<QueueEntry> entries,
+        String newRepeatMode,
+        boolean newShuffle,
+        boolean newStopAtTrackEnd,
+        String quality,
+        boolean automixEnabled,
+        int automixSec
+    ) {
+        synchronized (STATIC_QUEUE_LOCK) {
+            staticQueue.clear();
+            if (entries != null) {
+                staticQueue.addAll(entries);
+            }
+        }
+        if (newRepeatMode != null && !newRepeatMode.isEmpty()) {
+            staticRepeatMode = newRepeatMode;
+        }
+        staticShuffleEnabled = newShuffle;
+        staticStopAtTrackEnd = newStopAtTrackEnd;
+        if (quality != null && !quality.isEmpty()) {
+            staticQuality = quality;
+        }
+        staticAutomixEnabled = automixEnabled;
+        staticAutomixSec = Math.max(3, Math.min(12, automixSec > 0 ? automixSec : 6));
+
+        ApuPlaybackService svc = activeInstance;
+        if (svc != null) {
+            svc.onQueueUpdated();
+        }
+    }
+
+    private void onQueueUpdated() {
+        currentQuality = staticQuality;
+        plannedNextEntry = null;
+        preloadedForTrackId = "";
+        if (!staticAutomixEnabled) {
+            resetAutoMixVisualsAndVolume();
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
         activeInstance = this;
+        currentQuality = staticQuality;
 
         ensureNotificationChannel();
         initPowerLocks();
@@ -170,6 +251,17 @@ public class ApuPlaybackService extends MediaSessionService {
             .setDefaultRequestProperties(defaultHeaders);
         DefaultDataSource.Factory dataSourceFactory = new DefaultDataSource.Factory(this, okHttpFactory);
 
+        // Generous audio buffer so Android Doze/mobile radio sleep never starves audio after 3 minutes!
+        DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                35_000,   // minBufferMs
+                120_000,  // maxBufferMs (2 full minutes buffered ahead!)
+                1_200,    // bufferForPlaybackMs
+                2_500     // bufferForPlaybackAfterRebufferMs
+            )
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build();
+
         AudioAttributes audioAttributes = new AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
@@ -177,6 +269,7 @@ public class ApuPlaybackService extends MediaSessionService {
 
         exoPlayer = new ExoPlayer.Builder(this)
             .setMediaSourceFactory(new DefaultMediaSourceFactory(dataSourceFactory))
+            .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
@@ -186,14 +279,35 @@ public class ApuPlaybackService extends MediaSessionService {
             @Override
             public void onIsPlayingChanged(boolean isPlaying) {
                 if (isPlaying) {
+                    isTransitioningTrack = false;
                     acquirePowerLocks();
                     promoteToForeground();
+                    if (automixPendingFadeIn) {
+                        automixPendingFadeIn = false;
+                        automixFadeInStartMs = SystemClock.elapsedRealtime();
+                        automixActive = true;
+                        automixPhase = "in";
+                        automixNextTitle = currentTitle;
+                        exoPlayer.setVolume(Math.max(0.06f, userVolume * 0.12f));
+                    }
                 } else {
-                    if (exoPlayer == null || exoPlayer.getPlaybackState() != Player.STATE_BUFFERING) {
+                    int state = exoPlayer != null ? exoPlayer.getPlaybackState() : Player.STATE_IDLE;
+                    boolean shouldKeepAlive =
+                        isTransitioningTrack
+                        || state == Player.STATE_BUFFERING
+                        || (state == Player.STATE_ENDED && hasAnotherTrackToPlay());
+                    if (!shouldKeepAlive) {
                         releasePowerLocks();
                     }
                     updateForegroundNotificationIfActive();
                 }
+                ApuMusicWidgetProvider.updateAllWidgets(
+                    ApuPlaybackService.this,
+                    currentTitle,
+                    currentArtist,
+                    isPlaying,
+                    currentArtBitmap
+                );
                 emitState();
             }
 
@@ -201,8 +315,19 @@ public class ApuPlaybackService extends MediaSessionService {
             public void onPlaybackStateChanged(int playbackState) {
                 if (playbackState == Player.STATE_BUFFERING) {
                     acquirePowerLocks();
-                } else if (playbackState == Player.STATE_IDLE || playbackState == Player.STATE_ENDED) {
-                    if (exoPlayer == null || !exoPlayer.getPlayWhenReady()) {
+                } else if (playbackState == Player.STATE_READY) {
+                    isTransitioningTrack = false;
+                } else if (playbackState == Player.STATE_ENDED) {
+                    // Hold power locks BEFORE calling handleNativeTrackEnded so CPU/Wi-Fi never sleep!
+                    if (hasAnotherTrackToPlay()) {
+                        isTransitioningTrack = true;
+                        acquirePowerLocks();
+                        promoteToForeground();
+                    } else if (exoPlayer == null || !exoPlayer.getPlayWhenReady()) {
+                        releasePowerLocks();
+                    }
+                } else if (playbackState == Player.STATE_IDLE) {
+                    if (!isTransitioningTrack && (exoPlayer == null || !exoPlayer.getPlayWhenReady())) {
                         releasePowerLocks();
                     }
                 }
@@ -221,14 +346,25 @@ public class ApuPlaybackService extends MediaSessionService {
 
             @Override
             public void onPlayerError(PlaybackException error) {
-                Log.e(TAG, "ExoPlayer error: " + error.getMessage(), error);
-                // Auto-invalidate cached YouTube stream URL once if a signed stream expired (HTTP 403)
-                if (!currentVideoId.isEmpty() && !retriedOnceForTrack) {
-                    retriedOnceForTrack = true;
+                Log.e(TAG, "ExoPlayer error (retry " + retryCountForTrack + "): " + error.getMessage(), error);
+                // Auto-recover from expired signed URLs or screen-off TCP socket resets up to 3 times!
+                if (!currentVideoId.isEmpty() && retryCountForTrack < MAX_STREAM_RETRIES) {
+                    retryCountForTrack++;
+                    isTransitioningTrack = true;
+                    acquirePowerLocks();
+                    promoteToForeground();
                     ApuStreamExtractor.invalidate(currentVideoId);
-                    retryCurrentYouTubeStream();
+                    long backoffMs = retryCountForTrack == 1 ? 450L : (retryCountForTrack == 2 ? 1400L : 2800L);
+                    mainHandler.postDelayed(() -> retryCurrentYouTubeStream(), backoffMs);
                     return;
                 }
+
+                // If a single track still fails while screen is off, advance to next song instead of dying silently!
+                if (hasAnotherTrackToPlay() && advanceNativeQueue(1, false)) {
+                    return;
+                }
+
+                isTransitioningTrack = false;
                 releasePowerLocks();
                 PlaybackEventListener l = listener;
                 if (l != null) {
@@ -271,7 +407,7 @@ public class ApuPlaybackService extends MediaSessionService {
 
             @Override
             public void seekToNext() {
-                if (!advanceNativeQueue(1)) {
+                if (!advanceNativeQueue(1, false)) {
                     PlaybackEventListener l = listener;
                     if (l != null) l.onNextRequested();
                 }
@@ -288,7 +424,7 @@ public class ApuPlaybackService extends MediaSessionService {
                     exoPlayer.seekTo(0);
                     return;
                 }
-                if (!advanceNativeQueue(-1)) {
+                if (!advanceNativeQueue(-1, false)) {
                     PlaybackEventListener l = listener;
                     if (l != null) l.onPrevRequested();
                 }
@@ -300,8 +436,167 @@ public class ApuPlaybackService extends MediaSessionService {
             }
         };
 
-        mediaSession = new MediaSession.Builder(this, sessionPlayer).build();
+        Intent openIntent = new Intent(this, MainActivity.class);
+        openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            piFlags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        PendingIntent sessionActivityIntent = PendingIntent.getActivity(this, 10, openIntent, piFlags);
+
+        mediaSession = new MediaSession.Builder(this, sessionPlayer)
+            .setSessionActivity(sessionActivityIntent)
+            .build();
         mainHandler.post(progressTicker);
+    }
+
+    private boolean hasAnotherTrackToPlay() {
+        if (staticStopAtTrackEnd) return false;
+        if ("one".equals(staticRepeatMode)) return true;
+        synchronized (STATIC_QUEUE_LOCK) {
+            if (staticQueue.isEmpty()) return false;
+            if ("all".equals(staticRepeatMode) || staticShuffleEnabled) return true;
+            for (int i = 0; i < staticQueue.size(); i++) {
+                if (staticQueue.get(i).id.equals(currentTrackId)) {
+                    return i + 1 < staticQueue.size();
+                }
+            }
+            return true;
+        }
+    }
+
+    private QueueEntry peekNextNativeEntry() {
+        if (staticStopAtTrackEnd || "one".equals(staticRepeatMode)) return null;
+        if (plannedNextEntry != null && !plannedNextEntry.id.equals(currentTrackId)) {
+            return plannedNextEntry;
+        }
+        synchronized (STATIC_QUEUE_LOCK) {
+            int size = staticQueue.size();
+            if (size == 0) return null;
+
+            int currentIdx = -1;
+            for (int i = 0; i < size; i++) {
+                if (staticQueue.get(i).id.equals(currentTrackId)) {
+                    currentIdx = i;
+                    break;
+                }
+            }
+
+            if (staticShuffleEnabled && size > 1) {
+                int pick = currentIdx;
+                for (int tries = 0; tries < 6 && pick == currentIdx; tries++) {
+                    pick = random.nextInt(size);
+                }
+                plannedNextEntry = staticQueue.get(pick);
+                return plannedNextEntry;
+            }
+
+            int nextIdx = currentIdx + 1;
+            if (nextIdx >= size) {
+                if ("all".equals(staticRepeatMode)) {
+                    nextIdx = 0;
+                } else {
+                    return null;
+                }
+            }
+            plannedNextEntry = staticQueue.get(nextIdx);
+            return plannedNextEntry;
+        }
+    }
+
+    /**
+     * Runs on the main thread from progressTicker:
+     * 1) Proactively pre-resolves the next song's YouTube stream URL ~25s before current track ends
+     *    so screen-off transitions happen in 0ms without Doze network delays!
+     * 2) Performs smooth equal-power AutoMix fade-out & fade-in when AutoMix is enabled.
+     * Returns true when actively animating AutoMix so ticker switches to fast 220ms cadence.
+     */
+    private boolean tickAutoMixAndPreload() {
+        if (exoPlayer == null) return false;
+
+        // 1. Handle AutoMix smooth equal-power Fade-In on incoming song
+        if (automixFadeInStartMs > 0L) {
+            long elapsed = SystemClock.elapsedRealtime() - automixFadeInStartMs;
+            if (elapsed < AUTOMIX_FADE_IN_MS && exoPlayer.isPlaying()) {
+                double frac = Math.max(0.0, Math.min(1.0, elapsed / (double) AUTOMIX_FADE_IN_MS));
+                float gain = (float) Math.sin(frac * Math.PI * 0.5);
+                exoPlayer.setVolume(Math.max(0.06f, userVolume * gain));
+                automixActive = true;
+                automixPhase = "in";
+                automixNextTitle = currentTitle;
+                return true;
+            } else {
+                automixFadeInStartMs = 0L;
+                exoPlayer.setVolume(userVolume);
+                automixActive = false;
+                automixPhase = "";
+                automixNextTitle = "";
+            }
+        }
+
+        if (!exoPlayer.isPlaying() || currentTrackId.isEmpty()) {
+            return false;
+        }
+
+        long rawDur = exoPlayer.getDuration();
+        if (rawDur == C.TIME_UNSET || rawDur < 16_000L) {
+            return false;
+        }
+        long pos = Math.max(0L, exoPlayer.getCurrentPosition());
+        long remainingMs = rawDur - pos;
+
+        // 2. Proactively pre-resolve next YouTube audio stream 25 seconds before song ends!
+        if (remainingMs <= 25_000L && remainingMs > 2_000L && !currentTrackId.equals(preloadedForTrackId)) {
+            QueueEntry upcoming = peekNextNativeEntry();
+            if (upcoming != null && !upcoming.videoId.isEmpty()) {
+                preloadedForTrackId = currentTrackId;
+                final String nextVid = upcoming.videoId;
+                final String q = currentQuality;
+                ioExecutor.execute(() -> {
+                    try {
+                        ApuStreamExtractor.resolveAudioStream(ApuPlaybackService.this, nextVid, q);
+                        Log.d(TAG, "Pre-resolved upcoming stream for instant screen-off transition: " + nextVid);
+                    } catch (Exception ignored) {}
+                });
+            }
+        }
+
+        // 3. Smooth AutoMix equal-power Fade-Out + early gapless switch
+        if (staticAutomixEnabled && !staticStopAtTrackEnd && !"one".equals(staticRepeatMode)) {
+            long windowMs = staticAutomixSec * 1000L;
+            QueueEntry upcoming = peekNextNativeEntry();
+            if (upcoming != null && remainingMs > 0L && remainingMs <= windowMs) {
+                double frac = Math.max(0.0, Math.min(1.0, remainingMs / (double) windowMs));
+                float gain = (float) Math.max(0.08, Math.cos((1.0 - frac) * Math.PI * 0.46));
+                exoPlayer.setVolume(userVolume * gain);
+                automixActive = true;
+                automixPhase = "out";
+                automixNextTitle = upcoming.title;
+
+                // Switch cleanly right before dead-air outro (~950ms left)
+                if (remainingMs <= 950L && !currentTrackId.equals(automixTriggeredForTrackId)) {
+                    automixTriggeredForTrackId = currentTrackId;
+                    advanceNativeQueue(1, true);
+                }
+                return true;
+            }
+        }
+
+        if (automixActive && "out".equals(automixPhase)) {
+            resetAutoMixVisualsAndVolume();
+        }
+        return false;
+    }
+
+    private void resetAutoMixVisualsAndVolume() {
+        automixFadeInStartMs = 0L;
+        automixPendingFadeIn = false;
+        automixActive = false;
+        automixPhase = "";
+        automixNextTitle = "";
+        if (exoPlayer != null) {
+            exoPlayer.setVolume(userVolume);
+        }
     }
 
     private void ensureNotificationChannel() {
@@ -347,8 +642,8 @@ public class ApuPlaybackService extends MediaSessionService {
 
     private void acquirePowerLocks() {
         try {
-            if (wakeLock != null && !wakeLock.isHeld()) {
-                // Max 6-hour safety timeout, re-acquired cleanly on every track transition
+            if (wakeLock != null) {
+                // Re-acquire fresh 6-hour safety lease on every song start/transition
                 wakeLock.acquire(6 * 60 * 60 * 1000L);
             }
         } catch (Exception ignored) {}
@@ -372,6 +667,19 @@ public class ApuPlaybackService extends MediaSessionService {
         } catch (Exception ignored) {}
     }
 
+    private PendingIntent buildServiceActionIntent(String action, int requestCode) {
+        Intent intent = new Intent(this, ApuPlaybackService.class);
+        intent.setAction(action);
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            piFlags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return PendingIntent.getForegroundService(this, requestCode, intent, piFlags);
+        }
+        return PendingIntent.getService(this, requestCode, intent, piFlags);
+    }
+
     private Notification buildForegroundNotification() {
         Intent openIntent = new Intent(this, MainActivity.class);
         openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
@@ -381,7 +689,11 @@ public class ApuPlaybackService extends MediaSessionService {
         }
         PendingIntent contentIntent = PendingIntent.getActivity(this, 0, openIntent, piFlags);
 
-        boolean playing = exoPlayer != null && (exoPlayer.isPlaying() || exoPlayer.getPlayWhenReady());
+        boolean playing = isTransitioningTrack
+            || (exoPlayer != null && (exoPlayer.isPlaying() || exoPlayer.getPlayWhenReady()));
+        int playPauseIcon = playing ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play;
+        String playPauseLabel = playing ? "Pause" : "Play";
+
         NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(currentTitle)
             .setContentText(currentArtist)
@@ -390,9 +702,32 @@ public class ApuPlaybackService extends MediaSessionService {
             .setOngoing(playing)
             .setOnlyAlertOnce(true)
             .setSilent(true)
+            .setShowWhen(false)
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setPriority(NotificationCompat.PRIORITY_LOW);
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .addAction(
+                android.R.drawable.ic_media_previous,
+                "Previous",
+                buildServiceActionIntent(ACTION_PREV, 101)
+            )
+            .addAction(
+                playPauseIcon,
+                playPauseLabel,
+                buildServiceActionIntent(ACTION_TOGGLE_PLAY, 102)
+            )
+            .addAction(
+                android.R.drawable.ic_media_next,
+                "Next",
+                buildServiceActionIntent(ACTION_NEXT, 103)
+            );
+
+        if (mediaSession != null) {
+            builder.setStyle(
+                new MediaStyleNotificationHelper.MediaStyle(mediaSession)
+                    .setShowActionsInCompactView(0, 1, 2)
+            );
+        }
 
         if (currentArtBitmap != null) {
             builder.setLargeIcon(currentArtBitmap);
@@ -424,6 +759,15 @@ public class ApuPlaybackService extends MediaSessionService {
         } catch (Exception ignored) {}
     }
 
+    @Override
+    public void onUpdateNotification(MediaSession session, boolean startInForegroundRequired) {
+        if (startInForegroundRequired || isTransitioningTrack || (exoPlayer != null && (exoPlayer.isPlaying() || exoPlayer.getPlayWhenReady()))) {
+            promoteToForeground();
+        } else {
+            updateForegroundNotificationIfActive();
+        }
+    }
+
     @Nullable
     @Override
     public MediaSession onGetSession(MediaSession.ControllerInfo controllerInfo) {
@@ -433,46 +777,56 @@ public class ApuPlaybackService extends MediaSessionService {
     @Override
     public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
         super.onStartCommand(intent, flags, startId);
-        // Immediately satisfy startForegroundService() contract so Android never kills the service after 5s or 5m!
         promoteToForeground();
+
+        if (intent != null && intent.getAction() != null) {
+            String action = intent.getAction();
+            if (ACTION_RESUME_BT.equals(action)) {
+                if (exoPlayer != null && !exoPlayer.isPlaying() && !currentTrackId.isEmpty()) {
+                    resume();
+                }
+            } else if (ACTION_TOGGLE_PLAY.equals(action)) {
+                if (exoPlayer != null) {
+                    if (exoPlayer.isPlaying()) {
+                        pause();
+                    } else {
+                        resume();
+                    }
+                }
+            } else if (ACTION_NEXT.equals(action)) {
+                if (!advanceNativeQueue(1, false)) {
+                    PlaybackEventListener l = listener;
+                    if (l != null) l.onNextRequested();
+                }
+            } else if (ACTION_PREV.equals(action)) {
+                if (exoPlayer != null && exoPlayer.getCurrentPosition() > 3500) {
+                    seekTo(0);
+                } else if (!advanceNativeQueue(-1, false)) {
+                    PlaybackEventListener l = listener;
+                    if (l != null) l.onPrevRequested();
+                }
+            }
+        }
         return START_STICKY;
     }
 
     @Override
     public void onTaskRemoved(@Nullable Intent rootIntent) {
-        // Keep playing uninterrupted if user turns off screen or clears recents while music is playing!
-        if (exoPlayer == null || (!exoPlayer.isPlaying() && !exoPlayer.getPlayWhenReady())) {
-            releasePowerLocks();
-            stopSelf();
+        // NEVER kill playback when user swipes app from Recents while music is playing or transitioning!
+        if (isTransitioningTrack || (exoPlayer != null && (exoPlayer.isPlaying() || exoPlayer.getPlayWhenReady()))) {
+            acquirePowerLocks();
+            promoteToForeground();
+            return;
         }
-    }
-
-    public void syncQueue(
-        List<QueueEntry> entries,
-        String newRepeatMode,
-        boolean newShuffle,
-        boolean newStopAtTrackEnd,
-        String quality
-    ) {
-        synchronized (queueLock) {
-            nativeQueue.clear();
-            if (entries != null) {
-                nativeQueue.addAll(entries);
-            }
-        }
-        if (newRepeatMode != null && !newRepeatMode.isEmpty()) {
-            repeatMode = newRepeatMode;
-        }
-        shuffleEnabled = newShuffle;
-        stopAtTrackEnd = newStopAtTrackEnd;
-        if (quality != null && !quality.isEmpty()) {
-            currentQuality = quality;
-        }
+        releasePowerLocks();
+        stopSelf();
     }
 
     private void handleNativeTrackEnded() {
-        if (stopAtTrackEnd) {
-            stopAtTrackEnd = false;
+        if (staticStopAtTrackEnd) {
+            staticStopAtTrackEnd = false;
+            isTransitioningTrack = false;
+            resetAutoMixVisualsAndVolume();
             releasePowerLocks();
             PlaybackEventListener l = listener;
             if (l != null && !currentTrackId.isEmpty()) {
@@ -481,69 +835,87 @@ public class ApuPlaybackService extends MediaSessionService {
             return;
         }
 
-        if ("one".equals(repeatMode) && exoPlayer != null) {
+        if ("one".equals(staticRepeatMode) && exoPlayer != null) {
+            isTransitioningTrack = true;
             acquirePowerLocks();
             exoPlayer.seekTo(0);
             exoPlayer.play();
             return;
         }
 
-        // Advance natively in Java so screen-off playback NEVER stops when WebView JS is frozen!
-        if (advanceNativeQueue(1)) {
+        // Advance natively in Java so screen-off playback NEVER stops when WebView JS sleeps!
+        if (advanceNativeQueue(1, false)) {
             return;
         }
 
-        // Fallback to JS handler if native queue is empty
+        isTransitioningTrack = false;
+        resetAutoMixVisualsAndVolume();
         PlaybackEventListener l = listener;
         if (l != null && !currentTrackId.isEmpty()) {
             l.onTrackEnded(currentTrackId);
         }
     }
 
-    private boolean advanceNativeQueue(int delta) {
+    private boolean advanceNativeQueue(int delta, boolean viaAutoMix) {
         QueueEntry nextEntry = null;
-        synchronized (queueLock) {
-            int size = nativeQueue.size();
-            if (size == 0) return false;
+        if (delta > 0 && plannedNextEntry != null && !plannedNextEntry.id.equals(currentTrackId)) {
+            nextEntry = plannedNextEntry;
+        } else {
+            synchronized (STATIC_QUEUE_LOCK) {
+                int size = staticQueue.size();
+                if (size == 0) return false;
 
-            int currentIdx = -1;
-            for (int i = 0; i < size; i++) {
-                if (nativeQueue.get(i).id.equals(currentTrackId)) {
-                    currentIdx = i;
-                    break;
-                }
-            }
-
-            if (delta > 0 && shuffleEnabled && size > 1) {
-                int pick = currentIdx;
-                for (int tries = 0; tries < 6 && pick == currentIdx; tries++) {
-                    pick = random.nextInt(size);
-                }
-                nextEntry = nativeQueue.get(pick);
-            } else if (delta > 0) {
-                int nextIdx = currentIdx + 1;
-                if (nextIdx >= size) {
-                    if ("all".equals(repeatMode)) {
-                        nextIdx = 0;
-                    } else {
-                        return false;
+                int currentIdx = -1;
+                for (int i = 0; i < size; i++) {
+                    if (staticQueue.get(i).id.equals(currentTrackId)) {
+                        currentIdx = i;
+                        break;
                     }
                 }
-                nextEntry = nativeQueue.get(nextIdx);
-            } else {
-                int prevIdx = (currentIdx <= 0 ? size - 1 : currentIdx - 1);
-                nextEntry = nativeQueue.get(prevIdx);
+
+                if (delta > 0 && staticShuffleEnabled && size > 1) {
+                    int pick = currentIdx;
+                    for (int tries = 0; tries < 6 && pick == currentIdx; tries++) {
+                        pick = random.nextInt(size);
+                    }
+                    nextEntry = staticQueue.get(pick);
+                } else if (delta > 0) {
+                    int nextIdx = currentIdx + 1;
+                    if (nextIdx >= size) {
+                        if ("all".equals(staticRepeatMode)) {
+                            nextIdx = 0;
+                        } else {
+                            return false;
+                        }
+                    }
+                    nextEntry = staticQueue.get(nextIdx);
+                } else {
+                    int prevIdx = (currentIdx <= 0 ? size - 1 : currentIdx - 1);
+                    nextEntry = staticQueue.get(prevIdx);
+                }
             }
         }
 
         if (nextEntry == null) return false;
 
+        plannedNextEntry = null;
+        isTransitioningTrack = true;
+        automixPendingFadeIn = viaAutoMix;
+        if (viaAutoMix) {
+            automixActive = true;
+            automixPhase = "in";
+            automixNextTitle = nextEntry.title;
+        } else {
+            resetAutoMixVisualsAndVolume();
+        }
+
+        acquirePowerLocks();
         final QueueEntry target = nextEntry;
         PlaybackEventListener l = listener;
         if (l != null) {
             l.onTrackChanged(target.id);
         }
-        playTrack(
+        playTrackInternal(
             target.id,
             target.videoId,
             target.audioUrl,
@@ -554,7 +926,8 @@ public class ApuPlaybackService extends MediaSessionService {
             target.coverUrl,
             0L,
             true,
-            currentQuality
+            currentQuality,
+            viaAutoMix
         );
         return true;
     }
@@ -572,13 +945,51 @@ public class ApuPlaybackService extends MediaSessionService {
         boolean autoPlay,
         String quality
     ) {
+        playTrackInternal(
+            trackId,
+            videoId,
+            directUrl,
+            localUri,
+            title,
+            artist,
+            album,
+            coverUrl,
+            startPositionMs,
+            autoPlay,
+            quality,
+            false
+        );
+    }
+
+    private void playTrackInternal(
+        String trackId,
+        String videoId,
+        String directUrl,
+        String localUri,
+        String title,
+        String artist,
+        String album,
+        String coverUrl,
+        long startPositionMs,
+        boolean autoPlay,
+        String quality,
+        boolean preserveAutoMixFadeIn
+    ) {
         final int gen = ++loadGeneration;
+        isTransitioningTrack = true;
         currentTrackId = trackId == null ? "" : trackId;
         currentVideoId = videoId == null ? "" : videoId;
         currentTitle = (title != null && !title.isEmpty()) ? title : "APU Music";
         currentArtist = (artist != null && !artist.isEmpty()) ? artist : "Unknown Artist";
-        currentQuality = (quality == null || quality.isEmpty()) ? "lossless" : quality;
-        retriedOnceForTrack = false;
+        currentQuality = (quality == null || quality.isEmpty()) ? staticQuality : quality;
+        retryCountForTrack = 0;
+        preloadedForTrackId = "";
+        automixTriggeredForTrackId = "";
+        plannedNextEntry = null;
+
+        if (!preserveAutoMixFadeIn) {
+            mainHandler.post(this::resetAutoMixVisualsAndVolume);
+        }
 
         acquirePowerLocks();
         mainHandler.post(this::promoteToForeground);
@@ -603,7 +1014,7 @@ public class ApuPlaybackService extends MediaSessionService {
                     playableUri = Uri.parse(directUrl);
                 }
 
-                // 4. YouTube / YouTube Music videoId -> Native NewPipeExtractor resolution
+                // 4. YouTube / YouTube Music videoId -> Native NewPipeExtractor resolution (uses pre-resolved cache!)
                 if (playableUri == null && !currentVideoId.isEmpty()) {
                     ApuStreamExtractor.StreamResult res = ApuStreamExtractor.resolveAudioStream(
                         this,
@@ -649,6 +1060,12 @@ public class ApuPlaybackService extends MediaSessionService {
                         .setMediaMetadata(metaBuilder.build())
                         .build();
 
+                    if (automixPendingFadeIn) {
+                        exoPlayer.setVolume(Math.max(0.06f, userVolume * 0.12f));
+                    } else {
+                        exoPlayer.setVolume(userVolume);
+                    }
+
                     exoPlayer.setMediaItem(item);
                     if (startPositionMs > 0) {
                         exoPlayer.seekTo(startPositionMs);
@@ -656,11 +1073,23 @@ public class ApuPlaybackService extends MediaSessionService {
                     exoPlayer.prepare();
                     exoPlayer.setPlayWhenReady(autoPlay);
                     promoteToForeground();
+                    ApuMusicWidgetProvider.updateAllWidgets(
+                        ApuPlaybackService.this,
+                        currentTitle,
+                        currentArtist,
+                        autoPlay,
+                        currentArtBitmap
+                    );
                     emitState();
                 });
             } catch (Exception e) {
                 Log.e(TAG, "Failed to resolve & play track: " + e.getMessage(), e);
                 if (gen != loadGeneration) return;
+                // Auto-advance if this track failed while screen is off instead of stopping!
+                if (hasAnotherTrackToPlay() && advanceNativeQueue(1, false)) {
+                    return;
+                }
+                isTransitioningTrack = false;
                 PlaybackEventListener l = listener;
                 if (l != null) {
                     l.onPlaybackError(currentTrackId, e.getMessage() != null ? e.getMessage() : "Stream extraction failed");
@@ -673,6 +1102,7 @@ public class ApuPlaybackService extends MediaSessionService {
         final String vid = currentVideoId;
         final String tid = currentTrackId;
         final int gen = loadGeneration;
+        isTransitioningTrack = true;
         acquirePowerLocks();
         ioExecutor.execute(() -> {
             try {
@@ -695,6 +1125,10 @@ public class ApuPlaybackService extends MediaSessionService {
                     promoteToForeground();
                 });
             } catch (Exception e) {
+                if (hasAnotherTrackToPlay() && advanceNativeQueue(1, false)) {
+                    return;
+                }
+                isTransitioningTrack = false;
                 releasePowerLocks();
                 PlaybackEventListener l = listener;
                 if (l != null) l.onPlaybackError(tid, e.getMessage() != null ? e.getMessage() : "Retry failed");
@@ -718,6 +1152,8 @@ public class ApuPlaybackService extends MediaSessionService {
 
     public void pause() {
         mainHandler.post(() -> {
+            isTransitioningTrack = false;
+            resetAutoMixVisualsAndVolume();
             if (exoPlayer != null) {
                 exoPlayer.pause();
                 releasePowerLocks();
@@ -732,6 +1168,7 @@ public class ApuPlaybackService extends MediaSessionService {
             if (exoPlayer != null) {
                 acquirePowerLocks();
                 promoteToForeground();
+                exoPlayer.setVolume(userVolume);
                 exoPlayer.play();
                 emitState();
             }
@@ -740,6 +1177,8 @@ public class ApuPlaybackService extends MediaSessionService {
 
     public void stopPlayback() {
         mainHandler.post(() -> {
+            isTransitioningTrack = false;
+            resetAutoMixVisualsAndVolume();
             if (exoPlayer != null) {
                 exoPlayer.stop();
                 currentTrackId = "";
@@ -752,6 +1191,7 @@ public class ApuPlaybackService extends MediaSessionService {
 
     public void seekTo(long positionMs) {
         mainHandler.post(() -> {
+            resetAutoMixVisualsAndVolume();
             if (exoPlayer != null) {
                 exoPlayer.seekTo(Math.max(0, positionMs));
                 emitState();
@@ -760,9 +1200,10 @@ public class ApuPlaybackService extends MediaSessionService {
     }
 
     public void setVolume(float vol) {
+        userVolume = Math.max(0f, Math.min(1f, vol));
         mainHandler.post(() -> {
-            if (exoPlayer != null) {
-                exoPlayer.setVolume(Math.max(0f, Math.min(1f, vol)));
+            if (exoPlayer != null && !automixActive) {
+                exoPlayer.setVolume(userVolume);
             }
         });
     }
@@ -859,6 +1300,26 @@ public class ApuPlaybackService extends MediaSessionService {
         return currentTrackId;
     }
 
+    public String getCurrentTitle() {
+        return currentTitle;
+    }
+
+    public String getCurrentArtist() {
+        return currentArtist;
+    }
+
+    public Bitmap getCurrentArtBitmap() {
+        return currentArtBitmap;
+    }
+
+    public boolean isBuffering() {
+        return exoPlayer != null && exoPlayer.getPlaybackState() == Player.STATE_BUFFERING;
+    }
+
+    public void emitStateNow() {
+        mainHandler.post(this::emitState);
+    }
+
     private void emitState() {
         PlaybackEventListener l = listener;
         if (l == null || exoPlayer == null) return;
@@ -867,12 +1328,22 @@ public class ApuPlaybackService extends MediaSessionService {
         double pos = Math.max(0, exoPlayer.getCurrentPosition() / 1000.0);
         long rawDur = exoPlayer.getDuration();
         double dur = rawDur == C.TIME_UNSET ? 0.0 : Math.max(0, rawDur / 1000.0);
-        l.onPlaybackUpdate(playing, buffering, pos, dur, currentTrackId);
+        l.onPlaybackUpdate(
+            playing,
+            buffering,
+            pos,
+            dur,
+            currentTrackId,
+            automixActive,
+            automixPhase,
+            automixNextTitle
+        );
     }
 
     @Override
     public void onDestroy() {
         mainHandler.removeCallbacks(progressTicker);
+        isTransitioningTrack = false;
         releasePowerLocks();
         releaseAudioEffects();
         if (mediaSession != null) {

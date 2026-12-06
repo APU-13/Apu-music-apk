@@ -2,12 +2,38 @@ package com.apumusic.app;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
+import android.media.MediaCodec;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
+import android.media.MediaMuxer;
+import android.media.RingtoneManager;
+import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
+import android.provider.MediaStore;
+import android.provider.Settings;
+import android.util.Base64;
 import android.webkit.CookieManager;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.ByteBuffer;
 import androidx.activity.result.ActivityResult;
 import androidx.core.content.ContextCompat;
+import androidx.core.content.FileProvider;
 import androidx.media3.common.util.UnstableApi;
+import okhttp3.Request;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PermissionState;
@@ -56,16 +82,27 @@ public class ApuNativePlugin extends Plugin {
     @Override
     public void load() {
         super.load();
-        ensureServiceStarted();
         ApuPlaybackService.setListener(new ApuPlaybackService.PlaybackEventListener() {
             @Override
-            public void onPlaybackUpdate(boolean isPlaying, boolean isBuffering, double positionSec, double durationSec, String trackId) {
+            public void onPlaybackUpdate(
+                boolean isPlaying,
+                boolean isBuffering,
+                double positionSec,
+                double durationSec,
+                String trackId,
+                boolean autoMixActive,
+                String autoMixPhase,
+                String autoMixNextTitle
+            ) {
                 JSObject data = new JSObject();
                 data.put("isPlaying", isPlaying);
                 data.put("isBuffering", isBuffering);
                 data.put("positionSec", positionSec);
                 data.put("durationSec", durationSec);
                 data.put("trackId", trackId);
+                data.put("autoMixActive", autoMixActive);
+                data.put("autoMixPhase", autoMixPhase != null ? autoMixPhase : "");
+                data.put("autoMixNextTitle", autoMixNextTitle != null ? autoMixNextTitle : "");
                 notifyListeners("playbackUpdate", data);
             }
 
@@ -101,6 +138,10 @@ public class ApuNativePlugin extends Plugin {
                 notifyListeners("playbackError", data);
             }
         });
+        ApuPlaybackService existing = ApuPlaybackService.getInstance();
+        if (existing != null && !existing.getCurrentTrackId().isEmpty()) {
+            existing.emitStateNow();
+        }
     }
 
     private void ensureServiceStarted() {
@@ -118,11 +159,21 @@ public class ApuNativePlugin extends Plugin {
         }
     }
 
+    private String getInstalledVersionName() {
+        try {
+            PackageInfo pInfo = getContext().getPackageManager().getPackageInfo(getContext().getPackageName(), 0);
+            if (pInfo != null && pInfo.versionName != null && !pInfo.versionName.isEmpty()) {
+                return pInfo.versionName;
+            }
+        } catch (Exception ignored) {}
+        return "1.9.0";
+    }
+
     @PluginMethod
     public void getCapabilities(PluginCall call) {
         JSObject ret = new JSObject();
         ret.put("nativeEngine", true);
-        ret.put("version", "1.9");
+        ret.put("version", getInstalledVersionName());
         ret.put("media3", true);
         ret.put("newPipe", true);
         ret.put("hardwareEq", true);
@@ -273,6 +324,8 @@ public class ApuNativePlugin extends Plugin {
         Boolean shuffle = call.getBoolean("shuffle", false);
         Boolean stopAtTrackEnd = call.getBoolean("stopAtTrackEnd", false);
         String quality = call.getString("quality", "lossless");
+        Boolean automixEnabled = call.getBoolean("automixEnabled", true);
+        Integer automixSec = call.getInt("automixSec", 6);
 
         List<ApuPlaybackService.QueueEntry> list = new ArrayList<>();
         if (tracksArr != null) {
@@ -292,17 +345,36 @@ public class ApuNativePlugin extends Plugin {
             }
         }
 
-        ApuPlaybackService svc = ApuPlaybackService.getInstance();
-        if (svc != null) {
-            svc.syncQueue(
-                list,
-                repeatMode,
-                Boolean.TRUE.equals(shuffle),
-                Boolean.TRUE.equals(stopAtTrackEnd),
-                quality
-            );
-        }
+        // Always persist statically so queues synced before playback starts are NEVER dropped!
+        ApuPlaybackService.syncQueueStatic(
+            list,
+            repeatMode,
+            Boolean.TRUE.equals(shuffle),
+            Boolean.TRUE.equals(stopAtTrackEnd),
+            quality,
+            Boolean.TRUE.equals(automixEnabled),
+            automixSec != null ? automixSec : 6
+        );
         call.resolve();
+    }
+
+    @PluginMethod
+    public void getPlaybackState(PluginCall call) {
+        ApuPlaybackService svc = ApuPlaybackService.getInstance();
+        JSObject ret = new JSObject();
+        if (svc != null && !svc.getCurrentTrackId().isEmpty()) {
+            ret.put("active", true);
+            ret.put("isPlaying", svc.isPlaying());
+            ret.put("isBuffering", svc.isBuffering());
+            ret.put("positionSec", svc.getPositionSec());
+            ret.put("durationSec", svc.getDurationSec());
+            ret.put("trackId", svc.getCurrentTrackId());
+            ret.put("title", svc.getCurrentTitle());
+            ret.put("artist", svc.getCurrentArtist());
+        } else {
+            ret.put("active", false);
+        }
+        call.resolve(ret);
     }
 
     @PluginMethod
@@ -495,6 +567,233 @@ public class ApuNativePlugin extends Plugin {
         }
     }
 
+    @PluginMethod
+    public void hapticImpact(PluginCall call) {
+        String style = call.getString("style", "light");
+        call.resolve();
+        try {
+            Context ctx = getContext();
+            if (ctx == null) return;
+            Vibrator vibrator = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                VibratorManager vm = (VibratorManager) ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                if (vm != null) {
+                    vibrator = vm.getDefaultVibrator();
+                }
+            } else {
+                vibrator = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
+            }
+            if (vibrator == null || !vibrator.hasVibrator()) return;
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                int effectId;
+                if ("tick".equals(style)) {
+                    effectId = VibrationEffect.EFFECT_TICK;
+                } else if ("medium".equals(style)) {
+                    effectId = VibrationEffect.EFFECT_HEAVY_CLICK;
+                } else if ("edge".equals(style)) {
+                    effectId = VibrationEffect.EFFECT_DOUBLE_CLICK;
+                } else {
+                    effectId = VibrationEffect.EFFECT_CLICK;
+                }
+                vibrator.vibrate(VibrationEffect.createPredefined(effectId));
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                long durationMs = "tick".equals(style) ? 7L : ("medium".equals(style) ? 16L : ("edge".equals(style) ? 14L : 10L));
+                int amplitude = "tick".equals(style) ? 50 : ("medium".equals(style) ? 170 : ("edge".equals(style) ? 145 : 105));
+                vibrator.vibrate(VibrationEffect.createOneShot(durationMs, amplitude));
+            } else {
+                long durationMs = "tick".equals(style) ? 8L : ("medium".equals(style) ? 18L : 12L);
+                vibrator.vibrate(durationMs);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    @PluginMethod
+    public void setBluetoothAutoPlay(PluginCall call) {
+        Boolean enabled = call.getBoolean("enabled", true);
+        try {
+            Context ctx = getContext();
+            if (ctx != null) {
+                ctx.getSharedPreferences("apu_music_system_prefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean("bluetooth_autoplay", Boolean.TRUE.equals(enabled))
+                    .apply();
+            }
+        } catch (Throwable ignored) {}
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void setPhoneRingtone(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx == null) {
+            call.reject("Android context unavailable");
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.System.canWrite(ctx)) {
+            try {
+                Intent permIntent = new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS);
+                permIntent.setData(Uri.parse("package:" + ctx.getPackageName()));
+                permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(permIntent);
+            } catch (Throwable ignored) {}
+            JSObject ret = new JSObject();
+            ret.put("success", false);
+            ret.put("needsPermission", true);
+            ret.put("message", "Enable Modify System Settings for APU Music, then try again.");
+            call.resolve(ret);
+            return;
+        }
+
+        String title = call.getString("title", "APU Music Ringtone");
+        String base64Wav = call.getString("base64Wav", "");
+        String trackId = call.getString("trackId", "");
+        String videoId = call.getString("videoId", "");
+        String localUri = call.getString("localUri", "");
+        double startSec = call.getDouble("startSec", 0.0);
+        double endSec = call.getDouble("endSec", 30.0);
+        String typeStr = call.getString("type", "ringtone");
+
+        executor.execute(() -> {
+            File tempTrimmed = null;
+            try {
+                byte[] directBytes = null;
+                String mimeType = "audio/wav";
+                String ext = ".wav";
+
+                if (base64Wav != null && !base64Wav.isEmpty()) {
+                    directBytes = Base64.decode(base64Wav, Base64.DEFAULT);
+                } else {
+                    File srcFile = ApuDownloadManager.getLocalFileIfDownloaded(ctx, trackId, videoId);
+                    Uri srcUri = srcFile != null
+                        ? Uri.fromFile(srcFile)
+                        : (localUri != null && !localUri.isEmpty() ? Uri.parse(localUri) : null);
+                    if (srcUri == null) {
+                        JSObject fail = new JSObject();
+                        fail.put("success", false);
+                        fail.put("message", "Download the song or pick a local file first.");
+                        call.resolve(fail);
+                        return;
+                    }
+                    tempTrimmed = new File(ctx.getCacheDir(), "apu_ringtone_" + System.currentTimeMillis() + ".m4a");
+                    trimAudioToM4a(ctx, srcUri, tempTrimmed, Math.round(startSec * 1_000_000.0), Math.round(endSec * 1_000_000.0));
+                    mimeType = "audio/mp4";
+                    ext = ".m4a";
+                }
+
+                String safeName = (title == null ? "APU_Ringtone" : title).replaceAll("[^a-zA-Z0-9._ -]", "_").trim();
+                if (safeName.isEmpty()) safeName = "APU_Ringtone";
+                String fileName = safeName + "_" + (System.currentTimeMillis() % 100000) + ext;
+
+                boolean isNotif = "notification".equals(typeStr);
+                boolean isAlarm = "alarm".equals(typeStr);
+                String relDir = isNotif
+                    ? Environment.DIRECTORY_NOTIFICATIONS
+                    : (isAlarm ? Environment.DIRECTORY_ALARMS : Environment.DIRECTORY_RINGTONES);
+
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
+                values.put(MediaStore.MediaColumns.TITLE, title);
+                values.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
+                values.put(MediaStore.Audio.Media.IS_RINGTONE, !isNotif && !isAlarm);
+                values.put(MediaStore.Audio.Media.IS_NOTIFICATION, isNotif);
+                values.put(MediaStore.Audio.Media.IS_ALARM, isAlarm);
+                values.put(MediaStore.Audio.Media.IS_MUSIC, false);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    values.put(MediaStore.MediaColumns.RELATIVE_PATH, relDir);
+                }
+
+                Uri insertedUri = ctx.getContentResolver().insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values);
+                if (insertedUri == null) {
+                    throw new Exception("Could not create MediaStore ringtone entry");
+                }
+
+                try (OutputStream out = ctx.getContentResolver().openOutputStream(insertedUri)) {
+                    if (out == null) throw new Exception("Could not open ringtone output stream");
+                    if (directBytes != null) {
+                        out.write(directBytes);
+                    } else if (tempTrimmed != null) {
+                        try (FileInputStream in = new FileInputStream(tempTrimmed)) {
+                            byte[] buf = new byte[16384];
+                            int n;
+                            while ((n = in.read(buf)) > 0) {
+                                out.write(buf, 0, n);
+                            }
+                        }
+                    }
+                    out.flush();
+                }
+
+                int rmType = isNotif
+                    ? RingtoneManager.TYPE_NOTIFICATION
+                    : (isAlarm ? RingtoneManager.TYPE_ALARM : RingtoneManager.TYPE_RINGTONE);
+                RingtoneManager.setActualDefaultRingtoneUri(ctx, rmType, insertedUri);
+
+                JSObject ok = new JSObject();
+                ok.put("success", true);
+                ok.put("uri", insertedUri.toString());
+                call.resolve(ok);
+            } catch (Exception e) {
+                JSObject fail = new JSObject();
+                fail.put("success", false);
+                fail.put("message", e.getMessage() != null ? e.getMessage() : "Ringtone export failed");
+                call.resolve(fail);
+            } finally {
+                if (tempTrimmed != null && tempTrimmed.exists()) {
+                    tempTrimmed.delete();
+                }
+            }
+        });
+    }
+
+    private void trimAudioToM4a(Context ctx, Uri srcUri, File dstFile, long startUs, long endUs) throws Exception {
+        MediaExtractor extractor = new MediaExtractor();
+        MediaMuxer muxer = null;
+        try {
+            extractor.setDataSource(ctx, srcUri, null);
+            int audioTrackIdx = -1;
+            MediaFormat audioFormat = null;
+            for (int i = 0; i < extractor.getTrackCount(); i++) {
+                MediaFormat fmt = extractor.getTrackFormat(i);
+                String mime = fmt.getString(MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("audio/")) {
+                    audioTrackIdx = i;
+                    audioFormat = fmt;
+                    break;
+                }
+            }
+            if (audioTrackIdx < 0 || audioFormat == null) {
+                throw new Exception("No audio track found in source file");
+            }
+            extractor.selectTrack(audioTrackIdx);
+            extractor.seekTo(Math.max(0L, startUs), MediaExtractor.SEEK_TO_CLOSEST_SYNC);
+
+            muxer = new MediaMuxer(dstFile.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            int muxTrackIdx = muxer.addTrack(audioFormat);
+            muxer.start();
+
+            ByteBuffer buffer = ByteBuffer.allocate(256 * 1024);
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            long firstSampleTime = -1L;
+
+            while (true) {
+                info.offset = 0;
+                info.size = extractor.readSampleData(buffer, 0);
+                if (info.size < 0) break;
+                long sampleTime = extractor.getSampleTime();
+                if (endUs > startUs && sampleTime > endUs) break;
+                if (firstSampleTime < 0L) firstSampleTime = sampleTime;
+                info.presentationTimeUs = Math.max(0L, sampleTime - firstSampleTime);
+                info.flags = extractor.getSampleFlags();
+                muxer.writeSampleData(muxTrackIdx, buffer, info);
+                extractor.advance();
+            }
+        } finally {
+            try { if (muxer != null) { muxer.stop(); muxer.release(); } } catch (Exception ignored) {}
+            try { extractor.release(); } catch (Exception ignored) {}
+        }
+    }
+
     private void runLocalScan(PluginCall call) {
         executor.execute(() -> {
             try {
@@ -504,6 +803,162 @@ public class ApuNativePlugin extends Plugin {
                 call.resolve(ret);
             } catch (Exception e) {
                 call.reject("Local music scan error: " + e.getMessage());
+            }
+        });
+    }
+
+    /**
+     * Downloads a newer signed APK directly from GitHub Releases into cache and launches
+     * Android's system Package Installer via FileProvider.
+     */
+    @PluginMethod
+    public void downloadAndInstallUpdate(PluginCall call) {
+        final String url = call.getString("url", "");
+        final String version = call.getString("version", "latest").replaceAll("[^a-zA-Z0-9._-]", "");
+        if (url == null || !url.startsWith("https://")) {
+            JSObject err = new JSObject();
+            err.put("success", false);
+            err.put("message", "Invalid APK download URL.");
+            call.resolve(err);
+            return;
+        }
+
+        executor.execute(() -> {
+            Context ctx = getContext();
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !ctx.getPackageManager().canRequestPackageInstalls()) {
+                    Intent permIntent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+                    permIntent.setData(Uri.parse("package:" + ctx.getPackageName()));
+                    permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(permIntent);
+                    JSObject needPerm = new JSObject();
+                    needPerm.put("success", false);
+                    needPerm.put("needsPermission", true);
+                    needPerm.put("message", "Enable 'Allow from this source' in Android Settings, then tap Update Now again.");
+                    call.resolve(needPerm);
+                    return;
+                }
+
+                File updatesDir = new File(ctx.getCacheDir(), "updates");
+                if (!updatesDir.exists()) updatesDir.mkdirs();
+                File apkFile = new File(updatesDir, "APU-Music-" + version + ".apk");
+
+                Request req = new Request.Builder()
+                    .url(url)
+                    .header("User-Agent", ApuHttpClient.CHROME_UA)
+                    .build();
+
+                try (Response resp = ApuHttpClient.getClient().newCall(req).execute()) {
+                    if (!resp.isSuccessful() || resp.body() == null) {
+                        throw new Exception("GitHub download failed (HTTP " + resp.code() + ")");
+                    }
+                    ResponseBody body = resp.body();
+                    long totalBytes = body.contentLength();
+                    long downloaded = 0L;
+                    int lastPercent = -1;
+
+                    try (InputStream in = body.byteStream();
+                         FileOutputStream out = new FileOutputStream(apkFile)) {
+                        byte[] buf = new byte[16 * 1024];
+                        int read;
+                        while ((read = in.read(buf)) != -1) {
+                            out.write(buf, 0, read);
+                            downloaded += read;
+                            if (totalBytes > 0) {
+                                int pct = (int) Math.min(100, (downloaded * 100L) / totalBytes);
+                                if (pct != lastPercent) {
+                                    lastPercent = pct;
+                                    JSObject prog = new JSObject();
+                                    prog.put("percent", pct);
+                                    notifyListeners("updateDownloadProgress", prog);
+                                }
+                            }
+                        }
+                        out.flush();
+                    }
+                }
+
+                Uri apkUri = FileProvider.getUriForFile(
+                    ctx,
+                    ctx.getPackageName() + ".apufileprovider",
+                    apkFile
+                );
+                Intent installIntent = new Intent(Intent.ACTION_VIEW);
+                installIntent.setDataAndType(apkUri, "application/vnd.android.package-archive");
+                installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(installIntent);
+
+                JSObject ok = new JSObject();
+                ok.put("success", true);
+                ok.put("message", "Opening Android installer for APU Music v" + version + "...");
+                call.resolve(ok);
+            } catch (Exception e) {
+                JSObject fail = new JSObject();
+                fail.put("success", false);
+                fail.put("message", e.getMessage() != null ? e.getMessage() : "Update download failed.");
+                call.resolve(fail);
+            }
+        });
+    }
+
+    /**
+     * Copies the currently installed APU Music APK from sourceDir into FileProvider cache
+     * and opens the Android Share Sheet so users can send the full APK file directly.
+     */
+    @PluginMethod
+    public void shareInstalledApk(PluginCall call) {
+        final String shareText = call.getString(
+            "message",
+            "Try APU Music — lossless-grade music streaming, AutoMix & Ringtone Maker!"
+        );
+        executor.execute(() -> {
+            Context ctx = getContext();
+            try {
+                String sourceApkPath = ctx.getApplicationInfo().sourceDir;
+                File srcFile = new File(sourceApkPath);
+                if (!srcFile.exists()) {
+                    throw new Exception("Installed APK file is not accessible.");
+                }
+                File shareDir = new File(ctx.getCacheDir(), "share");
+                if (!shareDir.exists()) shareDir.mkdirs();
+                String ver = getInstalledVersionName().replaceAll("[^a-zA-Z0-9._-]", "");
+                File dstFile = new File(shareDir, "APU-Music-v" + ver + ".apk");
+
+                try (FileInputStream in = new FileInputStream(srcFile);
+                     FileOutputStream out = new FileOutputStream(dstFile)) {
+                    byte[] buf = new byte[32 * 1024];
+                    int read;
+                    while ((read = in.read(buf)) != -1) {
+                        out.write(buf, 0, read);
+                    }
+                    out.flush();
+                }
+
+                Uri apkUri = FileProvider.getUriForFile(
+                    ctx,
+                    ctx.getPackageName() + ".apufileprovider",
+                    dstFile
+                );
+                Intent shareIntent = new Intent(Intent.ACTION_SEND);
+                shareIntent.setType("application/vnd.android.package-archive");
+                shareIntent.putExtra(Intent.EXTRA_STREAM, apkUri);
+                shareIntent.putExtra(Intent.EXTRA_SUBJECT, "APU Music v" + ver + " APK");
+                shareIntent.putExtra(Intent.EXTRA_TEXT, shareText);
+                shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
+                Intent chooser = Intent.createChooser(shareIntent, "Share APU Music APK");
+                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(chooser);
+
+                JSObject ok = new JSObject();
+                ok.put("success", true);
+                ok.put("fileName", dstFile.getName());
+                call.resolve(ok);
+            } catch (Exception e) {
+                JSObject fail = new JSObject();
+                fail.put("success", false);
+                fail.put("message", e.getMessage() != null ? e.getMessage() : "Could not share APK file.");
+                call.resolve(fail);
             }
         });
     }

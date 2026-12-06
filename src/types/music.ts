@@ -1,4 +1,4 @@
-export type LyricStyle = 'flow' | 'halo' | 'letter';
+export type LyricStyle = 'glow' | 'flow' | 'halo' | 'letter';
 
 export type AdaptiveEnvMode = 'off' | 'quiet' | 'commute' | 'office' | 'gym' | 'auto';
 
@@ -14,9 +14,12 @@ export type RefreshRateMode = 'auto' | '60' | '90' | '120';
 
 export type SongCacheLimit = '512mb' | '1gb' | '2gb' | '4gb' | 'unlimited';
 
+export type SpatialAudioMode = 'off' | '8d' | 'concert' | 'arena';
+
 export type ActiveTab =
   | 'home'
   | 'explore'
+  | 'reels'
   | 'search'
   | 'library'
   | 'youtube'
@@ -25,6 +28,8 @@ export type ActiveTab =
   | 'equalizer'
   | 'replay'
   | 'history'
+  | 'ringtone'
+  | 'updates'
   | 'settings'
   | 'sync';
 
@@ -114,6 +119,24 @@ export interface BitChordPreferences {
   showQueueHistory: boolean;
   showNerdStats: boolean;
   appLanguage: string;
+
+  // Advanced Experience & Audio Lab
+  audioVisualizerEnabled?: boolean;
+  bluetoothAutoPlay?: boolean;
+  smartOfflineCache?: boolean;
+  reverbMix?: number;
+  spatialMode?: SpatialAudioMode;
+  karaokeVocalCut?: number; // 0 to 1
+  headphoneAutoEq?: boolean;
+  activeHeadphoneProfileId?: string;
+}
+
+export interface TrackTagOverride {
+  title?: string;
+  artist?: string;
+  album?: string;
+  genre?: string;
+  coverUrl?: string;
 }
 
 export interface LyricLine {

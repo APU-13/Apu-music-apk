@@ -106,4 +106,20 @@ public class MainActivity extends BridgeActivity {
             settings.setDisplayZoomControls(false);
         }
     }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (getBridge() != null && getBridge().getWebView() != null && getBridge().getWebView().canGoBack()) {
+            getBridge().getWebView().goBack();
+            return;
+        }
+        // Keep music playing seamlessly in the background when user leaves the app via Back!
+        ApuPlaybackService svc = ApuPlaybackService.getInstance();
+        if (svc != null && svc.isPlaying()) {
+            moveTaskToBack(true);
+            return;
+        }
+        super.onBackPressed();
+    }
 }
