@@ -105,6 +105,7 @@ const permissions = [
   '<uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />',
   '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />',
   '<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />',
+  '<uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />',
 ];
 
 for (const permTag of permissions) {
@@ -269,7 +270,7 @@ fs.writeFileSync(
 
 const componentsXml = `
         <provider
-            android:name="androidx.core.content.FileProvider"
+            android:name=".ApuFileProvider"
             android:authorities="\${applicationId}.apufileprovider"
             android:exported="false"
             android:grantUriPermissions="true">
@@ -277,6 +278,10 @@ const componentsXml = `
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/apu_file_paths" />
         </provider>
+
+        <receiver
+            android:name=".ApuInstallResultReceiver"
+            android:exported="false" />
 
         <activity
             android:name=".ApuGoogleLoginActivity"

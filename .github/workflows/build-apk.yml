@@ -67,7 +67,18 @@ jobs:
           APP_VERSION_CODE: ${{ github.run_number }}
         run: node scripts/patch-android-native.mjs
 
+      - name: Restore persistent signing keystore cache (used when ANDROID_KEYSTORE_BASE64 secret is not set)
+        uses: actions/cache@v4
+        with:
+          path: android/release-key.jks
+          key: apu-music-release-keystore-v1
+
       - name: Compile & Sign Release APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
           cd android
           chmod +x gradlew
@@ -78,22 +89,37 @@ jobs:
           ALIGNED_APK="app/build/outputs/apk/release/app-release-aligned.apk"
           SIGNED_APK="../APU-Music-1.9.apk"
 
-          keytool -genkeypair -v \
-            -keystore release-key.jks \
-            -alias apumusic \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass apumusic2026 -keypass apumusic2026 \
-            -dname "CN=APU Music, OU=Mobile, O=APU, L=India, ST=WB, C=IN"
+          KEY_ALIAS="${ANDROID_KEY_ALIAS:-apumusic}"
+          STORE_PASS="${ANDROID_KEYSTORE_PASS:-apumusic2026}"
+          KEY_PASS="${ANDROID_KEY_PASS:-$STORE_PASS}"
 
-          "$BUILD_TOOLS/zipalign" -v -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "Using persistent signing keystore from GitHub Secret ANDROID_KEYSTORE_BASE64"
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > release-key.jks
+          elif [ -f release-key.jks ]; then
+            echo "Reusing cached signing keystore for seamless in-place updates"
+          else
+            echo "Generating signing keystore (add ANDROID_KEYSTORE_BASE64 secret in repo settings for permanent key persistence)"
+            keytool -genkeypair -v \
+              -keystore release-key.jks \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$STORE_PASS" -keypass "$KEY_PASS" \
+              -dname "CN=APU Music, OU=Mobile, O=APU, L=India, ST=WB, C=IN"
+          fi
+
+          "$BUILD_TOOLS/zipalign" -f -v -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
           "$BUILD_TOOLS/apksigner" sign \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
             --ks release-key.jks \
-            --ks-key-alias apumusic \
-            --ks-pass pass:apumusic2026 \
-            --key-pass pass:apumusic2026 \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$STORE_PASS" \
+            --key-pass "pass:$KEY_PASS" \
             --out "$SIGNED_APK" \
             "$ALIGNED_APK"
-          "$BUILD_TOOLS/apksigner" verify "$SIGNED_APK"
+          "$BUILD_TOOLS/apksigner" verify --verbose "$SIGNED_APK"
           ls -lh "$SIGNED_APK"
 
       - name: Upload APK as Workflow Artifact
@@ -111,7 +137,8 @@ jobs:
           body: |
             Standalone signed Android APK for **APU Music 1.9** by **APU**.
 
-            ### Critical Stability Fix (Android 10–16)
+            ### Seamless In-App Updates & Android 10–16 Stability Fixes
+            - **Fixed "There was a problem while parsing the package" In-App Update Error** — Replaced the conflicting FileProvider URI install with Android's native `PackageInstaller.Session` engine + dedicated `ApuFileProvider` fallback, full APK integrity & `PackageManager` archive pre-verification, and persistent APK signing across releases. *(If upgrading from v1.9.5/v1.9.6, install this build cleanly once—every update after this installs seamlessly in-place!)*
             - **Fixed Lock-Screen Unlock & Reopen Crash Loop** — Eliminated Media3 `ExoPlayer` wrong-thread crashes when unlocking the phone or reopening the app during background playback, added Android 10–16 WebView renderer recovery (`onRenderProcessGone`), downscaled notification/widget cover artwork to prevent Binder/OOM crashes, paused screen-off WebView bridge spam, and hardened foreground service startup & `MainActivity` lifecycle handling.
 
             ### What's Inside

@@ -1860,6 +1860,15 @@ function ApuMusicWorkspace() {
       onUpdateDownloadProgress: (percent) => {
         setUpdateDownloadProgress(percent);
       },
+      onUpdateInstallStatus: (status, message) => {
+        if (status === 'success' || status === 'cancelled' || status === 'error' || status === 'conflict') {
+          setIsUpdatingApp(false);
+          setUpdateDownloadProgress(null);
+        }
+        if (message) {
+          ytHandlersRef.current.showToast(message);
+        }
+      },
     });
   }, [updateAutoMixStatus]);
 

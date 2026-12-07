@@ -739,6 +739,7 @@ export function subscribeNativeEvents(handlers: {
   onPlaybackError?: (trackId: string, message: string) => void;
   onDownloadProgress?: (id: string, percent: number) => void;
   onUpdateDownloadProgress?: (percent: number) => void;
+  onUpdateInstallStatus?: (status: string, message: string) => void;
 }): () => void {
   const plugin = getPlugin();
   if (!plugin) return () => {};
@@ -801,6 +802,13 @@ export function subscribeNativeEvents(handlers: {
     handles.push(
       plugin.addListener('updateDownloadProgress', (d) => {
         handlers.onUpdateDownloadProgress?.(Number(d.percent || 0));
+      })
+    );
+  }
+  if (handlers.onUpdateInstallStatus) {
+    handles.push(
+      plugin.addListener('updateInstallStatus', (d) => {
+        handlers.onUpdateInstallStatus?.(String(d.status || 'error'), String(d.message || ''));
       })
     );
   }
