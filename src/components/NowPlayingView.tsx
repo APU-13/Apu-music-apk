@@ -1198,12 +1198,13 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
     }
   }, [activeLyricIndex, panel, prefs.reduceAnimation]);
 
-  if (!isOpen) return null;
-
   const progressPct = Math.min(100, (currentTime / Math.max(1, duration)) * 100);
   const currentQueueIdx = queueTracks.findIndex((t) => t.id === track.id);
   const upcomingStartIdx = currentQueueIdx >= 0 ? currentQueueIdx + 1 : 0;
-  const upcomingTracks = queueTracks.slice(upcomingStartIdx);
+  const upcomingTracks = useMemo(
+    () => queueTracks.slice(upcomingStartIdx),
+    [queueTracks, upcomingStartIdx]
+  );
 
   const { manualUpcomingTracks, autoplayUpcomingTracks } = useMemo(() => {
     if (!autoplayEnabled || autoplayStartIndex === null || autoplayStartIndex === undefined) {
@@ -1245,6 +1246,9 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
     ytSuggestionsLoading,
     upcomingTracks.length,
   ]);
+
+  if (!isOpen) return null;
+
   const activeLyricText =
     activeLyricIndex >= 0 && track.lyrics[activeLyricIndex]
       ? track.lyrics[activeLyricIndex].text

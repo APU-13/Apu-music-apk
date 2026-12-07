@@ -8,6 +8,7 @@ import {
   directFetchLyrics,
   directFetchMoodCategory,
   directFetchPersonalLibrary,
+  directFetchReleaseRadar,
   directFetchSuggest,
   directFetchTrack,
   directFetchUpNext,
@@ -336,6 +337,15 @@ export function installNativeFetchBridge(): void {
             mode,
             excludeIds,
           });
+          return jsonResponse(data);
+        }
+
+        if (path === '/api/youtube/release-radar') {
+          const artists = (params.get('artists') || '')
+            .split(',')
+            .map((a) => a.trim())
+            .filter(Boolean);
+          const data = await directFetchReleaseRadar(nativeHttp, artists);
           return jsonResponse(data);
         }
 
@@ -762,7 +772,8 @@ export function subscribeNativeEvents(handlers: {
   const plugin = getPlugin();
   if (!plugin) return () => {};
 
-  const handles: Array<Promise<{ remove: () => Promise<void> }>> = [];
+  type ListenerHandle = { remove?: () => Promise<void> | void };
+  const handles: Array<Promise<ListenerHandle> | ListenerHandle> = [];
 
   if (handlers.onPlaybackUpdate) {
     handles.push(
@@ -833,7 +844,18 @@ export function subscribeNativeEvents(handlers: {
 
   return () => {
     for (const h of handles) {
-      void h.then((handle) => handle.remove()).catch(() => {});
+      if (!h) continue;
+      try {
+        if (typeof (h as ListenerHandle).remove === 'function') {
+          void Promise.resolve((h as ListenerHandle).remove?.()).catch(() => {});
+        } else if (typeof (h as Promise<ListenerHandle>).then === 'function') {
+          void (h as Promise<ListenerHandle>)
+            .then((handle) => handle?.remove?.())
+            .catch(() => {});
+        }
+      } catch {
+        // Ignore cleanup errors during unmount
+      }
     }
   };
 }

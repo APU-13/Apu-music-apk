@@ -15,9 +15,17 @@ import {
   Sparkles,
   UserCheck,
   WifiOff,
+  X,
 } from 'lucide-react';
-import type { FavoriteArtist, ScrobbleEntry, Track, UserPlaylist } from '../types/music';
+import type {
+  FavoriteArtist,
+  ReleaseRadarItem,
+  ScrobbleEntry,
+  Track,
+  UserPlaylist,
+} from '../types/music';
 import type { UserPersonalizationProfile } from '../services/googlePersonalization';
+import type { SavedPlaybackSession } from '../utils/playbackSession';
 import { apiUrl } from '../utils/apiBase';
 import { ytItemToTrack, type YouTubeResultItem } from './YouTubeStreamView';
 
@@ -92,6 +100,9 @@ interface BitChordHomeViewProps {
   onRefreshGoogleSync?: () => void;
   onOpenPlaylist?: (playlist: UserPlaylist) => void;
   onOpenLikedSongs?: () => void;
+  resumeCheckpoint?: SavedPlaybackSession | null;
+  onResumeLastSession?: () => void;
+  onDismissResumeCard?: () => void;
 }
 
 const MUSIC_QUOTES: readonly string[] = [
@@ -246,6 +257,9 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
   onRefreshGoogleSync,
   onOpenPlaylist,
   onOpenLikedSongs,
+  resumeCheckpoint,
+  onResumeLastSession,
+  onDismissResumeCard,
 }) => {
   const [greeting, setGreeting] = useState<string>(() => getGreeting());
   const [quoteDeck, setQuoteDeck] = useState<QuoteDeckState>(() => loadOrAdvanceQuoteDeck(false));
@@ -257,6 +271,9 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
   const [homeError, setHomeError] = useState<string | null>(null);
   const [personalMixTracks, setPersonalMixTracks] = useState<Track[]>([]);
   const [loadingPersonalMix, setLoadingPersonalMix] = useState(false);
+  const [releaseRadarItems, setReleaseRadarItems] = useState<ReleaseRadarItem[]>([]);
+  const [loadingReleaseRadar, setLoadingReleaseRadar] = useState(false);
+  const [releaseRadarRefreshTick, setReleaseRadarRefreshTick] = useState(0);
 
   const [openedCollection, setOpenedCollection] = useState<BrowseCollection | null>(null);
   const [collectionLoading, setCollectionLoading] = useState(false);
@@ -360,6 +377,115 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
     return () => controller.abort();
   }, [isSignedIn, personalQuery, isOnline, effectiveOfflineMode]);
 
+  // Build prioritized artist list for Artist Release Radar (favorite artists + Google taste + top scrobbled artists)
+  const radarArtists = useMemo(() => {
+    const list: string[] = [];
+    const seen = new Set<string>();
+    const pushArtist = (raw: string) => {
+      const primary = raw
+        .split(/[,&•·]|feat\.|ft\./i)[0]
+        ?.trim();
+      if (!primary || primary.length < 2) return;
+      const lower = primary.toLowerCase();
+      if (lower === 'various artists' || lower === 'unknown artist' || lower === 'youtube music') return;
+      if (seen.has(lower)) return;
+      seen.add(lower);
+      list.push(primary);
+    };
+
+    for (const fa of favoriteArtists) {
+      pushArtist(fa.name);
+      if (list.length >= 6) return list;
+    }
+    for (const top of personalization?.topArtists || []) {
+      pushArtist(top);
+      if (list.length >= 6) return list;
+    }
+    const artistCounts = new Map<string, { name: string; count: number }>();
+    for (const entry of scrobbleHistory) {
+      const primary = entry.artist.split(/[,&•·]|feat\.|ft\./i)[0]?.trim();
+      if (!primary || primary.length < 2) continue;
+      const key = primary.toLowerCase();
+      const prev = artistCounts.get(key);
+      if (prev) prev.count += 1;
+      else artistCounts.set(key, { name: primary, count: 1 });
+    }
+    const rankedHistory = Array.from(artistCounts.values()).sort((a, b) => b.count - a.count);
+    for (const item of rankedHistory) {
+      pushArtist(item.name);
+      if (list.length >= 6) break;
+    }
+    return list;
+  }, [favoriteArtists, personalization?.topArtists, scrobbleHistory]);
+
+  const radarArtistsKey = radarArtists.join(',');
+
+  // Fetch Artist Release Radar with 30-minute localStorage cache (instant on reopen, refreshable on demand)
+  useEffect(() => {
+    if (!radarArtistsKey || !isOnline || effectiveOfflineMode) {
+      if (!radarArtistsKey) setReleaseRadarItems([]);
+      setLoadingReleaseRadar(false);
+      return;
+    }
+
+    const cacheStorageKey = 'apu_release_radar_cache_v1';
+    const isManualRefresh = releaseRadarRefreshTick > 0;
+    if (!isManualRefresh) {
+      try {
+        const raw = localStorage.getItem(cacheStorageKey);
+        if (raw) {
+          const parsed = JSON.parse(raw) as {
+            key: string;
+            items: ReleaseRadarItem[];
+            savedAt: number;
+          };
+          if (
+            parsed &&
+            parsed.key === radarArtistsKey &&
+            Array.isArray(parsed.items) &&
+            Date.now() - parsed.savedAt < 30 * 60 * 1000
+          ) {
+            setReleaseRadarItems(parsed.items);
+            setLoadingReleaseRadar(false);
+            return;
+          }
+        }
+      } catch {
+        // ignore cache errors
+      }
+    }
+
+    const controller = new AbortController();
+    setLoadingReleaseRadar(true);
+    const forceParam = isManualRefresh ? '&force=1' : '';
+    void fetch(
+      apiUrl(`/api/youtube/release-radar?artists=${encodeURIComponent(radarArtistsKey)}${forceParam}`),
+      { signal: controller.signal }
+    )
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (controller.signal.aborted || !data) return;
+        const items = Array.isArray(data.items) ? (data.items as ReleaseRadarItem[]) : [];
+        setReleaseRadarItems(items);
+        try {
+          localStorage.setItem(
+            cacheStorageKey,
+            JSON.stringify({ key: radarArtistsKey, items, savedAt: Date.now() })
+          );
+        } catch {
+          // ignore storage quota
+        }
+      })
+      .catch(() => {
+        // ignore abort or transient network error
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoadingReleaseRadar(false);
+      });
+
+    return () => controller.abort();
+  }, [radarArtistsKey, isOnline, effectiveOfflineMode, releaseRadarRefreshTick]);
+
   // "Listen Again" / Jump Back In tiles (real user listening history + favorites)
   const listenAgainTracks = useMemo(() => {
     const seen = new Set<string>();
@@ -450,6 +576,31 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
       }
     } finally {
       setCollectionLoading(false);
+    }
+  };
+
+  // Open or play an Artist Release Radar card (1-tap play for singles/songs, album view for Albums/EPs)
+  const handleReleaseRadarClick = (item: ReleaseRadarItem) => {
+    if (item.videoId) {
+      const track = ytItemToTrack({
+        videoId: item.videoId,
+        title: item.title,
+        artist: item.artist,
+        durationSec: item.durationSec || 210,
+        thumbnail: item.thumbnail,
+      });
+      onPlayTrack(track, [track]);
+      return;
+    }
+    if (item.browseId) {
+      void handleCardClick({
+        id: item.id,
+        title: item.title,
+        subtitle: item.artist,
+        thumbnail: item.thumbnail,
+        browseId: item.browseId,
+        kind: 'album',
+      });
     }
   };
 
@@ -873,6 +1024,156 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
           </div>
         )}
       </section>
+
+      {/* 0. PICK UP WHERE YOU LEFT OFF — AUTOMATIC SESSION CHECKPOINT */}
+      {resumeCheckpoint && !isPlaying && onResumeLastSession && (
+        <section aria-label="Resume last playback session">
+          <div className="rounded-3xl p-4 sm:p-5 bg-white/95 dark:bg-[#1c1c1e] border border-zinc-200/80 dark:border-white/10 shadow-sm flex items-center gap-3.5 sm:gap-4">
+            <img
+              src={resumeCheckpoint.track.coverUrl}
+              alt={resumeCheckpoint.track.title}
+              referrerPolicy="no-referrer"
+              className="w-16 h-16 sm:w-[72px] sm:h-[72px] rounded-2xl object-cover bg-zinc-200 dark:bg-zinc-800 shrink-0 shadow-sm"
+            />
+            <div className="min-w-0 flex-1 space-y-1.5">
+              <p className="text-[11px] font-semibold uppercase tracking-wider apu-accent-text">
+                Pick up where you left off
+              </p>
+              <p className="font-display font-bold text-sm sm:text-base text-zinc-900 dark:text-white truncate">
+                {resumeCheckpoint.track.title}
+              </p>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
+                {resumeCheckpoint.track.artist}
+                {resumeCheckpoint.queueIds.length > 1
+                  ? ` · ${resumeCheckpoint.queueIds.length - 1} in queue`
+                  : ''}
+              </p>
+              <div className="flex items-center gap-2.5 pt-0.5">
+                <div className="flex-1 h-1.5 rounded-full bg-zinc-200 dark:bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-[#fa243c]"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.max(
+                          2,
+                          (resumeCheckpoint.positionSec /
+                            Math.max(1, resumeCheckpoint.durationSec)) *
+                            100
+                        )
+                      )}%`,
+                    }}
+                  />
+                </div>
+                <span className="text-[11px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400 shrink-0">
+                  {fmtTime(resumeCheckpoint.positionSec)} / {fmtTime(resumeCheckpoint.durationSec)}
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={onResumeLastSession}
+                className="min-h-[44px] px-4 rounded-xl apu-accent-bg text-white text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 shadow-sm hover:opacity-95 active:scale-95 transition-all whitespace-nowrap"
+              >
+                <Play className="w-3.5 h-3.5 fill-current" />
+                Resume
+              </button>
+              {onDismissResumeCard && (
+                <button
+                  type="button"
+                  onClick={onDismissResumeCard}
+                  aria-label="Dismiss resume card"
+                  className="w-11 h-11 rounded-xl flex items-center justify-center text-zinc-400 hover:text-zinc-700 dark:hover:text-white hover:bg-zinc-200/70 dark:hover:bg-white/10 transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* 1. ARTIST RELEASE RADAR — NEW RELEASES FROM FAVORITE & TOP-PLAYED ARTISTS */}
+      {!effectiveOfflineMode &&
+        isOnline &&
+        radarArtists.length > 0 &&
+        (releaseRadarItems.length > 0 || loadingReleaseRadar) && (
+          <section className="space-y-3.5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-[11px] font-semibold uppercase tracking-wider apu-accent-text">
+                  Release Radar
+                </p>
+                <h2 className="text-xl sm:text-2xl font-display font-bold tracking-tight truncate">
+                  New Releases from Your Artists
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReleaseRadarRefreshTick((t) => t + 1)}
+                disabled={loadingReleaseRadar}
+                aria-label="Refresh artist releases"
+                className="w-11 h-11 rounded-xl bg-zinc-200/75 dark:bg-[#1c1c1e] hover:bg-zinc-200 dark:hover:bg-[#2c2c2e] text-zinc-700 dark:text-zinc-300 flex items-center justify-center transition-colors shrink-0 disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`w-4 h-4 ${loadingReleaseRadar ? 'animate-spin text-[#fa243c]' : ''}`}
+                />
+              </button>
+            </div>
+
+            {loadingReleaseRadar && releaseRadarItems.length === 0 ? (
+              <div className="p-6 rounded-2xl bg-zinc-100/80 dark:bg-[#1c1c1e] flex items-center gap-2.5 text-xs text-zinc-500 dark:text-zinc-400">
+                <Loader2 className="w-4 h-4 animate-spin text-[#fa243c]" />
+                Checking {radarArtists.slice(0, 3).join(', ')} for newest drops...
+              </div>
+            ) : (
+              <div className="flex gap-3.5 overflow-x-auto pb-2 -mx-1 px-1">
+                {releaseRadarItems.map((item) => {
+                  const isCurrentSingle =
+                    Boolean(item.videoId) && currentTrack.youtubeVideoId === item.videoId;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() =>
+                        isCurrentSingle ? onTogglePlay() : handleReleaseRadarClick(item)
+                      }
+                      className="group w-36 sm:w-40 shrink-0 text-left space-y-2"
+                    >
+                      <div className="relative aspect-square rounded-2xl overflow-hidden bg-zinc-200 dark:bg-[#1c1c1e] shadow-sm">
+                        <img
+                          src={item.thumbnail}
+                          alt={item.title}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                        />
+                        <div className="absolute bottom-2 right-2 w-8 h-8 rounded-full bg-black/65 backdrop-blur-md text-white flex items-center justify-center group-hover:bg-[#fa243c] transition-colors">
+                          {isCurrentSingle && isPlaying ? (
+                            <Pause className="w-3.5 h-3.5 fill-current" />
+                          ) : (
+                            <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                          )}
+                        </div>
+                      </div>
+                      <div className="px-0.5 space-y-0.5">
+                        <p className="font-display font-semibold text-xs sm:text-sm text-zinc-900 dark:text-white truncate">
+                          {item.title}
+                        </p>
+                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                          {item.artist}
+                        </p>
+                        <p className="text-[11px] text-zinc-400 dark:text-zinc-500 truncate tabular-nums">
+                          {item.kind} · {item.year}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
 
       {/* 1A. MADE JUST FOR {FIRSTNAME} — PERSONALIZED FROM GOOGLE ACCOUNT TASTE */}
       {isSignedIn && !effectiveOfflineMode && isOnline && (personalMixTracks.length > 0 || loadingPersonalMix) && (

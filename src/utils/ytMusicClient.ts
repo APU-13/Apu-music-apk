@@ -2422,6 +2422,157 @@ export async function directFetchUpNext(
   };
 }
 
+export interface YtReleaseRadarItem {
+  id: string;
+  title: string;
+  artist: string;
+  year: string;
+  kind: 'Single' | 'Album' | 'EP' | 'Song';
+  thumbnail: string;
+  videoId?: string;
+  browseId?: string;
+  durationSec?: number;
+}
+
+function normalizeDirectReleaseKind(raw?: string): 'Single' | 'Album' | 'EP' | 'Song' {
+  const lower = String(raw || '').toLowerCase();
+  if (lower.includes('ep')) return 'EP';
+  if (lower.includes('album')) return 'Album';
+  if (lower.includes('single')) return 'Single';
+  return 'Song';
+}
+
+function parseDirectReleaseYear(raw?: string): number {
+  const m = String(raw || '').match(/\b(19\d{2}|20\d{2})\b/);
+  return m ? Number(m[1]) : 0;
+}
+
+export async function directFetchReleaseRadar(
+  transport: NativeHttpTransport,
+  artists: string[]
+): Promise<{ items: YtReleaseRadarItem[]; artistsChecked: string[]; updatedAt: number }> {
+  const artistNames = Array.from(
+    new Set(artists.map((a) => a.trim()).filter((a) => a.length >= 2))
+  ).slice(0, 6);
+
+  if (artistNames.length === 0) {
+    return { items: [], artistsChecked: [], updatedAt: Date.now() };
+  }
+
+  const currentYear = new Date().getFullYear();
+
+  const perArtistBuckets = await Promise.all(
+    artistNames.map(async (artistName) => {
+      const lowerArtist = artistName.toLowerCase();
+      const primaryToken = lowerArtist.split(/\s+/)[0] || lowerArtist;
+      const [allRes, albumRes] = await Promise.all([
+        directSearchYouTubeMusic(transport, `${artistName} latest song ${currentYear}`, 'all').catch(() => null),
+        directSearchYouTubeMusic(transport, `${artistName} new single album`, 'albums').catch(() => null),
+      ]);
+
+      const scored: Array<{ item: YtReleaseRadarItem; score: number }> = [];
+      const localSeen = new Set<string>();
+
+      const combinedAlbums = [...(albumRes?.albums || []), ...(allRes?.albums || [])];
+      for (const alb of combinedAlbums) {
+        if (!alb.browseId || !alb.title) continue;
+        const key = `alb:${alb.browseId}`;
+        if (localSeen.has(key)) continue;
+        localSeen.add(key);
+
+        const itemArtist = (alb.artist || artistName).trim();
+        const artistMatch =
+          itemArtist.toLowerCase().includes(lowerArtist) ||
+          lowerArtist.includes(itemArtist.toLowerCase()) ||
+          itemArtist.toLowerCase().includes(primaryToken);
+        if (!artistMatch) continue;
+
+        const yrNum = parseDirectReleaseYear(alb.year);
+        const kind = normalizeDirectReleaseKind(alb.kind);
+        const recencyScore =
+          yrNum >= currentYear
+            ? 120
+            : yrNum === currentYear - 1
+            ? 100
+            : yrNum === currentYear - 2
+            ? 75
+            : yrNum >= 2020
+            ? 40
+            : 15;
+        const kindBonus = kind === 'Single' ? 18 : kind === 'EP' ? 14 : 10;
+
+        scored.push({
+          score: recencyScore + kindBonus,
+          item: {
+            id: `rr-alb-${alb.browseId}`,
+            title: alb.title,
+            artist: itemArtist,
+            year: yrNum ? String(yrNum) : alb.year || 'New',
+            kind,
+            thumbnail: alb.thumbnail,
+            browseId: alb.browseId,
+          },
+        });
+      }
+
+      for (const song of allRes?.songs || []) {
+        if (!song.videoId || !song.title) continue;
+        const key = `vid:${song.videoId}`;
+        if (localSeen.has(key)) continue;
+        localSeen.add(key);
+
+        const itemArtist = (song.artist || artistName).trim();
+        const artistMatch =
+          itemArtist.toLowerCase().includes(lowerArtist) ||
+          lowerArtist.includes(itemArtist.toLowerCase()) ||
+          itemArtist.toLowerCase().includes(primaryToken);
+        if (!artistMatch) continue;
+
+        scored.push({
+          score: 88,
+          item: {
+            id: `rr-vid-${song.videoId}`,
+            title: song.title,
+            artist: itemArtist,
+            year: String(currentYear),
+            kind: 'Single',
+            thumbnail: song.thumbnail,
+            videoId: song.videoId,
+            durationSec: song.durationSec || 210,
+          },
+        });
+      }
+
+      scored.sort((a, b) => b.score - a.score);
+      return scored.slice(0, 4).map((s) => s.item);
+    })
+  );
+
+  const merged: YtReleaseRadarItem[] = [];
+  const seenKeys = new Set<string>();
+  for (let round = 0; round < 4; round++) {
+    for (const bucket of perArtistBuckets) {
+      const candidate = bucket[round];
+      if (!candidate) continue;
+      const dedupeKey = `${candidate.title.toLowerCase().replace(/[^a-z0-9]+/g, '')}::${candidate.artist
+        .toLowerCase()
+        .split(/[,&]/)[0]
+        .trim()}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+      merged.push(candidate);
+      if (merged.length >= 16) break;
+    }
+    if (merged.length >= 16) break;
+  }
+
+  return {
+    items: merged,
+    artistsChecked: artistNames,
+    updatedAt: Date.now(),
+  };
+}
+
 export interface NativePersonalLibraryResult {
   likedSongs: YtSongItem[];
   playlists: Array<{

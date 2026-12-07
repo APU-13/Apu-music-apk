@@ -216,6 +216,12 @@ import {
   subscribeNativeEvents,
   type NativeGoogleAccount,
 } from './utils/nativeBridge';
+import {
+  clearPlaybackSession,
+  loadPlaybackSession,
+  savePlaybackSession,
+  type SavedPlaybackSession,
+} from './utils/playbackSession';
 
 const AppUpdatesView = lazy(() =>
   import('./components/AppUpdatesView').then((m) => ({ default: m.AppUpdatesView }))
@@ -536,11 +542,31 @@ function ApuMusicWorkspace() {
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
 
+  // Restore last playback session checkpoint once on startup (strictly paused until user taps Resume)
+  const [initialSavedSession] = useState<SavedPlaybackSession | null>(() => loadPlaybackSession());
+  const [resumeCheckpoint, setResumeCheckpoint] = useState<SavedPlaybackSession | null>(() =>
+    initialSavedSession && (initialSavedSession.positionSec >= 5 || initialSavedSession.track.source === 'youtube')
+      ? initialSavedSession
+      : null
+  );
+
   // Settings & Library state
   const [settings, setSettings] = useState<UserSyncSettings>(loadLocalSettings);
   const [importedTracks, setImportedTracks] = useState<Track[]>([]);
   const [deviceLocalTracks, setDeviceLocalTracks] = useState<Track[]>([]);
-  const [youtubeTracks, setYoutubeTracks] = useState<Track[]>(loadLocalYouTubeTracks);
+  const [youtubeTracks, setYoutubeTracks] = useState<Track[]>(() => {
+    const base = loadLocalYouTubeTracks();
+    if (!initialSavedSession) return base;
+    const seen = new Set(base.map((t) => t.id));
+    const extras: Track[] = [];
+    for (const t of [initialSavedSession.track, ...initialSavedSession.queueTracks]) {
+      if (t && t.id && t.source === 'youtube' && !seen.has(t.id)) {
+        seen.add(t.id);
+        extras.push(t);
+      }
+    }
+    return extras.length > 0 ? [...extras, ...base] : base;
+  });
   const [nativeDownloadedIds, setNativeDownloadedIds] = useState<Set<string>>(new Set());
   const [lyricsByTrackId, setLyricsByTrackId] = useState<
     Record<string, { lyrics: LyricLine[]; source: string }>
@@ -649,8 +675,12 @@ function ApuMusicWorkspace() {
   const [activeUpNextChipId, setActiveUpNextChipId] = useState<string>('chip-all');
   const [upNextLoadingMore, setUpNextLoadingMore] = useState(false);
   const [upNextChipSwitching, setUpNextChipSwitching] = useState(false);
-  const [autoplayStartIndex, setAutoplayStartIndex] = useState<number | null>(1);
-  const [queueSourceLabel, setQueueSourceLabel] = useState<string>('YouTube Music Radio');
+  const [autoplayStartIndex, setAutoplayStartIndex] = useState<number | null>(() =>
+    initialSavedSession ? initialSavedSession.autoplayStartIndex : 1
+  );
+  const [queueSourceLabel, setQueueSourceLabel] = useState<string>(
+    () => initialSavedSession?.queueSourceLabel || 'YouTube Music Radio'
+  );
   const [upNextSeedTitle, setUpNextSeedTitle] = useState<string>('');
   const upNextContinuationRef = useRef<string | null>(null);
   const upNextPlaylistIdRef = useRef<string | null>(null);
@@ -758,13 +788,21 @@ function ApuMusicWorkspace() {
     saveAmbientMixState(ambientMixState);
   }, [ambientMixState]);
 
-  const [queueIds, setQueueIds] = useState<string[]>(() => INITIAL_TRACKS.map((t) => t.id));
+  const [queueIds, setQueueIds] = useState<string[]>(() =>
+    initialSavedSession && initialSavedSession.queueIds.length > 0
+      ? initialSavedSession.queueIds
+      : INITIAL_TRACKS.map((t) => t.id)
+  );
   queueIdsRef.current = queueIds;
   autoplayStartIndexRef.current = autoplayStartIndex;
-  const [currentTrackId, setCurrentTrackId] = useState<string>(INITIAL_TRACKS[0].id);
+  const [currentTrackId, setCurrentTrackId] = useState<string>(
+    () => initialSavedSession?.track.id || INITIAL_TRACKS[0].id
+  );
   const [isPlaying, setIsPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(INITIAL_TRACKS[0].duration);
+  const [currentTime, setCurrentTime] = useState<number>(() => initialSavedSession?.positionSec || 0);
+  const [duration, setDuration] = useState<number>(
+    () => initialSavedSession?.durationSec || INITIAL_TRACKS[0].duration
+  );
   const [volume, setVolume] = useState(0.85);
   const [muted, setMuted] = useState(false);
   const [shuffle, setShuffle] = useState(false);
@@ -927,17 +965,21 @@ function ApuMusicWorkspace() {
   }, []);
 
   // Smoothly adapt the entire app's accent color & ambient atmosphere to the currently playing album cover
+  // Debounced slightly so rapid Next/Prev skipping never stalls frames with stale canvas image reads
   useEffect(() => {
     let cancelled = false;
     const isDark = settings.theme === 'dark';
     const seed = `${currentTrack.title}-${currentTrack.artist}-${currentTrack.id}`;
-    void extractAlbumPalette(currentTrack.coverUrl, currentTrack.accentHex, seed).then((palette) => {
-      if (cancelled) return;
-      setAlbumPalette(palette);
-      applyAlbumThemeToRoot(palette, isDark);
-    });
+    const timer = window.setTimeout(() => {
+      void extractAlbumPalette(currentTrack.coverUrl, currentTrack.accentHex, seed).then((palette) => {
+        if (cancelled) return;
+        setAlbumPalette(palette);
+        applyAlbumThemeToRoot(palette, isDark);
+      });
+    }, 180);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [
     currentTrack.id,
@@ -1357,16 +1399,21 @@ function ApuMusicWorkspace() {
     [isOnline, showToast]
   );
 
-  // Auto-fetch live LRCLIB lyrics when switching to a track without embedded lyrics
+  // Auto-fetch live LRCLIB lyrics when switching to a track without embedded lyrics (debounced so rapid Next taps cancel stale fetches)
   useEffect(() => {
     if (
-      isOnline &&
-      currentTrack.lyrics.length === 0 &&
-      !attemptedLyricsRef.current.has(currentTrack.id)
+      !isOnline ||
+      currentTrack.lyrics.length > 0 ||
+      attemptedLyricsRef.current.has(currentTrack.id)
     ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (attemptedLyricsRef.current.has(currentTrack.id)) return;
       attemptedLyricsRef.current.add(currentTrack.id);
       void fetchLiveLyricsForTrack(currentTrack, false);
-    }
+    }, 220);
+    return () => window.clearTimeout(timer);
   }, [currentTrack, isOnline, fetchLiveLyricsForTrack]);
 
   const shouldUseNativeMedia3 = useCallback(
@@ -1406,10 +1453,8 @@ function ApuMusicWorkspace() {
         if (autoPlay) setIsPlaying(true);
 
         try {
-          await nativeSetVolume(muted ? 0 : volume);
-          await nativeSetPlaybackSpeed(playbackSpeed);
-          await nativeSetSkipSilence(skipSilence);
-          await nativePlayTrack({
+          // Fire nativePlayTrack immediately without waiting on 3 sequential IPC round-trips
+          const playPromise = nativePlayTrack({
             id: target.id,
             videoId: target.youtubeVideoId,
             localUri: target.localUri,
@@ -1421,6 +1466,11 @@ function ApuMusicWorkspace() {
             autoPlay,
             quality: bitChordPrefs.audioQualityWifi,
           });
+          // Sync audio parameters non-blocking in parallel
+          void nativeSetVolume(muted ? 0 : volume);
+          void nativeSetPlaybackSpeed(playbackSpeed);
+          void nativeSetSkipSilence(skipSilence);
+          await playPromise;
         } catch (err) {
           console.error('Native Media3 playback error:', err);
           setIsPlaying(false);
@@ -1809,8 +1859,99 @@ function ApuMusicWorkspace() {
     bitChordPrefs.audioQualityWifi,
     automixBeta,
     settings.crossfadeSec,
-    currentTrackId,
   ]);
+
+  // Pre-warm cover art for the next 2 tracks in queue so tapping Next swaps artwork with zero flicker
+  useEffect(() => {
+    const idx = queueIds.indexOf(currentTrackId);
+    if (idx < 0) return;
+    const upcomingIds = queueIds.slice(idx + 1, idx + 3);
+    upcomingIds.forEach((id) => {
+      const t = trackMap.get(id);
+      if (t?.coverUrl) {
+        const img = new Image();
+        img.referrerPolicy = 'no-referrer';
+        img.src = t.coverUrl;
+      }
+    });
+  }, [currentTrackId, queueIds, trackMap]);
+
+  // --- Resume Where You Left Off: Persist active playback track, timestamp & queue across app restarts ---
+  const lastSavedSessionMsRef = useRef<number>(0);
+  const hasUserPlayedThisSessionRef = useRef<boolean>(false);
+  const playbackPersistRef = useRef({
+    track: currentTrack,
+    positionSec: currentTime,
+    durationSec: duration,
+    queueIds,
+    trackMap,
+    autoplayStartIndex,
+    queueSourceLabel,
+  });
+  playbackPersistRef.current = {
+    track: currentTrack,
+    positionSec: currentTime,
+    durationSec: duration,
+    queueIds,
+    trackMap,
+    autoplayStartIndex,
+    queueSourceLabel,
+  };
+
+  // Once playback starts, clear the Home resume banner and mark session active
+  useEffect(() => {
+    if (isPlaying) {
+      hasUserPlayedThisSessionRef.current = true;
+      setResumeCheckpoint((prev) => (prev ? null : prev));
+    }
+  }, [isPlaying]);
+
+  // Throttled save every 4s while playing + immediate save on pause or track switch
+  useEffect(() => {
+    if (!hasUserPlayedThisSessionRef.current) return;
+    const now = Date.now();
+    if (!isPlaying || now - lastSavedSessionMsRef.current >= 4000) {
+      lastSavedSessionMsRef.current = now;
+      savePlaybackSession(playbackPersistRef.current);
+    }
+  }, [currentTrack.id, currentTime, duration, isPlaying, queueIds, autoplayStartIndex, queueSourceLabel]);
+
+  // Flush final checkpoint when app is backgrounded or closed
+  useEffect(() => {
+    const flushSession = () => {
+      if (!hasUserPlayedThisSessionRef.current) return;
+      savePlaybackSession(playbackPersistRef.current);
+    };
+    const onVisChange = () => {
+      if (document.visibilityState === 'hidden') flushSession();
+    };
+    document.addEventListener('visibilitychange', onVisChange);
+    window.addEventListener('pagehide', flushSession);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisChange);
+      window.removeEventListener('pagehide', flushSession);
+    };
+  }, []);
+
+  const handleResumeLastSession = useCallback(() => {
+    if (!resumeCheckpoint) return;
+    const cp = resumeCheckpoint;
+    nativeHaptic('medium');
+    hasUserPlayedThisSessionRef.current = true;
+    setResumeCheckpoint(null);
+    if (cp.queueIds.length > 0) {
+      setQueueIds(cp.queueIds);
+      setAutoplayStartIndex(cp.autoplayStartIndex);
+      setQueueSourceLabel(cp.queueSourceLabel);
+    }
+    void playTrackById(cp.track.id, cp.positionSec, true, cp.track);
+  }, [resumeCheckpoint, playTrackById]);
+
+  const handleDismissResumeCard = useCallback(() => {
+    nativeHaptic('light');
+    setResumeCheckpoint(null);
+    clearPlaybackSession();
+  }, []);
 
   // Keep latest callbacks in refs for stable YouTube & Native Media3 subscriptions
   const ytHandlersRef = useRef({
@@ -5365,6 +5506,9 @@ function ApuMusicWorkspace() {
                 setLibraryFilter('liked');
                 setActiveTab('library');
               }}
+              resumeCheckpoint={resumeCheckpoint}
+              onResumeLastSession={handleResumeLastSession}
+              onDismissResumeCard={handleDismissResumeCard}
             />
           )}
 

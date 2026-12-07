@@ -2029,6 +2029,193 @@ app.get('/api/youtube/up-next', async (req, res) => {
   }
 });
 
+// --- Artist Release Radar (Newest Singles, EPs & Albums from User's Favorite Artists) ---
+interface ReleaseRadarItemServer {
+  id: string;
+  title: string;
+  artist: string;
+  year: string;
+  kind: 'Single' | 'Album' | 'EP' | 'Song';
+  thumbnail: string;
+  videoId?: string;
+  browseId?: string;
+  durationSec?: number;
+}
+
+const releaseRadarCache = new Map<string, { items: ReleaseRadarItemServer[]; artistsChecked: string[]; expiresAt: number }>();
+
+function normalizeReleaseKind(raw?: string): 'Single' | 'Album' | 'EP' | 'Song' {
+  const lower = String(raw || '').toLowerCase();
+  if (lower.includes('ep')) return 'EP';
+  if (lower.includes('album')) return 'Album';
+  if (lower.includes('single')) return 'Single';
+  return 'Song';
+}
+
+function parseReleaseYearNum(raw?: string): number {
+  const m = String(raw || '').match(/\b(19\d{2}|20\d{2})\b/);
+  return m ? Number(m[1]) : 0;
+}
+
+app.get('/api/youtube/release-radar', async (req, res) => {
+  try {
+    const rawArtists = String(req.query.artists || '');
+    const force = req.query.force === '1' || req.query.force === 'true';
+    const artistNames = Array.from(
+      new Set(
+        rawArtists
+          .split(',')
+          .map((a) => a.trim())
+          .filter((a) => a.length >= 2)
+      )
+    ).slice(0, 6);
+
+    if (artistNames.length === 0) {
+      res.json({ items: [], artistsChecked: [], updatedAt: Date.now() });
+      return;
+    }
+
+    const cacheKey = artistNames.map((a) => a.toLowerCase()).sort().join('|');
+    const cached = releaseRadarCache.get(cacheKey);
+    if (!force && cached && cached.expiresAt > Date.now()) {
+      res.json({
+        items: cached.items,
+        artistsChecked: cached.artistsChecked,
+        updatedAt: cached.expiresAt - 15 * 60 * 1000,
+      });
+      return;
+    }
+
+    const currentYear = new Date().getFullYear();
+
+    const perArtistBuckets = await Promise.all(
+      artistNames.map(async (artistName) => {
+        const lowerArtist = artistName.toLowerCase();
+        const primaryToken = lowerArtist.split(/\s+/)[0] || lowerArtist;
+        const [allRes, albumRes] = await Promise.all([
+          searchYouTubeMusicStructured(`${artistName} latest song ${currentYear}`, 'all').catch(() => null),
+          searchYouTubeMusicStructured(`${artistName} new single album`, 'albums').catch(() => null),
+        ]);
+
+        const scored: Array<{ item: ReleaseRadarItemServer; score: number }> = [];
+        const localSeen = new Set<string>();
+
+        const combinedAlbums = [...(albumRes?.albums || []), ...(allRes?.albums || [])];
+        for (const alb of combinedAlbums) {
+          if (!alb.browseId || !alb.title) continue;
+          const key = `alb:${alb.browseId}`;
+          if (localSeen.has(key)) continue;
+          localSeen.add(key);
+
+          const itemArtist = (alb.artist || artistName).trim();
+          const artistMatch =
+            itemArtist.toLowerCase().includes(lowerArtist) ||
+            lowerArtist.includes(itemArtist.toLowerCase()) ||
+            itemArtist.toLowerCase().includes(primaryToken);
+          if (!artistMatch) continue;
+
+          const yrNum = parseReleaseYearNum(alb.year);
+          const kind = normalizeReleaseKind(alb.kind);
+          const recencyScore =
+            yrNum >= currentYear
+              ? 120
+              : yrNum === currentYear - 1
+              ? 100
+              : yrNum === currentYear - 2
+              ? 75
+              : yrNum >= 2020
+              ? 40
+              : 15;
+          const kindBonus = kind === 'Single' ? 18 : kind === 'EP' ? 14 : 10;
+
+          scored.push({
+            score: recencyScore + kindBonus,
+            item: {
+              id: `rr-alb-${alb.browseId}`,
+              title: alb.title,
+              artist: itemArtist,
+              year: yrNum ? String(yrNum) : alb.year || 'New',
+              kind,
+              thumbnail: alb.thumbnail,
+              browseId: alb.browseId,
+            },
+          });
+        }
+
+        for (const song of allRes?.songs || []) {
+          if (!song.videoId || !song.title) continue;
+          const key = `vid:${song.videoId}`;
+          if (localSeen.has(key)) continue;
+          localSeen.add(key);
+
+          const itemArtist = (song.artist || artistName).trim();
+          const artistMatch =
+            itemArtist.toLowerCase().includes(lowerArtist) ||
+            lowerArtist.includes(itemArtist.toLowerCase()) ||
+            itemArtist.toLowerCase().includes(primaryToken);
+          if (!artistMatch) continue;
+
+          scored.push({
+            score: 88,
+            item: {
+              id: `rr-vid-${song.videoId}`,
+              title: song.title,
+              artist: itemArtist,
+              year: String(currentYear),
+              kind: 'Single',
+              thumbnail: song.thumbnail,
+              videoId: song.videoId,
+              durationSec: song.durationSec || 210,
+            },
+          });
+        }
+
+        scored.sort((a, b) => b.score - a.score);
+        return scored.slice(0, 4).map((s) => s.item);
+      })
+    );
+
+    // Round-robin interleave across artists so every followed artist appears up front
+    const merged: ReleaseRadarItemServer[] = [];
+    const seenKeys = new Set<string>();
+    for (let round = 0; round < 4; round++) {
+      for (const bucket of perArtistBuckets) {
+        const candidate = bucket[round];
+        if (!candidate) continue;
+        const dedupeKey = `${candidate.title.toLowerCase().replace(/[^a-z0-9]+/g, '')}::${candidate.artist
+          .toLowerCase()
+          .split(/[,&]/)[0]
+          .trim()}`;
+        if (seenKeys.has(dedupeKey)) continue;
+        seenKeys.add(dedupeKey);
+        merged.push(candidate);
+        if (merged.length >= 16) break;
+      }
+      if (merged.length >= 16) break;
+    }
+
+    const now = Date.now();
+    releaseRadarCache.set(cacheKey, {
+      items: merged,
+      artistsChecked: artistNames,
+      expiresAt: now + 15 * 60 * 1000,
+    });
+    if (releaseRadarCache.size > 40) {
+      const firstKey = releaseRadarCache.keys().next().value;
+      if (firstKey) releaseRadarCache.delete(firstKey);
+    }
+
+    res.json({
+      items: merged,
+      artistsChecked: artistNames,
+      updatedAt: now,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unable to load Release Radar.';
+    res.status(502).json({ error: message, items: [] });
+  }
+});
+
 // --- GitHub Latest App Release Checker (Direct APK & Auto-Update Feed) ---
 interface CachedGitHubRelease {
   tagName: string;

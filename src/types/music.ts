@@ -196,6 +196,18 @@ export interface UpNextChip {
   mode?: 'all' | 'familiar' | 'discover' | 'popular' | 'native';
 }
 
+export interface ReleaseRadarItem {
+  id: string;
+  title: string;
+  artist: string;
+  year: string;
+  kind: 'Single' | 'Album' | 'EP' | 'Song';
+  thumbnail: string;
+  videoId?: string;
+  browseId?: string;
+  durationSec?: number;
+}
+
 export interface ScrobbleEntry {
   id: string;
   trackId: string;

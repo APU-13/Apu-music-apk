@@ -137,6 +137,9 @@ public class ApuPlaybackService extends MediaSessionService {
     private MediaSession mediaSession;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService ioExecutor = Executors.newCachedThreadPool();
+    private final ExecutorService artworkExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService preloadExecutor = Executors.newFixedThreadPool(2);
+    private volatile int preloadGeneration = 0;
     private final Random random = new Random();
 
     private PowerManager.WakeLock wakeLock;
@@ -267,6 +270,54 @@ public class ApuPlaybackService extends MediaSessionService {
         if (!staticAutomixEnabled) {
             resetAutoMixVisualsAndVolume();
         }
+        scheduleImmediateUpcomingPreload(300L);
+    }
+
+    private void scheduleImmediateUpcomingPreload(long delayMs) {
+        final int pGen = ++preloadGeneration;
+        mainHandler.postDelayed(() -> {
+            if (pGen != preloadGeneration) return;
+            final String activeId = currentTrackId;
+            final String quality = currentQuality;
+            final List<QueueEntry> targets = new ArrayList<>(2);
+            synchronized (STATIC_QUEUE_LOCK) {
+                int size = staticQueue.size();
+                if (size == 0) return;
+                int curIdx = -1;
+                for (int i = 0; i < size; i++) {
+                    if (staticQueue.get(i).id.equals(activeId)) {
+                        curIdx = i;
+                        break;
+                    }
+                }
+                int base = curIdx >= 0 ? curIdx : 0;
+                for (int step = 1; step <= 2; step++) {
+                    int idx = base + step;
+                    if (idx >= size) {
+                        if ("all".equals(staticRepeatMode) && size > 1) {
+                            idx = idx % size;
+                        } else {
+                            break;
+                        }
+                    }
+                    QueueEntry e = staticQueue.get(idx);
+                    if (e != null && !e.id.equals(activeId) && !e.videoId.isEmpty() && e.localUri.isEmpty()) {
+                        targets.add(e);
+                    }
+                }
+            }
+            for (final QueueEntry target : targets) {
+                preloadExecutor.execute(() -> {
+                    if (pGen != preloadGeneration) return;
+                    try {
+                        if (ApuDownloadManager.getLocalFileIfDownloaded(ApuPlaybackService.this, target.id, target.videoId) != null) {
+                            return;
+                        }
+                        ApuStreamExtractor.resolveAudioStream(ApuPlaybackService.this, target.videoId, quality);
+                    } catch (Exception ignored) {}
+                });
+            }
+        }, Math.max(0L, delayMs));
     }
 
     @Override
@@ -284,13 +335,13 @@ public class ApuPlaybackService extends MediaSessionService {
             .setDefaultRequestProperties(defaultHeaders);
         DefaultDataSource.Factory dataSourceFactory = new DefaultDataSource.Factory(this, okHttpFactory);
 
-        // Generous audio buffer so Android Doze/mobile radio sleep never starves audio after 3 minutes!
+        // Fast 350ms cold-start onset for instant Next/Prev skipping + deep 35s-120s buffer for Doze/screen-off stability!
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 35_000,   // minBufferMs
                 120_000,  // maxBufferMs (2 full minutes buffered ahead!)
-                1_200,    // bufferForPlaybackMs
-                2_500     // bufferForPlaybackAfterRebufferMs
+                350,      // bufferForPlaybackMs (instant onset on Next/Prev tap!)
+                900       // bufferForPlaybackAfterRebufferMs
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .build();
@@ -1057,7 +1108,14 @@ public class ApuPlaybackService extends MediaSessionService {
         plannedNextEntry = null;
 
         if (!preserveAutoMixFadeIn) {
-            mainHandler.post(this::resetAutoMixVisualsAndVolume);
+            mainHandler.post(() -> {
+                if (gen != loadGeneration) return;
+                resetAutoMixVisualsAndVolume();
+                // Cut old song audio immediately on manual skip so Next/Prev feels crisp & zero-lag!
+                if (exoPlayer != null && exoPlayer.isPlaying()) {
+                    exoPlayer.pause();
+                }
+            });
         }
 
         acquirePowerLocks();
@@ -1083,7 +1141,7 @@ public class ApuPlaybackService extends MediaSessionService {
                     playableUri = Uri.parse(directUrl);
                 }
 
-                // 4. YouTube / YouTube Music videoId -> Native NewPipeExtractor resolution (uses pre-resolved cache!)
+                // 4. YouTube / YouTube Music videoId -> Native NewPipeExtractor resolution (0ms hit when pre-resolved!)
                 if (playableUri == null && !currentVideoId.isEmpty()) {
                     ApuStreamExtractor.StreamResult res = ApuStreamExtractor.resolveAudioStream(
                         this,
@@ -1097,25 +1155,17 @@ public class ApuPlaybackService extends MediaSessionService {
                     throw new Exception("No audio source available for track");
                 }
 
-                // Load & safely downscale cover art (<=384px) so Notification & Widget Binder IPC NEVER hit TransactionTooLargeException or OOM!
-                byte[] artBytes = fetchArtworkBytes(coverUrl);
-                Bitmap artBmp = decodeScaledArtwork(artBytes, 384);
-                byte[] safeMetaArtBytes = (artBytes != null && artBytes.length <= 384 * 1024) ? artBytes : null;
-
                 if (gen != loadGeneration) return;
 
                 final Uri finalUri = playableUri;
-                final Bitmap finalBmp = artBmp;
+                // START AUDIO IMMEDIATELY! Do NOT block playback waiting for cover art JPEG download!
                 mainHandler.post(() -> {
                     if (gen != loadGeneration || exoPlayer == null) return;
-                    currentArtBitmap = finalBmp;
                     MediaMetadata.Builder metaBuilder = new MediaMetadata.Builder()
                         .setTitle(currentTitle)
                         .setArtist(currentArtist)
                         .setAlbumTitle(album != null ? album : "APU Music");
-                    if (safeMetaArtBytes != null && safeMetaArtBytes.length > 0) {
-                        metaBuilder.setArtworkData(safeMetaArtBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER);
-                    } else if (coverUrl != null && coverUrl.startsWith("http")) {
+                    if (coverUrl != null && coverUrl.startsWith("http")) {
                         metaBuilder.setArtworkUri(Uri.parse(coverUrl));
                     }
 
@@ -1138,15 +1188,32 @@ public class ApuPlaybackService extends MediaSessionService {
                     exoPlayer.prepare();
                     exoPlayer.setPlayWhenReady(autoPlay);
                     promoteToForeground();
-                    ApuMusicWidgetProvider.updateAllWidgets(
-                        ApuPlaybackService.this,
-                        currentTitle,
-                        currentArtist,
-                        autoPlay,
-                        currentArtBitmap
-                    );
                     emitState();
+                    // Proactively pre-resolve the next 2 tracks immediately for zero-lag subsequent skips!
+                    scheduleImmediateUpcomingPreload(400L);
                 });
+
+                // Load & safely downscale cover art asynchronously AFTER audio playback has already begun
+                if (coverUrl != null && !coverUrl.isEmpty()) {
+                    artworkExecutor.execute(() -> {
+                        if (gen != loadGeneration) return;
+                        byte[] artBytes = fetchArtworkBytes(coverUrl);
+                        Bitmap artBmp = decodeScaledArtwork(artBytes, 384);
+                        if (gen != loadGeneration || artBmp == null) return;
+                        mainHandler.post(() -> {
+                            if (gen != loadGeneration) return;
+                            currentArtBitmap = artBmp;
+                            updateForegroundNotificationIfActive();
+                            ApuMusicWidgetProvider.updateAllWidgets(
+                                ApuPlaybackService.this,
+                                currentTitle,
+                                currentArtist,
+                                exoPlayer != null && (exoPlayer.isPlaying() || exoPlayer.getPlayWhenReady()),
+                                currentArtBitmap
+                            );
+                        });
+                    });
+                }
             } catch (Exception e) {
                 Log.e(TAG, "Failed to resolve & play track: " + e.getMessage(), e);
                 if (gen != loadGeneration) return;
@@ -1504,6 +1571,10 @@ public class ApuPlaybackService extends MediaSessionService {
                 exoPlayer.release();
                 exoPlayer = null;
             }
+        } catch (Throwable ignored) {}
+        try {
+            artworkExecutor.shutdownNow();
+            preloadExecutor.shutdownNow();
         } catch (Throwable ignored) {}
         if (activeInstance == this) {
             activeInstance = null;
