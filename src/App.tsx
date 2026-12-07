@@ -1149,28 +1149,50 @@ function ApuMusicWorkspace() {
       if (acc) setNativeAccount(acc);
     });
 
+    let cancelled = false;
+    let unlockSyncTimer: number | null = null;
+
     const syncActiveNativeState = () => {
-      void nativeGetPlaybackState().then((snap) => {
-        if (!snap?.active || !snap.trackId) return;
-        loadedNativeTrackIdRef.current = snap.trackId;
-        setCurrentTrackId(snap.trackId);
-        setIsPlaying(snap.isPlaying);
-        if (snap.durationSec > 1) setDuration(snap.durationSec);
-        if (snap.positionSec >= 0) {
-          lastRenderedTimeRef.current = snap.positionSec;
-          setCurrentTime(snap.positionSec);
-        }
-      });
+      void nativeGetPlaybackState()
+        .then((snap) => {
+          if (cancelled || !snap?.active || !snap.trackId) return;
+          loadedNativeTrackIdRef.current = snap.trackId;
+          setCurrentTrackId(snap.trackId);
+          setIsPlaying(snap.isPlaying);
+          if (snap.durationSec > 1) setDuration(snap.durationSec);
+          if (snap.positionSec >= 0) {
+            lastRenderedTimeRef.current = snap.positionSec;
+            setCurrentTime(snap.positionSec);
+          }
+        })
+        .catch(() => {
+          // Ignore transient bridge errors while WebView resumes from screen-off sleep
+        });
     };
 
     syncActiveNativeState();
     const onVisChange = () => {
+      if (unlockSyncTimer !== null) {
+        window.clearTimeout(unlockSyncTimer);
+        unlockSyncTimer = null;
+      }
       if (document.visibilityState === 'visible') {
-        syncActiveNativeState();
+        unlockSyncTimer = window.setTimeout(() => {
+          unlockSyncTimer = null;
+          if (!cancelled && document.visibilityState === 'visible') {
+            syncActiveNativeState();
+          }
+        }, 180);
       }
     };
     document.addEventListener('visibilitychange', onVisChange);
-    return () => document.removeEventListener('visibilitychange', onVisChange);
+    return () => {
+      cancelled = true;
+      if (unlockSyncTimer !== null) {
+        window.clearTimeout(unlockSyncTimer);
+      }
+      document.removeEventListener('visibilitychange', onVisChange);
+    };
   }, [refreshOfflineVault]);
 
   // Parse deep-link query params (?track=..., ?jam=..., ?mood=...) on startup

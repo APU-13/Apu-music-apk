@@ -131,6 +131,7 @@ public class ApuPlaybackService extends MediaSessionService {
 
     private static volatile ApuPlaybackService activeInstance;
     private static volatile PlaybackEventListener listener;
+    private static volatile boolean uiVisible = true;
 
     private ExoPlayer exoPlayer;
     private MediaSession mediaSession;
@@ -162,6 +163,15 @@ public class ApuPlaybackService extends MediaSessionService {
     private volatile boolean isTransitioningTrack = false;
     private volatile float userVolume = 1.0f;
 
+    // Thread-safe volatile mirror of ExoPlayer state so Capacitor/Widget/Activity callers
+    // NEVER touch ExoPlayer off the Android Main Looper thread (fixes IllegalStateException crash on unlock/reopen!)
+    private volatile boolean cachedIsPlaying = false;
+    private volatile boolean cachedIsBuffering = false;
+    private volatile double cachedPositionSec = 0.0;
+    private volatile double cachedDurationSec = 0.0;
+    private volatile long cachedPositionAtElapsedMs = 0L;
+    private volatile float cachedPlaybackSpeed = 1.0f;
+
     // Proactive next-track pre-resolution & native AutoMix state
     private volatile String preloadedForTrackId = "";
     private volatile String automixTriggeredForTrackId = "";
@@ -176,16 +186,39 @@ public class ApuPlaybackService extends MediaSessionService {
         @Override
         public void run() {
             boolean fastTick = false;
-            if (exoPlayer != null) {
-                fastTick = tickAutoMixAndPreload();
-                emitState();
+            try {
+                if (exoPlayer != null) {
+                    fastTick = tickAutoMixAndPreload();
+                    syncCachedStateOnMainThread();
+                    if (uiVisible) {
+                        emitState();
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "progressTicker guard caught: " + t.getMessage());
             }
-            mainHandler.postDelayed(this, fastTick ? 220 : 550);
+            mainHandler.postDelayed(this, fastTick ? 220 : (uiVisible ? 550 : 1200));
         }
     };
 
     public static void setListener(PlaybackEventListener l) {
         listener = l;
+    }
+
+    public static void clearListenerIfMatches(PlaybackEventListener l) {
+        if (listener == l) {
+            listener = null;
+        }
+    }
+
+    public static void setUiVisible(boolean visible) {
+        uiVisible = visible;
+        if (visible) {
+            ApuPlaybackService svc = activeInstance;
+            if (svc != null) {
+                svc.emitStateNow();
+            }
+        }
     }
 
     public static ApuPlaybackService getInstance() {
@@ -729,23 +762,59 @@ public class ApuPlaybackService extends MediaSessionService {
             );
         }
 
-        if (currentArtBitmap != null) {
+        if (currentArtBitmap != null && !currentArtBitmap.isRecycled()) {
             builder.setLargeIcon(currentArtBitmap);
         }
         return builder.build();
     }
 
+    private Notification buildMinimalFallbackNotification() {
+        Intent openIntent = new Intent(this, MainActivity.class);
+        openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            piFlags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        PendingIntent contentIntent = PendingIntent.getActivity(this, 0, openIntent, piFlags);
+        return new NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(currentTitle != null && !currentTitle.isEmpty() ? currentTitle : "APU Music")
+            .setContentText(currentArtist != null && !currentArtist.isEmpty() ? currentArtist : "Playing audio")
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentIntent(contentIntent)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build();
+    }
+
     private void promoteToForeground() {
+        Notification notif;
         try {
-            Notification notif = buildForegroundNotification();
+            notif = buildForegroundNotification();
+        } catch (Throwable t) {
+            Log.w(TAG, "buildForegroundNotification fallback: " + t.getMessage());
+            notif = buildMinimalFallbackNotification();
+        }
+        try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(FOREGROUND_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
             } else {
                 startForeground(FOREGROUND_NOTIF_ID, notif);
             }
             isInForeground = true;
-        } catch (Exception e) {
+        } catch (Throwable e) {
             Log.w(TAG, "startForeground warning: " + e.getMessage());
+            // Last-resort minimal foreground notification so Android 12-16 never throws ForegroundServiceDidNotStartInTimeException
+            try {
+                Notification fallback = buildMinimalFallbackNotification();
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(FOREGROUND_NOTIF_ID, fallback, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                } else {
+                    startForeground(FOREGROUND_NOTIF_ID, fallback);
+                }
+                isInForeground = true;
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -756,7 +825,7 @@ public class ApuPlaybackService extends MediaSessionService {
             if (nm != null) {
                 nm.notify(FOREGROUND_NOTIF_ID, buildForegroundNotification());
             }
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     }
 
     @Override
@@ -1028,14 +1097,10 @@ public class ApuPlaybackService extends MediaSessionService {
                     throw new Exception("No audio source available for track");
                 }
 
-                // Load cover art bytes asynchronously for crisp Android lock-screen notification art
+                // Load & safely downscale cover art (<=384px) so Notification & Widget Binder IPC NEVER hit TransactionTooLargeException or OOM!
                 byte[] artBytes = fetchArtworkBytes(coverUrl);
-                Bitmap artBmp = null;
-                if (artBytes != null && artBytes.length > 0) {
-                    try {
-                        artBmp = BitmapFactory.decodeByteArray(artBytes, 0, artBytes.length);
-                    } catch (Throwable ignored) {}
-                }
+                Bitmap artBmp = decodeScaledArtwork(artBytes, 384);
+                byte[] safeMetaArtBytes = (artBytes != null && artBytes.length <= 384 * 1024) ? artBytes : null;
 
                 if (gen != loadGeneration) return;
 
@@ -1048,8 +1113,8 @@ public class ApuPlaybackService extends MediaSessionService {
                         .setTitle(currentTitle)
                         .setArtist(currentArtist)
                         .setAlbumTitle(album != null ? album : "APU Music");
-                    if (artBytes != null && artBytes.length > 0) {
-                        metaBuilder.setArtworkData(artBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER);
+                    if (safeMetaArtBytes != null && safeMetaArtBytes.length > 0) {
+                        metaBuilder.setArtworkData(safeMetaArtBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER);
                     } else if (coverUrl != null && coverUrl.startsWith("http")) {
                         metaBuilder.setArtworkUri(Uri.parse(coverUrl));
                     }
@@ -1146,8 +1211,42 @@ public class ApuPlaybackService extends MediaSessionService {
                     if (bytes.length <= 2 * 1024 * 1024) return bytes;
                 }
             }
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
         return null;
+    }
+
+    private Bitmap decodeScaledArtwork(byte[] bytes, int maxDimPx) {
+        if (bytes == null || bytes.length == 0) return null;
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+            int inSample = 1;
+            int maxSrc = Math.max(bounds.outWidth, bounds.outHeight);
+            while (maxSrc / inSample > maxDimPx * 2) {
+                inSample *= 2;
+            }
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = Math.max(1, inSample);
+            opts.inPreferredConfig = Bitmap.Config.RGB_565;
+            Bitmap decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
+            if (decoded == null) return null;
+            int w = decoded.getWidth();
+            int h = decoded.getHeight();
+            if (w > maxDimPx || h > maxDimPx) {
+                float scale = Math.min((float) maxDimPx / w, (float) maxDimPx / h);
+                int nw = Math.max(1, Math.round(w * scale));
+                int nh = Math.max(1, Math.round(h * scale));
+                Bitmap scaled = Bitmap.createScaledBitmap(decoded, nw, nh, true);
+                if (scaled != decoded) {
+                    decoded.recycle();
+                }
+                return scaled;
+            }
+            return decoded;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     public void pause() {
@@ -1209,19 +1308,24 @@ public class ApuPlaybackService extends MediaSessionService {
     }
 
     public void setPlaybackSpeed(float speed) {
+        final float clamped = Math.max(0.5f, Math.min(2.0f, speed));
+        cachedPlaybackSpeed = clamped;
         mainHandler.post(() -> {
-            if (exoPlayer != null) {
-                float clamped = Math.max(0.5f, Math.min(2.0f, speed));
-                exoPlayer.setPlaybackParameters(new PlaybackParameters(clamped));
-            }
+            try {
+                if (exoPlayer != null) {
+                    exoPlayer.setPlaybackParameters(new PlaybackParameters(clamped));
+                }
+            } catch (Throwable ignored) {}
         });
     }
 
     public void setSkipSilence(boolean enabled) {
         mainHandler.post(() -> {
-            if (exoPlayer != null) {
-                exoPlayer.setSkipSilenceEnabled(enabled);
-            }
+            try {
+                if (exoPlayer != null) {
+                    exoPlayer.setSkipSilenceEnabled(enabled);
+                }
+            } catch (Throwable ignored) {}
         });
     }
 
@@ -1239,12 +1343,21 @@ public class ApuPlaybackService extends MediaSessionService {
         releaseAudioEffects();
         try {
             hardwareEq = new Equalizer(0, sessionId);
-            bassBoost = new BassBoost(0, sessionId);
-            loudnessEnhancer = new LoudnessEnhancer(sessionId);
-            syncHardwareAudioEffects();
-        } catch (Exception e) {
-            Log.w(TAG, "Hardware AudioEffect unavailable: " + e.getMessage());
+        } catch (Throwable e) {
+            hardwareEq = null;
+            Log.w(TAG, "Hardware Equalizer unavailable: " + e.getMessage());
         }
+        try {
+            bassBoost = new BassBoost(0, sessionId);
+        } catch (Throwable e) {
+            bassBoost = null;
+        }
+        try {
+            loudnessEnhancer = new LoudnessEnhancer(sessionId);
+        } catch (Throwable e) {
+            loudnessEnhancer = null;
+        }
+        syncHardwareAudioEffects();
     }
 
     private void syncHardwareAudioEffects() {
@@ -1253,47 +1366,75 @@ public class ApuPlaybackService extends MediaSessionService {
                 hardwareEq.setEnabled(eqEnabled);
                 short numBands = hardwareEq.getNumberOfBands();
                 short[] range = hardwareEq.getBandLevelRange();
-                short minMb = range[0];
-                short maxMb = range[1];
-                for (short b = 0; b < numBands; b++) {
-                    int idx = Math.min(pendingEqGains.length - 1, (b * pendingEqGains.length) / Math.max(1, numBands));
-                    short targetMb = (short) Math.max(minMb, Math.min(maxMb, Math.round(pendingEqGains[idx] * 100.0)));
-                    hardwareEq.setBandLevel(b, targetMb);
+                if (range != null && range.length >= 2) {
+                    short minMb = range[0];
+                    short maxMb = range[1];
+                    for (short b = 0; b < numBands; b++) {
+                        int idx = Math.min(pendingEqGains.length - 1, (b * pendingEqGains.length) / Math.max(1, numBands));
+                        short targetMb = (short) Math.max(minMb, Math.min(maxMb, Math.round(pendingEqGains[idx] * 100.0)));
+                        hardwareEq.setBandLevel(b, targetMb);
+                    }
                 }
             }
+        } catch (Throwable ignored) {}
+        try {
             if (bassBoost != null && bassBoost.getStrengthSupported()) {
                 bassBoost.setEnabled(eqEnabled && pendingBassBoost > 0);
                 bassBoost.setStrength((short) pendingBassBoost);
             }
+        } catch (Throwable ignored) {}
+        try {
             if (loudnessEnhancer != null) {
                 int targetGainMb = (int) Math.round(pendingLoudnessDb * 100.0);
                 loudnessEnhancer.setEnabled(eqEnabled && targetGainMb != 0);
                 loudnessEnhancer.setTargetGain(targetGainMb);
             }
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     }
 
     private void releaseAudioEffects() {
-        try { if (hardwareEq != null) hardwareEq.release(); } catch (Exception ignored) {}
-        try { if (bassBoost != null) bassBoost.release(); } catch (Exception ignored) {}
-        try { if (loudnessEnhancer != null) loudnessEnhancer.release(); } catch (Exception ignored) {}
+        try { if (hardwareEq != null) hardwareEq.release(); } catch (Throwable ignored) {}
+        try { if (bassBoost != null) bassBoost.release(); } catch (Throwable ignored) {}
+        try { if (loudnessEnhancer != null) loudnessEnhancer.release(); } catch (Throwable ignored) {}
         hardwareEq = null;
         bassBoost = null;
         loudnessEnhancer = null;
     }
 
+    private void syncCachedStateOnMainThread() {
+        if (exoPlayer == null) return;
+        try {
+            boolean playing = exoPlayer.isPlaying();
+            boolean buffering = exoPlayer.getPlaybackState() == Player.STATE_BUFFERING;
+            double pos = Math.max(0.0, exoPlayer.getCurrentPosition() / 1000.0);
+            long rawDur = exoPlayer.getDuration();
+            double dur = rawDur == C.TIME_UNSET ? 0.0 : Math.max(0.0, rawDur / 1000.0);
+            cachedIsPlaying = playing;
+            cachedIsBuffering = buffering;
+            cachedPositionSec = pos;
+            cachedDurationSec = dur;
+            cachedPositionAtElapsedMs = SystemClock.elapsedRealtime();
+        } catch (Throwable ignored) {}
+    }
+
+    // Thread-safe getters (safe to call from CapacitorPlugins background thread, Widgets, Receivers & MainActivity!)
     public boolean isPlaying() {
-        return exoPlayer != null && exoPlayer.isPlaying();
+        return cachedIsPlaying;
     }
 
     public double getPositionSec() {
-        return exoPlayer != null ? Math.max(0, exoPlayer.getCurrentPosition() / 1000.0) : 0.0;
+        double base = cachedPositionSec;
+        if (cachedIsPlaying && cachedPositionAtElapsedMs > 0L) {
+            double deltaSec = Math.max(0.0, (SystemClock.elapsedRealtime() - cachedPositionAtElapsedMs) / 1000.0) * cachedPlaybackSpeed;
+            double estimated = base + deltaSec;
+            double dur = cachedDurationSec;
+            return dur > 0.0 ? Math.min(dur, estimated) : estimated;
+        }
+        return base;
     }
 
     public double getDurationSec() {
-        if (exoPlayer == null) return 0.0;
-        long d = exoPlayer.getDuration();
-        return d == C.TIME_UNSET ? 0.0 : Math.max(0, d / 1000.0);
+        return cachedDurationSec;
     }
 
     public String getCurrentTrackId() {
@@ -1309,51 +1450,61 @@ public class ApuPlaybackService extends MediaSessionService {
     }
 
     public Bitmap getCurrentArtBitmap() {
-        return currentArtBitmap;
+        Bitmap bmp = currentArtBitmap;
+        return (bmp != null && !bmp.isRecycled()) ? bmp : null;
     }
 
     public boolean isBuffering() {
-        return exoPlayer != null && exoPlayer.getPlaybackState() == Player.STATE_BUFFERING;
+        return cachedIsBuffering;
     }
 
     public void emitStateNow() {
-        mainHandler.post(this::emitState);
+        mainHandler.post(() -> {
+            syncCachedStateOnMainThread();
+            emitState();
+        });
     }
 
     private void emitState() {
+        syncCachedStateOnMainThread();
         PlaybackEventListener l = listener;
         if (l == null || exoPlayer == null) return;
-        boolean playing = exoPlayer.isPlaying();
-        boolean buffering = exoPlayer.getPlaybackState() == Player.STATE_BUFFERING;
-        double pos = Math.max(0, exoPlayer.getCurrentPosition() / 1000.0);
-        long rawDur = exoPlayer.getDuration();
-        double dur = rawDur == C.TIME_UNSET ? 0.0 : Math.max(0, rawDur / 1000.0);
-        l.onPlaybackUpdate(
-            playing,
-            buffering,
-            pos,
-            dur,
-            currentTrackId,
-            automixActive,
-            automixPhase,
-            automixNextTitle
-        );
+        try {
+            l.onPlaybackUpdate(
+                cachedIsPlaying,
+                cachedIsBuffering,
+                cachedPositionSec,
+                cachedDurationSec,
+                currentTrackId,
+                automixActive,
+                automixPhase,
+                automixNextTitle
+            );
+        } catch (Throwable t) {
+            Log.w(TAG, "emitState listener guard: " + t.getMessage());
+        }
     }
 
     @Override
     public void onDestroy() {
         mainHandler.removeCallbacks(progressTicker);
         isTransitioningTrack = false;
+        cachedIsPlaying = false;
+        cachedIsBuffering = false;
         releasePowerLocks();
         releaseAudioEffects();
-        if (mediaSession != null) {
-            mediaSession.release();
-            mediaSession = null;
-        }
-        if (exoPlayer != null) {
-            exoPlayer.release();
-            exoPlayer = null;
-        }
+        try {
+            if (mediaSession != null) {
+                mediaSession.release();
+                mediaSession = null;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (exoPlayer != null) {
+                exoPlayer.release();
+                exoPlayer = null;
+            }
+        } catch (Throwable ignored) {}
         if (activeInstance == this) {
             activeInstance = null;
         }

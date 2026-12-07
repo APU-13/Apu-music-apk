@@ -111,7 +111,11 @@ jobs:
           body: |
             Standalone signed Android APK for **APU Music 1.9** by **APU**.
 
+            ### Critical Stability Fix (Android 10–16)
+            - **Fixed Lock-Screen Unlock & Reopen Crash Loop** — Eliminated Media3 `ExoPlayer` wrong-thread crashes when unlocking the phone or reopening the app during background playback, added Android 10–16 WebView renderer recovery (`onRenderProcessGone`), downscaled notification/widget cover artwork to prevent Binder/OOM crashes, paused screen-off WebView bridge spam, and hardened foreground service startup & `MainActivity` lifecycle handling.
+
             ### What's Inside
+            - **Persistent Light/Dark Theme & Apple Spring Animations** — Theme toggle saved across sessions, compact expandable Lyrics Tools card, smooth spring tap interactions, and auto-dismissing 5s Vertical Canvas toggle
             - **Vertical Playable Canvas & Video Switcher** — Official tall motion art with H.264 stream selection & verified YouTube Shorts fallback
             - **60fps Word-by-Word Glow Lyrics** — Syllable-synced glowing lyrics with per-song timing offset, **Karaoke Vocal Remover**, and **Live Translation / Romanization**
             - **Vibe Reels & Instant Hum / Song ID** — 30-second vertical music discovery feed and instant humming/lyric song recognition

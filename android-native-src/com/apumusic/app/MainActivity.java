@@ -11,9 +11,11 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
 import android.provider.Settings;
+import android.util.Log;
 import android.view.View;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import androidx.core.app.ActivityCompat;
@@ -21,16 +23,22 @@ import androidx.core.content.ContextCompat;
 import androidx.core.view.WindowCompat;
 import androidx.media3.common.util.UnstableApi;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebViewClient;
 import java.security.Security;
 import org.conscrypt.Conscrypt;
 
 @UnstableApi
 public class MainActivity extends BridgeActivity {
+    private static final String TAG = "ApuMainActivity";
+    private boolean renderRecoveryClientInstalled = false;
+
     @Override
     public void onCreate(Bundle savedInstanceState) {
-        // Install Conscrypt TLS provider for modern HTTP/2 & TLS 1.3 compatibility
+        // Install Conscrypt TLS provider once per process for modern HTTP/2 & TLS 1.3 compatibility
         try {
-            Security.insertProviderAt(Conscrypt.newProvider(), 1);
+            if (Security.getProvider("Conscrypt") == null) {
+                Security.insertProviderAt(Conscrypt.newProvider(), 1);
+            }
         } catch (Throwable ignored) {}
 
         // Register APU Music's full native Android engine plugin BEFORE super.onCreate()
@@ -38,27 +46,32 @@ public class MainActivity extends BridgeActivity {
 
         super.onCreate(savedInstanceState);
 
-        // Enforce GPU hardware acceleration for 60/120fps smooth scrolling & UI animations
-        getWindow().setFlags(
-            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
-            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
-        );
+        try {
+            // Enforce Window-level GPU hardware acceleration (do NOT force WebView.LAYER_TYPE_HARDWARE,
+            // which causes Mali/Adreno GPU surface-lost crashes on Android 10-15 when unlocking the screen!)
+            getWindow().setFlags(
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+            );
 
-        // Keep WebView cleanly inset between Android status bar & navigation/gesture bar so Now Playing never clips!
-        WindowCompat.setDecorFitsSystemWindows(getWindow(), true);
-        getWindow().setStatusBarColor(Color.BLACK);
-        getWindow().setNavigationBarColor(Color.BLACK);
+            // Keep WebView cleanly inset between Android status bar & navigation/gesture bar so Now Playing never clips!
+            WindowCompat.setDecorFitsSystemWindows(getWindow(), true);
+            getWindow().setStatusBarColor(Color.BLACK);
+            getWindow().setNavigationBarColor(Color.BLACK);
+        } catch (Throwable ignored) {}
 
         // Request Android 13+ notification permission so Media3 lock-screen & notification controls show immediately
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED) {
-                ActivityCompat.requestPermissions(
-                    this,
-                    new String[] { Manifest.permission.POST_NOTIFICATIONS },
-                    1001
-                );
-            }
+            try {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                    ActivityCompat.requestPermissions(
+                        this,
+                        new String[] { Manifest.permission.POST_NOTIFICATIONS },
+                        1001
+                    );
+                }
+            } catch (Throwable ignored) {}
         }
 
         // Request Android battery optimization exemption once so OEM power managers never kill audio when screen is off
@@ -83,14 +96,64 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onStart() {
         super.onStart();
-        if (getBridge() != null && getBridge().getWebView() != null) {
+        configureWebViewSafely();
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        ApuPlaybackService.setUiVisible(true);
+        try {
+            if (getBridge() != null && getBridge().getWebView() != null) {
+                getBridge().getWebView().onResume();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    @Override
+    public void onPause() {
+        ApuPlaybackService.setUiVisible(false);
+        super.onPause();
+    }
+
+    private void configureWebViewSafely() {
+        try {
+            if (getBridge() == null || getBridge().getWebView() == null) return;
             WebView webView = getBridge().getWebView();
             webView.setBackgroundColor(Color.BLACK);
-            // Force GPU-backed WebView layer and remove heavy overscroll glow jank
-            webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+            // Use LAYER_TYPE_NONE so Chromium manages GPU surfaces natively across lock/unlock transitions!
+            webView.setLayerType(View.LAYER_TYPE_NONE, null);
             webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
-            CookieManager.getInstance().setAcceptCookie(true);
-            CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
+
+            // Prevent Android 10-16 background Low-Memory-Killer WebView renderer kills from crashing the entire app on unlock!
+            if (!renderRecoveryClientInstalled) {
+                renderRecoveryClientInstalled = true;
+                webView.setWebViewClient(new BridgeWebViewClient(getBridge()) {
+                    @Override
+                    public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                        boolean didCrash = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                            && detail != null
+                            && detail.didCrash();
+                        Log.w(TAG, "WebView render process gone (didCrash=" + didCrash + ") — recovering gracefully without killing music!");
+                        try {
+                            if (!isFinishing() && !isDestroyed()) {
+                                runOnUiThread(() -> {
+                                    try {
+                                        recreate();
+                                    } catch (Throwable ignored) {}
+                                });
+                            }
+                        } catch (Throwable ignored) {}
+                        return true; // Returning true prevents Android from terminating the entire process!
+                    }
+                });
+            }
+
+            try {
+                CookieManager.getInstance().setAcceptCookie(true);
+                CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
+            } catch (Throwable ignored) {}
+
             WebSettings settings = webView.getSettings();
             settings.setMediaPlaybackRequiresUserGesture(false);
             settings.setJavaScriptEnabled(true);
@@ -104,22 +167,26 @@ public class MainActivity extends BridgeActivity {
             settings.setSupportZoom(false);
             settings.setBuiltInZoomControls(false);
             settings.setDisplayZoomControls(false);
+        } catch (Throwable t) {
+            Log.w(TAG, "WebView config guard: " + t.getMessage());
         }
     }
 
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        if (getBridge() != null && getBridge().getWebView() != null && getBridge().getWebView().canGoBack()) {
-            getBridge().getWebView().goBack();
-            return;
-        }
-        // Keep music playing seamlessly in the background when user leaves the app via Back!
-        ApuPlaybackService svc = ApuPlaybackService.getInstance();
-        if (svc != null && svc.isPlaying()) {
-            moveTaskToBack(true);
-            return;
-        }
+        try {
+            if (getBridge() != null && getBridge().getWebView() != null && getBridge().getWebView().canGoBack()) {
+                getBridge().getWebView().goBack();
+                return;
+            }
+            // Keep music playing seamlessly in the background when user leaves the app via Back!
+            ApuPlaybackService svc = ApuPlaybackService.getInstance();
+            if (svc != null && svc.isPlaying()) {
+                moveTaskToBack(true);
+                return;
+            }
+        } catch (Throwable ignored) {}
         super.onBackPressed();
     }
 }

@@ -2,6 +2,18 @@
 
 All notable changes to **APU Music** are documented in this file.
 
+## [1.9.1] — Android 10–16 Stability & UI Polish Release
+
+### Fixed
+- **Android 10–16 Phone Unlock & Reopen Crash Loop:** Eliminated the Media3 `ExoPlayer` wrong-thread `IllegalStateException` triggered when unlocking the phone or reopening the app during background playback by mirroring playback state through thread-safe volatile snapshots on the main looper.
+- **Screen-Off WebView Renderer & GPU Recovery:** Removed forced WebView hardware-layer allocation that caused Mali/Adreno GPU surface-lost crashes on unlock, added `onRenderProcessGone` graceful auto-recovery so background `lmkd` renderer kills never crash the app or stop music, and paused WebView bridge event spam while the screen is locked.
+- **Foreground Service, Artwork Binder & Memory Hardening:** Downscaled notification/widget artwork bitmaps (`<= 384px`, `RGB_565`) to eliminate `TransactionTooLargeException` and OOM errors, added guaranteed fallback foreground promotion for Android 12–16, guarded hardware `AudioEffect` calls and recycled widget bitmaps, and enabled `android:largeHeap` + full `MainActivity` `configChanges` handling.
+
+### Improved
+- **Persistent Light/Dark Theme Toggle:** Header theme switch saves preference to `localStorage` across refreshes.
+- **Compact Expandable Lyrics Tools & Apple Spring Interactions:** Lyrics Tools card stays compact by default, expands smoothly on tap, and collapses after use, paired with fluid spring tap animations across cards and buttons.
+- **5-Second Auto-Dismissing Vertical Canvas Pill:** Vertical Canvas cinema toggle appears cleanly for the first 5 seconds of a track with a subtle progress sweep before fading away.
+
 ## [1.9.0] — Latest Major Release
 
 ### Added

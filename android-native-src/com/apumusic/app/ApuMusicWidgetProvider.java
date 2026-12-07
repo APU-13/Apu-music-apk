@@ -26,16 +26,23 @@ public class ApuMusicWidgetProvider extends AppWidgetProvider {
 
     @Override
     public void onUpdate(Context context, AppWidgetManager appWidgetManager, int[] appWidgetIds) {
-        ApuPlaybackService svc = ApuPlaybackService.getInstance();
-        if (svc != null && !svc.getCurrentTrackId().isEmpty()) {
-            lastTitle = svc.getCurrentTitle();
-            lastArtist = svc.getCurrentArtist();
-            lastPlaying = svc.isPlaying();
-            lastArtwork = svc.getCurrentArtBitmap();
-        }
-        for (int widgetId : appWidgetIds) {
-            appWidgetManager.updateAppWidget(widgetId, buildRemoteViews(context));
-        }
+        try {
+            ApuPlaybackService svc = ApuPlaybackService.getInstance();
+            if (svc != null && !svc.getCurrentTrackId().isEmpty()) {
+                lastTitle = svc.getCurrentTitle();
+                lastArtist = svc.getCurrentArtist();
+                lastPlaying = svc.isPlaying();
+                Bitmap art = svc.getCurrentArtBitmap();
+                if (art != null && !art.isRecycled()) {
+                    lastArtwork = art;
+                }
+            }
+            if (appWidgetIds != null) {
+                for (int widgetId : appWidgetIds) {
+                    appWidgetManager.updateAppWidget(widgetId, buildRemoteViews(context));
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     public static void updateAllWidgets(
@@ -49,7 +56,7 @@ public class ApuMusicWidgetProvider extends AppWidgetProvider {
         lastTitle = (title != null && !title.isEmpty()) ? title : "APU Music";
         lastArtist = (artist != null && !artist.isEmpty()) ? artist : "APU Music";
         lastPlaying = isPlaying;
-        if (artwork != null) {
+        if (artwork != null && !artwork.isRecycled()) {
             lastArtwork = artwork;
         }
         try {
@@ -93,8 +100,9 @@ public class ApuMusicWidgetProvider extends AppWidgetProvider {
         if (idTitle != 0) views.setTextViewText(idTitle, lastTitle);
         if (idArtist != 0) views.setTextViewText(idArtist, lastArtist);
         if (idArt != 0) {
-            if (lastArtwork != null) {
-                views.setImageViewBitmap(idArt, lastArtwork);
+            Bitmap art = lastArtwork;
+            if (art != null && !art.isRecycled()) {
+                views.setImageViewBitmap(idArt, art);
             } else {
                 views.setImageViewResource(idArt, android.R.drawable.ic_media_play);
             }

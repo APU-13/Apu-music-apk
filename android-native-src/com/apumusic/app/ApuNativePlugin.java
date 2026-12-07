@@ -78,11 +78,32 @@ import org.json.JSONObject;
 )
 public class ApuNativePlugin extends Plugin {
     private final ExecutorService executor = Executors.newCachedThreadPool();
+    private ApuPlaybackService.PlaybackEventListener playbackListener;
+
+    private Context getSafeAppContext() {
+        try {
+            Context ctx = getContext();
+            if (ctx != null) {
+                Context appCtx = ctx.getApplicationContext();
+                return appCtx != null ? appCtx : ctx;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private void safeNotify(String eventName, JSObject data) {
+        try {
+            if (getBridge() == null || getBridge().getWebView() == null) return;
+            Activity act = getActivity();
+            if (act != null && (act.isFinishing() || act.isDestroyed())) return;
+            notifyListeners(eventName, data);
+        } catch (Throwable ignored) {}
+    }
 
     @Override
     public void load() {
         super.load();
-        ApuPlaybackService.setListener(new ApuPlaybackService.PlaybackEventListener() {
+        playbackListener = new ApuPlaybackService.PlaybackEventListener() {
             @Override
             public void onPlaybackUpdate(
                 boolean isPlaying,
@@ -103,31 +124,31 @@ public class ApuNativePlugin extends Plugin {
                 data.put("autoMixActive", autoMixActive);
                 data.put("autoMixPhase", autoMixPhase != null ? autoMixPhase : "");
                 data.put("autoMixNextTitle", autoMixNextTitle != null ? autoMixNextTitle : "");
-                notifyListeners("playbackUpdate", data);
+                safeNotify("playbackUpdate", data);
             }
 
             @Override
             public void onTrackChanged(String trackId) {
                 JSObject data = new JSObject();
                 data.put("trackId", trackId);
-                notifyListeners("trackChanged", data);
+                safeNotify("trackChanged", data);
             }
 
             @Override
             public void onTrackEnded(String trackId) {
                 JSObject data = new JSObject();
                 data.put("trackId", trackId);
-                notifyListeners("trackEnded", data);
+                safeNotify("trackEnded", data);
             }
 
             @Override
             public void onNextRequested() {
-                notifyListeners("mediaNext", new JSObject());
+                safeNotify("mediaNext", new JSObject());
             }
 
             @Override
             public void onPrevRequested() {
-                notifyListeners("mediaPrev", new JSObject());
+                safeNotify("mediaPrev", new JSObject());
             }
 
             @Override
@@ -135,49 +156,79 @@ public class ApuNativePlugin extends Plugin {
                 JSObject data = new JSObject();
                 data.put("trackId", trackId);
                 data.put("message", message);
-                notifyListeners("playbackError", data);
+                safeNotify("playbackError", data);
             }
-        });
-        ApuPlaybackService existing = ApuPlaybackService.getInstance();
-        if (existing != null && !existing.getCurrentTrackId().isEmpty()) {
-            existing.emitStateNow();
+        };
+        ApuPlaybackService.setListener(playbackListener);
+        ApuPlaybackService.setUiVisible(true);
+        try {
+            ApuPlaybackService existing = ApuPlaybackService.getInstance();
+            if (existing != null && !existing.getCurrentTrackId().isEmpty()) {
+                existing.emitStateNow();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    @Override
+    protected void handleOnResume() {
+        super.handleOnResume();
+        if (playbackListener != null) {
+            ApuPlaybackService.setListener(playbackListener);
         }
+        ApuPlaybackService.setUiVisible(true);
+    }
+
+    @Override
+    protected void handleOnPause() {
+        ApuPlaybackService.setUiVisible(false);
+        super.handleOnPause();
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        ApuPlaybackService.clearListenerIfMatches(playbackListener);
+        super.handleOnDestroy();
     }
 
     private void ensureServiceStarted() {
+        Context appCtx = getSafeAppContext();
+        if (appCtx == null) return;
         try {
-            Intent intent = new Intent(getContext(), ApuPlaybackService.class);
+            Intent intent = new Intent(appCtx, ApuPlaybackService.class);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                ContextCompat.startForegroundService(getContext(), intent);
+                ContextCompat.startForegroundService(appCtx, intent);
             } else {
-                getContext().startService(intent);
+                appCtx.startService(intent);
             }
-        } catch (Exception e) {
+        } catch (Throwable e) {
             try {
-                getContext().startService(new Intent(getContext(), ApuPlaybackService.class));
-            } catch (Exception ignored) {}
+                appCtx.startService(new Intent(appCtx, ApuPlaybackService.class));
+            } catch (Throwable ignored) {}
         }
     }
 
     private String getInstalledVersionName() {
         try {
-            PackageInfo pInfo = getContext().getPackageManager().getPackageInfo(getContext().getPackageName(), 0);
+            Context appCtx = getSafeAppContext();
+            if (appCtx == null) return "1.9.0";
+            PackageInfo pInfo = appCtx.getPackageManager().getPackageInfo(appCtx.getPackageName(), 0);
             if (pInfo != null && pInfo.versionName != null && !pInfo.versionName.isEmpty()) {
                 return pInfo.versionName;
             }
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
         return "1.9.0";
     }
 
     @PluginMethod
     public void getCapabilities(PluginCall call) {
+        Context appCtx = getSafeAppContext();
         JSObject ret = new JSObject();
         ret.put("nativeEngine", true);
         ret.put("version", getInstalledVersionName());
         ret.put("media3", true);
         ret.put("newPipe", true);
         ret.put("hardwareEq", true);
-        ret.put("signedIn", ApuAuthStore.isSignedIn(getContext()));
+        ret.put("signedIn", appCtx != null && ApuAuthStore.isSignedIn(appCtx));
         call.resolve(ret);
     }
 
@@ -204,10 +255,16 @@ public class ApuNativePlugin extends Plugin {
             }
         }
 
+        final Context appCtx = getSafeAppContext();
+        if (appCtx == null) {
+            call.reject("Android context unavailable");
+            return;
+        }
+
         executor.execute(() -> {
             try {
                 ApuHttpClient.HttpResult res = ApuHttpClient.execute(
-                    getContext(),
+                    appCtx,
                     url,
                     method,
                     headers,
@@ -218,7 +275,7 @@ public class ApuNativePlugin extends Plugin {
                 ret.put("status", res.status);
                 ret.put("body", res.body);
                 call.resolve(ret);
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 call.reject("Native HTTP error: " + e.getMessage());
             }
         });
@@ -226,14 +283,23 @@ public class ApuNativePlugin extends Plugin {
 
     @PluginMethod
     public void signInGoogleYouTube(PluginCall call) {
-        Intent intent = new Intent(getContext(), ApuGoogleLoginActivity.class);
+        Context ctx = getContext();
+        if (ctx == null) {
+            call.reject("Android context unavailable");
+            return;
+        }
+        Intent intent = new Intent(ctx, ApuGoogleLoginActivity.class);
         startActivityForResult(call, intent, "handleGoogleLoginResult");
     }
 
     @ActivityCallback
     private void handleGoogleLoginResult(PluginCall call, ActivityResult result) {
         if (call == null) return;
-        boolean ok = result != null && result.getResultCode() == Activity.RESULT_OK && ApuAuthStore.isSignedIn(getContext());
+        Context appCtx = getSafeAppContext();
+        boolean ok = result != null
+            && result.getResultCode() == Activity.RESULT_OK
+            && appCtx != null
+            && ApuAuthStore.isSignedIn(appCtx);
         JSObject ret = new JSObject();
         ret.put("signedIn", ok);
         call.resolve(ret);
@@ -241,12 +307,15 @@ public class ApuNativePlugin extends Plugin {
 
     @PluginMethod
     public void signOutGoogleYouTube(PluginCall call) {
-        ApuAuthStore.clear(getContext());
+        Context appCtx = getSafeAppContext();
+        if (appCtx != null) {
+            ApuAuthStore.clear(appCtx);
+        }
         try {
             CookieManager cm = CookieManager.getInstance();
             cm.removeAllCookies(null);
             cm.flush();
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
         JSObject ret = new JSObject();
         ret.put("signedIn", false);
         call.resolve(ret);
@@ -254,22 +323,26 @@ public class ApuNativePlugin extends Plugin {
 
     @PluginMethod
     public void getAuthStatus(PluginCall call) {
+        Context appCtx = getSafeAppContext();
         JSObject ret = new JSObject();
-        ret.put("signedIn", ApuAuthStore.isSignedIn(getContext()));
-        ret.put("displayName", ApuAuthStore.getName(getContext()));
-        ret.put("email", ApuAuthStore.getEmail(getContext()));
-        ret.put("photoURL", ApuAuthStore.getPhoto(getContext()));
+        ret.put("signedIn", appCtx != null && ApuAuthStore.isSignedIn(appCtx));
+        ret.put("displayName", appCtx != null ? ApuAuthStore.getName(appCtx) : "");
+        ret.put("email", appCtx != null ? ApuAuthStore.getEmail(appCtx) : "");
+        ret.put("photoURL", appCtx != null ? ApuAuthStore.getPhoto(appCtx) : "");
         call.resolve(ret);
     }
 
     @PluginMethod
     public void saveAccountProfile(PluginCall call) {
-        ApuAuthStore.saveProfile(
-            getContext(),
-            call.getString("displayName", ""),
-            call.getString("email", ""),
-            call.getString("photoURL", "")
-        );
+        Context appCtx = getSafeAppContext();
+        if (appCtx != null) {
+            ApuAuthStore.saveProfile(
+                appCtx,
+                call.getString("displayName", ""),
+                call.getString("email", ""),
+                call.getString("photoURL", "")
+            );
+        }
         call.resolve();
     }
 
@@ -360,18 +433,22 @@ public class ApuNativePlugin extends Plugin {
 
     @PluginMethod
     public void getPlaybackState(PluginCall call) {
-        ApuPlaybackService svc = ApuPlaybackService.getInstance();
         JSObject ret = new JSObject();
-        if (svc != null && !svc.getCurrentTrackId().isEmpty()) {
-            ret.put("active", true);
-            ret.put("isPlaying", svc.isPlaying());
-            ret.put("isBuffering", svc.isBuffering());
-            ret.put("positionSec", svc.getPositionSec());
-            ret.put("durationSec", svc.getDurationSec());
-            ret.put("trackId", svc.getCurrentTrackId());
-            ret.put("title", svc.getCurrentTitle());
-            ret.put("artist", svc.getCurrentArtist());
-        } else {
+        try {
+            ApuPlaybackService svc = ApuPlaybackService.getInstance();
+            if (svc != null && !svc.getCurrentTrackId().isEmpty()) {
+                ret.put("active", true);
+                ret.put("isPlaying", svc.isPlaying());
+                ret.put("isBuffering", svc.isBuffering());
+                ret.put("positionSec", svc.getPositionSec());
+                ret.put("durationSec", svc.getDurationSec());
+                ret.put("trackId", svc.getCurrentTrackId());
+                ret.put("title", svc.getCurrentTitle());
+                ret.put("artist", svc.getCurrentArtist());
+            } else {
+                ret.put("active", false);
+            }
+        } catch (Throwable ignored) {
             ret.put("active", false);
         }
         call.resolve(ret);
@@ -379,74 +456,90 @@ public class ApuNativePlugin extends Plugin {
 
     @PluginMethod
     public void pause(PluginCall call) {
-        ApuPlaybackService svc = ApuPlaybackService.getInstance();
-        if (svc != null) svc.pause();
+        try {
+            ApuPlaybackService svc = ApuPlaybackService.getInstance();
+            if (svc != null) svc.pause();
+        } catch (Throwable ignored) {}
         call.resolve();
     }
 
     @PluginMethod
     public void resume(PluginCall call) {
-        ApuPlaybackService svc = ApuPlaybackService.getInstance();
-        if (svc != null) svc.resume();
+        try {
+            ApuPlaybackService svc = ApuPlaybackService.getInstance();
+            if (svc != null) svc.resume();
+        } catch (Throwable ignored) {}
         call.resolve();
     }
 
     @PluginMethod
     public void stop(PluginCall call) {
-        ApuPlaybackService svc = ApuPlaybackService.getInstance();
-        if (svc != null) svc.stopPlayback();
+        try {
+            ApuPlaybackService svc = ApuPlaybackService.getInstance();
+            if (svc != null) svc.stopPlayback();
+        } catch (Throwable ignored) {}
         call.resolve();
     }
 
     @PluginMethod
     public void seekTo(PluginCall call) {
-        Double sec = call.getDouble("positionSec", 0.0);
-        ApuPlaybackService svc = ApuPlaybackService.getInstance();
-        if (svc != null) svc.seekTo(Math.round((sec != null ? sec : 0.0) * 1000.0));
+        try {
+            Double sec = call.getDouble("positionSec", 0.0);
+            ApuPlaybackService svc = ApuPlaybackService.getInstance();
+            if (svc != null) svc.seekTo(Math.round((sec != null ? sec : 0.0) * 1000.0));
+        } catch (Throwable ignored) {}
         call.resolve();
     }
 
     @PluginMethod
     public void setVolume(PluginCall call) {
-        Double vol = call.getDouble("volume", 1.0);
-        ApuPlaybackService svc = ApuPlaybackService.getInstance();
-        if (svc != null) svc.setVolume(vol != null ? vol.floatValue() : 1.0f);
+        try {
+            Double vol = call.getDouble("volume", 1.0);
+            ApuPlaybackService svc = ApuPlaybackService.getInstance();
+            if (svc != null) svc.setVolume(vol != null ? vol.floatValue() : 1.0f);
+        } catch (Throwable ignored) {}
         call.resolve();
     }
 
     @PluginMethod
     public void setPlaybackSpeed(PluginCall call) {
-        Double speed = call.getDouble("speed", 1.0);
-        ApuPlaybackService svc = ApuPlaybackService.getInstance();
-        if (svc != null) svc.setPlaybackSpeed(speed != null ? speed.floatValue() : 1.0f);
+        try {
+            Double speed = call.getDouble("speed", 1.0);
+            ApuPlaybackService svc = ApuPlaybackService.getInstance();
+            if (svc != null) svc.setPlaybackSpeed(speed != null ? speed.floatValue() : 1.0f);
+        } catch (Throwable ignored) {}
         call.resolve();
     }
 
     @PluginMethod
     public void setSkipSilence(PluginCall call) {
-        Boolean enabled = call.getBoolean("enabled", false);
-        ApuPlaybackService svc = ApuPlaybackService.getInstance();
-        if (svc != null) svc.setSkipSilence(Boolean.TRUE.equals(enabled));
+        try {
+            Boolean enabled = call.getBoolean("enabled", false);
+            ApuPlaybackService svc = ApuPlaybackService.getInstance();
+            if (svc != null) svc.setSkipSilence(Boolean.TRUE.equals(enabled));
+        } catch (Throwable ignored) {}
         call.resolve();
     }
 
     @PluginMethod
     public void setEqualizer(PluginCall call) {
-        JSArray gainsArr = call.getArray("gains");
-        double[] gains = new double[15];
-        if (gainsArr != null) {
-            for (int i = 0; i < Math.min(15, gainsArr.length()); i++) {
-                gains[i] = gainsArr.optDouble(i, 0.0);
+        try {
+            JSArray gainsArr = call.getArray("gains");
+            double[] gains = new double[15];
+            if (gainsArr != null) {
+                for (int i = 0; i < Math.min(15, gainsArr.length()); i++) {
+                    gains[i] = gainsArr.optDouble(i, 0.0);
+                }
             }
-        }
-        int bass = call.getInt("bassBoost", 0);
-        Double loudness = call.getDouble("loudnessDb", 0.0);
-        Boolean enabled = call.getBoolean("enabled", true);
+            int bass = call.getInt("bassBoost", 0);
+            Double loudness = call.getDouble("loudnessDb", 0.0);
+            Boolean enabled = call.getBoolean("enabled", true);
 
-        ApuPlaybackService svc = ApuPlaybackService.getInstance();
-        if (svc != null) {
-            svc.applyEqualizer(gains, bass, loudness != null ? loudness : 0.0, Boolean.TRUE.equals(enabled));
-        }
+            ApuPlaybackService svc = ApuPlaybackService.getInstance();
+            if (svc != null) {
+                svc.applyEqualizer(gains, bass, loudness != null ? loudness : 0.0, Boolean.TRUE.equals(enabled));
+            }
+        } catch (Throwable ignored) {}
         call.resolve();
     }
 
@@ -457,16 +550,21 @@ public class ApuNativePlugin extends Plugin {
             call.reject("videoId is required");
             return;
         }
+        final Context appCtx = getSafeAppContext();
+        if (appCtx == null) {
+            call.reject("Android context unavailable");
+            return;
+        }
         executor.execute(() -> {
             try {
-                ApuStreamExtractor.VideoStreamResult res = ApuStreamExtractor.resolveVideoStream(getContext(), videoId);
+                ApuStreamExtractor.VideoStreamResult res = ApuStreamExtractor.resolveVideoStream(appCtx, videoId);
                 JSObject ret = new JSObject();
                 ret.put("url", res.url);
                 ret.put("resolution", res.resolution);
                 ret.put("mimeType", res.mimeType);
                 ret.put("engine", res.engine);
                 call.resolve(ret);
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 call.reject("Video stream error: " + e.getMessage());
             }
         });
@@ -487,11 +585,16 @@ public class ApuNativePlugin extends Plugin {
             call.reject("YouTube videoId is required for native download");
             return;
         }
+        final Context appCtx = getSafeAppContext();
+        if (appCtx == null) {
+            call.reject("Android context unavailable");
+            return;
+        }
 
         executor.execute(() -> {
             try {
                 JSONObject meta = ApuDownloadManager.downloadTrack(
-                    getContext(),
+                    appCtx,
                     id,
                     videoId,
                     title,
@@ -504,11 +607,11 @@ public class ApuNativePlugin extends Plugin {
                         JSObject prog = new JSObject();
                         prog.put("id", id);
                         prog.put("percent", percent);
-                        notifyListeners("downloadProgress", prog);
+                        safeNotify("downloadProgress", prog);
                     }
                 );
                 call.resolve(JSObject.fromJSONObject(meta));
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 call.reject("Download failed: " + e.getMessage());
             }
         });
@@ -516,13 +619,20 @@ public class ApuNativePlugin extends Plugin {
 
     @PluginMethod
     public void listDownloads(PluginCall call) {
+        final Context appCtx = getSafeAppContext();
+        if (appCtx == null) {
+            JSObject ret = new JSObject();
+            ret.put("downloads", new JSONArray());
+            call.resolve(ret);
+            return;
+        }
         executor.execute(() -> {
             try {
-                JSONArray list = ApuDownloadManager.listDownloads(getContext());
+                JSONArray list = ApuDownloadManager.listDownloads(appCtx);
                 JSObject ret = new JSObject();
                 ret.put("downloads", list);
                 call.resolve(ret);
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 call.reject("List downloads error: " + e.getMessage());
             }
         });
@@ -531,11 +641,22 @@ public class ApuNativePlugin extends Plugin {
     @PluginMethod
     public void deleteDownload(PluginCall call) {
         String id = call.getString("id", "");
-        executor.execute(() -> {
-            boolean removed = ApuDownloadManager.deleteDownload(getContext(), id);
+        final Context appCtx = getSafeAppContext();
+        if (appCtx == null) {
             JSObject ret = new JSObject();
-            ret.put("removed", removed);
+            ret.put("removed", false);
             call.resolve(ret);
+            return;
+        }
+        executor.execute(() -> {
+            try {
+                boolean removed = ApuDownloadManager.deleteDownload(appCtx, id);
+                JSObject ret = new JSObject();
+                ret.put("removed", removed);
+                call.resolve(ret);
+            } catch (Throwable e) {
+                call.reject("Delete download error: " + e.getMessage());
+            }
         });
     }
 
@@ -550,11 +671,13 @@ public class ApuNativePlugin extends Plugin {
     }
 
     private boolean hasAudioPermission() {
+        Context appCtx = getSafeAppContext();
+        if (appCtx == null) return false;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            return getContext().checkSelfPermission(Manifest.permission.READ_MEDIA_AUDIO)
+            return appCtx.checkSelfPermission(Manifest.permission.READ_MEDIA_AUDIO)
                 == android.content.pm.PackageManager.PERMISSION_GRANTED;
         }
-        return getContext().checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
+        return appCtx.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
             == android.content.pm.PackageManager.PERMISSION_GRANTED;
     }
 
@@ -795,13 +918,18 @@ public class ApuNativePlugin extends Plugin {
     }
 
     private void runLocalScan(PluginCall call) {
+        final Context appCtx = getSafeAppContext();
+        if (appCtx == null) {
+            call.reject("Android context unavailable");
+            return;
+        }
         executor.execute(() -> {
             try {
-                JSONArray tracks = ApuLocalMusicScanner.scanDeviceAudio(getContext());
+                JSONArray tracks = ApuLocalMusicScanner.scanDeviceAudio(appCtx);
                 JSObject ret = new JSObject();
                 ret.put("tracks", tracks);
                 call.resolve(ret);
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 call.reject("Local music scan error: " + e.getMessage());
             }
         });
@@ -822,9 +950,16 @@ public class ApuNativePlugin extends Plugin {
             call.resolve(err);
             return;
         }
+        final Context ctx = getSafeAppContext();
+        if (ctx == null) {
+            JSObject err = new JSObject();
+            err.put("success", false);
+            err.put("message", "Android context unavailable.");
+            call.resolve(err);
+            return;
+        }
 
         executor.execute(() -> {
-            Context ctx = getContext();
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !ctx.getPackageManager().canRequestPackageInstalls()) {
                     Intent permIntent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
@@ -870,7 +1005,7 @@ public class ApuNativePlugin extends Plugin {
                                     lastPercent = pct;
                                     JSObject prog = new JSObject();
                                     prog.put("percent", pct);
-                                    notifyListeners("updateDownloadProgress", prog);
+                                    safeNotify("updateDownloadProgress", prog);
                                 }
                             }
                         }
@@ -892,7 +1027,7 @@ public class ApuNativePlugin extends Plugin {
                 ok.put("success", true);
                 ok.put("message", "Opening Android installer for APU Music v" + version + "...");
                 call.resolve(ok);
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 JSObject fail = new JSObject();
                 fail.put("success", false);
                 fail.put("message", e.getMessage() != null ? e.getMessage() : "Update download failed.");
@@ -911,8 +1046,15 @@ public class ApuNativePlugin extends Plugin {
             "message",
             "Try APU Music — lossless-grade music streaming, AutoMix & Ringtone Maker!"
         );
+        final Context ctx = getSafeAppContext();
+        if (ctx == null) {
+            JSObject fail = new JSObject();
+            fail.put("success", false);
+            fail.put("message", "Android context unavailable.");
+            call.resolve(fail);
+            return;
+        }
         executor.execute(() -> {
-            Context ctx = getContext();
             try {
                 String sourceApkPath = ctx.getApplicationInfo().sourceDir;
                 File srcFile = new File(sourceApkPath);
@@ -954,7 +1096,7 @@ public class ApuNativePlugin extends Plugin {
                 ok.put("success", true);
                 ok.put("fileName", dstFile.getName());
                 call.resolve(ok);
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 JSObject fail = new JSObject();
                 fail.put("success", false);
                 fail.put("message", e.getMessage() != null ? e.getMessage() : "Could not share APK file.");

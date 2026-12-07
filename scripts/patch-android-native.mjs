@@ -117,9 +117,32 @@ for (const permTag of permissions) {
 if (!manifest.includes('android:usesCleartextTraffic')) {
   manifest = manifest.replace(
     '<application',
-    '<application android:usesCleartextTraffic="true" android:hardwareAccelerated="true"'
+    '<application android:usesCleartextTraffic="true" android:hardwareAccelerated="true" android:largeHeap="true"'
   );
+} else if (!manifest.includes('android:largeHeap')) {
+  manifest = manifest.replace('<application', '<application android:largeHeap="true"');
 }
+
+// Harden MainActivity so lock/unlock, dark-mode, screen density, or rotation changes never destroy & crash the WebView
+manifest = manifest.replace(
+  /<activity\b[^>]*android:name="[^"]*MainActivity"[^>]*>/,
+  (tag) => {
+    const fullConfigChanges =
+      'orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|density';
+    let updated = tag;
+    if (/android:configChanges="[^"]*"/.test(updated)) {
+      updated = updated.replace(/android:configChanges="[^"]*"/, `android:configChanges="${fullConfigChanges}"`);
+    } else {
+      updated = updated.replace('<activity', `<activity android:configChanges="${fullConfigChanges}"`);
+    }
+    if (/android:launchMode="[^"]*"/.test(updated)) {
+      updated = updated.replace(/android:launchMode="[^"]*"/, 'android:launchMode="singleTask"');
+    } else {
+      updated = updated.replace('<activity', '<activity android:launchMode="singleTask"');
+    }
+    return updated;
+  }
+);
 
 // 4b. Write Home Screen Music Widget XML layout, background drawable, and provider info
 const resDir = path.join(APP_DIR, 'src', 'main', 'res');
