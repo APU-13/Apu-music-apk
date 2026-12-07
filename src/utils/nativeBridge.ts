@@ -56,6 +56,10 @@ export interface NativeDownloadItem {
   artist: string;
   album: string;
   coverUrl: string;
+  coverDataUrl?: string;
+  coverPath?: string;
+  publicUri?: string;
+  metadataEmbedded?: boolean;
   durationSec: number;
   filePath: string;
   sizeBytes: number;

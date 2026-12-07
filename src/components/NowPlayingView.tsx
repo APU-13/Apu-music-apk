@@ -8,8 +8,10 @@ import {
   Car,
   Check,
   ChevronDown,
+  ChevronRight,
   Clapperboard,
   Clock,
+  CloudRain,
   Disc3,
   Download,
   Eye,
@@ -34,6 +36,8 @@ import {
   RefreshCw,
   Repeat,
   Repeat1,
+  RotateCcw,
+  RotateCw,
   Scissors,
   Share2,
   Shuffle,
@@ -92,6 +96,7 @@ interface NowPlayingViewProps {
   isArtistFavorited: boolean;
   isDownloaded: boolean;
   isDownloading: boolean;
+  downloadProgress?: number | null;
   downloadedQuality?: AudioQualityTier;
   shuffle: boolean;
   repeatMode: 'off' | 'all' | 'one';
@@ -148,6 +153,9 @@ interface NowPlayingViewProps {
   onChangeSpatialMode?: (mode: SpatialAudioMode) => void;
   onOpenRecognizer?: () => void;
   onOpenMusicAlarm?: () => void;
+  onOpenArtist?: (artistName: string) => void;
+  ambientActiveCount?: number;
+  onOpenAmbientMixer?: () => void;
 }
 
 interface WordTiming {
@@ -322,6 +330,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
   isArtistFavorited,
   isDownloaded,
   isDownloading,
+  downloadProgress = null,
   downloadedQuality,
   shuffle,
   repeatMode,
@@ -378,13 +387,34 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
   onChangeSpatialMode,
   onOpenRecognizer,
   onOpenMusicAlarm,
+  onOpenArtist,
+  ambientActiveCount = 0,
+  onOpenAmbientMixer,
 }) => {
+  const trackArtists = useMemo(() => {
+    const parts = track.artist
+      .split(/\s*(?:,|&|•|·|\bfeat\.?\b|\bft\.?\b|×)\s*/i)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return parts.length > 0 ? parts : [track.artist];
+  }, [track.artist]);
+
+  const handleTapArtist = (artistName: string) => {
+    const clean = artistName.trim();
+    if (!clean || !onOpenArtist) return;
+    nativeHaptic('light');
+    setMoreSheetOpen(false);
+    onOpenArtist(clean);
+  };
   const [panel, setPanel] = useState<NowPlayingPanelMode>(initialPanel);
   const [queueSubTab, setQueueSubTab] = useState<'upnext' | 'history'>('upnext');
   const [downloadSheetOpen, setDownloadSheetOpen] = useState(false);
   const [qualitySheetOpen, setQualitySheetOpen] = useState(false);
   const [moreSheetOpen, setMoreSheetOpen] = useState(false);
   const [heartBurst, setHeartBurst] = useState(false);
+  const [seekGestureHud, setSeekGestureHud] = useState<{ dir: 'back' | 'forward'; sec: number } | null>(null);
+  const [swipeHintDir, setSwipeHintDir] = useState<'next' | 'prev' | null>(null);
+  const seekHudTimerRef = useRef<number | null>(null);
 
   // Live Lyrics Translation / Romanization & Fine-Tune Word Sync state
   const [translateMode, setTranslateMode] = useState<LyricTranslateMode>('original');
@@ -495,6 +525,9 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
       if (heartBurstTimerRef.current !== null) {
         window.clearTimeout(heartBurstTimerRef.current);
       }
+      if (seekHudTimerRef.current !== null) {
+        window.clearTimeout(seekHudTimerRef.current);
+      }
     };
   }, []);
 
@@ -509,10 +542,47 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
     }, 550);
   };
 
+  const triggerZoneDoubleAction = (clientX: number, rect: DOMRect | null) => {
+    if (!rect || rect.width <= 0) {
+      nativeHaptic('medium');
+      if (!isLiked) onToggleLike();
+      triggerHeartBurst();
+      return;
+    }
+    const relX = (clientX - rect.left) / rect.width;
+    if (relX < 0.33) {
+      nativeHaptic('light');
+      const nextTime = Math.max(0, currentTime - 10);
+      onSeek(nextTime);
+      setSeekGestureHud({ dir: 'back', sec: 10 });
+      if (seekHudTimerRef.current !== null) window.clearTimeout(seekHudTimerRef.current);
+      seekHudTimerRef.current = window.setTimeout(() => {
+        setSeekGestureHud(null);
+        seekHudTimerRef.current = null;
+      }, 600);
+    } else if (relX > 0.67) {
+      nativeHaptic('light');
+      const maxDur = duration > 0 ? duration : currentTime + 10;
+      const nextTime = Math.min(maxDur, currentTime + 10);
+      onSeek(nextTime);
+      setSeekGestureHud({ dir: 'forward', sec: 10 });
+      if (seekHudTimerRef.current !== null) window.clearTimeout(seekHudTimerRef.current);
+      seekHudTimerRef.current = window.setTimeout(() => {
+        setSeekGestureHud(null);
+        seekHudTimerRef.current = null;
+      }, 600);
+    } else {
+      nativeHaptic('medium');
+      if (!isLiked) onToggleLike();
+      triggerHeartBurst();
+    }
+  };
+
   const handleCoverTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     if (e.touches.length !== 1) return;
     const t = e.touches[0];
     gestureStartRef.current = { x: t.clientX, y: t.clientY, time: Date.now(), moved: false };
+    setSwipeHintDir(null);
     if (coverFrameRef.current) {
       coverFrameRef.current.style.transition = 'none';
     }
@@ -532,7 +602,11 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
     if (Math.abs(dx) >= Math.abs(dy)) {
       const clampedX = Math.max(-110, Math.min(110, dx * 0.68));
       el.style.transform = `translate3d(${clampedX}px, 0px, 0px) rotate(${(clampedX * 0.035).toFixed(2)}deg)`;
+      if (dx < -40) setSwipeHintDir('next');
+      else if (dx > 40) setSwipeHintDir('prev');
+      else setSwipeHintDir(null);
     } else if (dy > 0) {
+      setSwipeHintDir(null);
       const clampedY = Math.min(115, dy * 0.65);
       el.style.transform = `translate3d(0px, ${clampedY}px, 0px) scale(${Math.max(0.92, 1 - clampedY * 0.0006).toFixed(3)})`;
     }
@@ -541,6 +615,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
   const handleCoverTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
     const start = gestureStartRef.current;
     gestureStartRef.current = null;
+    setSwipeHintDir(null);
     const el = coverFrameRef.current;
     if (el) {
       el.style.transition = 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)';
@@ -566,15 +641,13 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
       return;
     }
 
-    // Double-tap detection to Like with heart burst
+    // 3-zone double-tap detection: Left = -10s · Center = Like · Right = +10s
     if (!start.moved) {
       const now = Date.now();
       if (now - lastTapAtRef.current < 280) {
         lastTapAtRef.current = 0;
         suppressNextClickRef.current = true;
-        nativeHaptic('medium');
-        if (!isLiked) onToggleLike();
-        triggerHeartBurst();
+        triggerZoneDoubleAction(t.clientX, coverFrameRef.current?.getBoundingClientRect() ?? null);
       } else {
         lastTapAtRef.current = now;
       }
@@ -1304,19 +1377,67 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {onOpenAmbientMixer && (
+            <button
+              type="button"
+              onClick={() => {
+                nativeHaptic('light');
+                onOpenAmbientMixer();
+              }}
+              className={`relative min-h-[44px] min-w-[44px] rounded-full backdrop-blur-md flex items-center justify-center transition-colors ${
+                ambientActiveCount > 0
+                  ? 'bg-[#fa2d48]/25 text-[#ff6d82] border border-[#fa2d48]/40'
+                  : 'bg-white/10 hover:bg-white/15 text-white'
+              }`}
+              aria-label="Open Ambient Soundscape Mixer"
+              title={
+                ambientActiveCount > 0
+                  ? `Ambience active (${ambientActiveCount} layers)`
+                  : 'Ambient Soundscape Mixer'
+              }
+            >
+              <CloudRain className="w-4 h-4" />
+              {ambientActiveCount > 0 && (
+                <span className="absolute top-2 right-2 w-2 h-2 rounded-full bg-[#fa2d48] shadow-[0_0_8px_#fa2d48]" />
+              )}
+            </button>
+          )}
+
           <button
             type="button"
-            onClick={() => setDownloadSheetOpen(true)}
-            className={`min-h-[44px] min-w-[44px] rounded-full backdrop-blur-md flex items-center justify-center transition-colors ${
-              isDownloaded
+            onClick={() => {
+              nativeHaptic('light');
+              setDownloadSheetOpen(true);
+            }}
+            className={`min-h-[44px] min-w-[44px] px-2 rounded-full backdrop-blur-md flex items-center justify-center gap-1 transition-colors ${
+              isDownloading
+                ? 'bg-[#fa2d48]/25 text-white border border-[#fa2d48]/45'
+                : isDownloaded
                 ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
                 : 'bg-white/10 hover:bg-white/15 text-white'
             }`}
-            aria-label="Download track quality options"
-            title={isDownloaded ? 'Downloaded · Tap for quality options' : 'Download track'}
+            aria-label={
+              isDownloading
+                ? `Downloading track ${downloadProgress ?? 0}%`
+                : 'Download track with album art and metadata'
+            }
+            title={
+              isDownloading
+                ? `Downloading ${downloadProgress ?? 0}%`
+                : isDownloaded
+                ? 'Downloaded with cover art & tags · Tap for options'
+                : 'Download track with album art & metadata'
+            }
           >
             {isDownloading ? (
-              <Loader2 className="w-4 h-4 animate-spin text-[#fa2d48]" />
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#ff6d82] shrink-0" />
+                {typeof downloadProgress === 'number' && downloadProgress > 0 && (
+                  <span className="text-[10px] font-mono tabular-nums font-bold pr-0.5">
+                    {downloadProgress}%
+                  </span>
+                )}
+              </>
             ) : isDownloaded ? (
               <Check className="w-4 h-4" />
             ) : (
@@ -1421,10 +1542,11 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   onTouchStart={handleCoverTouchStart}
                   onTouchMove={handleCoverTouchMove}
                   onTouchEnd={handleCoverTouchEnd}
-                  onDoubleClick={() => {
-                    nativeHaptic('medium');
-                    if (!isLiked) onToggleLike();
-                    triggerHeartBurst();
+                  onDoubleClick={(e) => {
+                    triggerZoneDoubleAction(
+                      e.clientX,
+                      coverFrameRef.current?.getBoundingClientRect() ?? null
+                    );
                   }}
                   onClick={() => {
                     if (suppressNextClickRef.current) {
@@ -1435,6 +1557,26 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   }}
                   className="relative w-full h-full min-h-[260px] flex flex-col items-center justify-end cursor-pointer touch-pan-y select-none"
                 >
+                  {/* 3-Zone Double-Tap Seek HUD (-10s / +10s) */}
+                  {seekGestureHud && (
+                    <div
+                      className={`absolute inset-y-0 flex items-center justify-center pointer-events-none w-1/2 ${
+                        seekGestureHud.dir === 'back' ? 'left-0' : 'right-0'
+                      }`}
+                    >
+                      <div className="px-4 py-3 rounded-2xl bg-black/60 backdrop-blur-md border border-white/15 flex flex-col items-center gap-1 text-white shadow-xl">
+                        {seekGestureHud.dir === 'back' ? (
+                          <RotateCcw className="w-6 h-6" />
+                        ) : (
+                          <RotateCw className="w-6 h-6" />
+                        )}
+                        <span className="text-xs font-mono tabular-nums font-bold">
+                          {seekGestureHud.dir === 'back' ? `-${seekGestureHud.sec}s` : `+${seekGestureHud.sec}s`}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Double-tap Heart Burst overlay */}
                   {heartBurst && (
                     <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
@@ -1570,10 +1712,11 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   onTouchStart={handleCoverTouchStart}
                   onTouchMove={handleCoverTouchMove}
                   onTouchEnd={handleCoverTouchEnd}
-                  onDoubleClick={() => {
-                    nativeHaptic('medium');
-                    if (!isLiked) onToggleLike();
-                    triggerHeartBurst();
+                  onDoubleClick={(e) => {
+                    triggerZoneDoubleAction(
+                      e.clientX,
+                      coverFrameRef.current?.getBoundingClientRect() ?? null
+                    );
                   }}
                   onClick={() => {
                     if (suppressNextClickRef.current) {
@@ -1621,6 +1764,43 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                     />
                   )}
 
+                  {/* 3-Zone Double-Tap Seek HUD (-10s / +10s) */}
+                  {seekGestureHud && (
+                    <div
+                      className={`absolute inset-y-0 flex items-center justify-center pointer-events-none w-1/2 bg-black/25 ${
+                        seekGestureHud.dir === 'back' ? 'left-0 rounded-l-3xl' : 'right-0 rounded-r-3xl'
+                      }`}
+                    >
+                      <div className="px-4 py-3 rounded-2xl bg-black/65 backdrop-blur-md border border-white/15 flex flex-col items-center gap-1 text-white shadow-xl">
+                        {seekGestureHud.dir === 'back' ? (
+                          <RotateCcw className="w-6 h-6" />
+                        ) : (
+                          <RotateCw className="w-6 h-6" />
+                        )}
+                        <span className="text-xs font-mono tabular-nums font-bold">
+                          {seekGestureHud.dir === 'back' ? `-${seekGestureHud.sec}s` : `+${seekGestureHud.sec}s`}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Live Horizontal Swipe-to-Skip Edge Cue */}
+                  {swipeHintDir && (
+                    <div
+                      className={`absolute inset-y-0 flex items-center pointer-events-none px-4 ${
+                        swipeHintDir === 'next' ? 'right-0' : 'left-0'
+                      }`}
+                    >
+                      <div className="w-11 h-11 rounded-full bg-black/65 backdrop-blur-md border border-white/20 flex items-center justify-center text-white shadow-lg">
+                        {swipeHintDir === 'next' ? (
+                          <SkipForward className="w-5 h-5 fill-current" />
+                        ) : (
+                          <SkipBack className="w-5 h-5 fill-current" />
+                        )}
+                      </div>
+                    </div>
+                  )}
+
                   {/* Double-tap Heart Burst overlay */}
                   {heartBurst && (
                     <div className="absolute inset-0 flex items-center justify-center pointer-events-none bg-black/15">
@@ -1635,7 +1815,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   {isYouTube && (
                     <div className="absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/70 via-black/25 to-transparent flex items-end justify-between p-3.5">
                       <span className="text-[11px] font-medium text-white/80">
-                        {motionReady ? 'Animated Cover' : 'Swipe skip · Double-tap like'}
+                        {motionReady ? 'Animated Cover' : 'Swipe skip · 2× tap ±10s / like'}
                       </span>
                       <button
                         type="button"
@@ -1673,10 +1853,34 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                     {track.title}
                   </h2>
                   <div className="flex items-center gap-2 mt-0.5 min-w-0">
-                    <p className="text-sm sm:text-base text-white/75 truncate">
-                      {track.artist}
-                      {track.album && track.album !== 'YouTube Music' ? ` · ${track.album}` : ''}
-                    </p>
+                    <div className="flex items-center min-w-0 text-sm sm:text-base text-white/75 truncate">
+                      {onOpenArtist ? (
+                        <span className="inline-flex items-center min-w-0 truncate">
+                          {trackArtists.map((artistName, idx) => (
+                            <React.Fragment key={`${artistName}-${idx}`}>
+                              {idx > 0 && <span className="text-white/50 mx-0.5 shrink-0">,</span>}
+                              <button
+                                type="button"
+                                onClick={() => handleTapArtist(artistName)}
+                                className="inline-flex items-center gap-0.5 text-left text-white/80 hover:text-white active:opacity-70 hover:underline decoration-white/50 underline-offset-2 transition-all truncate min-w-0"
+                                title={`Open ${artistName} artist page`}
+                                aria-label={`Open ${artistName} artist page`}
+                              >
+                                <span className="truncate">{artistName}</span>
+                                {trackArtists.length === 1 && (
+                                  <ChevronRight className="w-3.5 h-3.5 text-white/50 shrink-0" />
+                                )}
+                              </button>
+                            </React.Fragment>
+                          ))}
+                        </span>
+                      ) : (
+                        <span className="truncate">{track.artist}</span>
+                      )}
+                      {track.album && track.album !== 'YouTube Music' ? (
+                        <span className="text-white/55 truncate shrink"> · {track.album}</span>
+                      ) : null}
+                    </div>
                     <button
                       type="button"
                       onClick={onToggleFavoriteArtist}
@@ -1942,9 +2146,21 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                 />
                 <div className="min-w-0">
                   <p className="font-display font-bold text-sm truncate">{track.title}</p>
-                  <p className="text-xs text-white/65 truncate">
-                    {track.artist}
-                    {track.lyricsSource ? ` · ${track.lyricsSource}` : ''}
+                  <p className="text-xs text-white/65 truncate flex items-center gap-1">
+                    {onOpenArtist ? (
+                      <button
+                        type="button"
+                        onClick={() => handleTapArtist(trackArtists[0])}
+                        className="inline-flex items-center gap-0.5 text-white/75 hover:text-white hover:underline underline-offset-2 truncate transition-colors"
+                        title={`Open ${trackArtists[0]} artist page`}
+                      >
+                        <span className="truncate">{track.artist}</span>
+                        <ChevronRight className="w-3 h-3 text-white/45 shrink-0" />
+                      </button>
+                    ) : (
+                      <span className="truncate">{track.artist}</span>
+                    )}
+                    {track.lyricsSource ? <span className="text-white/50 shrink-0">· {track.lyricsSource}</span> : null}
                   </p>
                 </div>
               </div>
@@ -2502,7 +2718,18 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   />
                   <div className="min-w-0 flex-1">
                     <p className="font-semibold text-sm truncate text-[#ff375f]">{track.title}</p>
-                    <p className="text-xs text-white/70 truncate">{track.artist}</p>
+                    {onOpenArtist ? (
+                      <button
+                        type="button"
+                        onClick={() => handleTapArtist(trackArtists[0])}
+                        className="inline-flex items-center gap-0.5 text-xs text-white/75 hover:text-white hover:underline underline-offset-2 truncate max-w-full transition-colors"
+                      >
+                        <span className="truncate">{track.artist}</span>
+                        <ChevronRight className="w-3 h-3 text-white/45 shrink-0" />
+                      </button>
+                    ) : (
+                      <p className="text-xs text-white/70 truncate">{track.artist}</p>
+                    )}
                   </div>
                   <span className="text-xs font-mono text-white/60">{fmt(track.duration)}</span>
                 </div>
@@ -2727,12 +2954,18 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   src={track.coverUrl}
                   alt={track.title}
                   referrerPolicy="no-referrer"
-                  className="w-12 h-12 rounded-xl object-cover shrink-0"
+                  className="w-12 h-12 rounded-xl object-cover shrink-0 border border-white/10"
                 />
                 <div className="min-w-0">
-                  <p className="font-display font-bold text-base truncate">Download Quality</p>
-                  <p className="text-xs text-white/65 truncate">
+                  <p className="font-display font-bold text-base truncate">Download with Metadata</p>
+                  <p className="text-xs text-white/75 truncate">
                     {track.title} · {track.artist}
+                  </p>
+                  <p className="text-[11px] text-white/50 truncate mt-0.5">
+                    Embeds Album Art · {track.artist} ·{' '}
+                    {track.album && track.album !== 'YouTube Music'
+                      ? track.album
+                      : `${track.title} (Single)`}
                   </p>
                 </div>
               </div>
@@ -2746,6 +2979,28 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
               </button>
             </div>
 
+            {isDownloading && (
+              <div className="rounded-2xl bg-white/[0.06] border border-white/10 p-3 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-white/90 inline-flex items-center gap-2">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#fa2d48]" />
+                    {typeof downloadProgress === 'number' && downloadProgress >= 88
+                      ? 'Embedding album art, artist & album tags...'
+                      : 'Downloading high-clarity audio...'}
+                  </span>
+                  <span className="font-mono tabular-nums font-bold text-[#ff6d82]">
+                    {downloadProgress ?? 0}%
+                  </span>
+                </div>
+                <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-[#fa2d48] transition-[width] duration-200"
+                    style={{ width: `${Math.max(5, Math.min(100, downloadProgress ?? 8))}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
             <div className="space-y-2">
               {DOWNLOAD_TIERS.map((tier) => {
                 const isSelectedDefault =
@@ -2757,10 +3012,11 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                     type="button"
                     disabled={isDownloading}
                     onClick={() => {
+                      nativeHaptic('medium');
                       setDownloadSheetOpen(false);
                       onDownloadWithQuality(tier.id);
                     }}
-                    className={`w-full p-3.5 rounded-2xl border text-left flex items-center justify-between gap-3 transition-colors ${
+                    className={`w-full p-3.5 rounded-2xl border text-left flex items-center justify-between gap-3 transition-colors disabled:opacity-50 ${
                       isSelectedDefault
                         ? 'border-[#fa2d48] bg-[#fa2d48]/14'
                         : 'border-white/10 bg-white/[0.04] hover:bg-white/[0.08]'
@@ -2777,11 +3033,13 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                       <p className="text-[11px] text-white/50">{tier.tagline}</p>
                     </div>
                     <div className="text-right shrink-0">
-                      <p className="text-xs font-mono font-semibold text-white/90">
+                      <p className="text-xs font-mono tabular-nums font-semibold text-white/90">
                         ~{estimateMb(duration, tier.id)}
                       </p>
                       <p className="text-[11px] text-[#ff5d73] font-medium mt-0.5">
-                        {isDownloaded && downloadedQuality === tier.id ? 'Saved' : 'Download'}
+                        {isDownloaded && downloadedQuality === tier.id
+                          ? 'Saved · Re-tag'
+                          : 'Download'}
                       </p>
                     </div>
                   </button>
@@ -2789,10 +3047,11 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
               })}
             </div>
 
-            {isDownloaded && (
+            {isDownloaded && !isDownloading && (
               <button
                 type="button"
                 onClick={() => {
+                  nativeHaptic('light');
                   setDownloadSheetOpen(false);
                   onRemoveDownload();
                 }}
@@ -2905,7 +3164,18 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                 />
                 <div className="min-w-0">
                   <p className="font-display font-bold text-base truncate">{track.title}</p>
-                  <p className="text-xs text-white/65 truncate">{track.artist}</p>
+                  {onOpenArtist ? (
+                    <button
+                      type="button"
+                      onClick={() => handleTapArtist(trackArtists[0])}
+                      className="inline-flex items-center gap-0.5 text-xs text-white/75 hover:text-white hover:underline underline-offset-2 truncate max-w-full transition-colors"
+                    >
+                      <span className="truncate">{track.artist}</span>
+                      <ChevronRight className="w-3 h-3 text-white/45 shrink-0" />
+                    </button>
+                  ) : (
+                    <p className="text-xs text-white/65 truncate">{track.artist}</p>
+                  )}
                 </div>
               </div>
               <button
@@ -3060,6 +3330,29 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   </p>
                 </div>
               </button>
+
+              {onOpenAmbientMixer && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreSheetOpen(false);
+                    onOpenAmbientMixer();
+                  }}
+                  className={`p-3 rounded-2xl border flex items-center gap-2.5 text-left transition-colors ${
+                    ambientActiveCount > 0
+                      ? 'apu-accent-ring apu-accent-soft'
+                      : 'border-white/10 bg-white/[0.05] hover:bg-white/[0.1] text-white'
+                  }`}
+                >
+                  <CloudRain className="w-4 h-4 shrink-0" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-display font-bold text-white truncate">Ambience</p>
+                    <p className="text-[11px] text-white/65 truncate">
+                      {ambientActiveCount > 0 ? `${ambientActiveCount} layers active` : 'Rain · Vinyl · Fire'}
+                    </p>
+                  </div>
+                </button>
+              )}
 
               {prefs.showListenTogetherButton && onOpenJam && (
                 <button

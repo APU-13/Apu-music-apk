@@ -1551,11 +1551,11 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
             <div>
               <p className="text-sm font-semibold">App Releases</p>
               <p className="text-xs text-zinc-500 dark:text-[#8e8e93]">
-                APU-13/APU-Music · Asset prefix: APU-Music-
+                APU-13/Apu-music-apk · Asset prefix: APU-Music-
               </p>
             </div>
             <a
-              href="https://github.com/APU-13/APU-Music/releases"
+              href="https://github.com/APU-13/Apu-music-apk/releases"
               target="_blank"
               rel="noopener noreferrer"
               className="min-h-[36px] px-3.5 rounded-xl bg-[#fa2d48]/12 text-[#fa2d48] text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#fa2d48]/20 transition-colors shrink-0"

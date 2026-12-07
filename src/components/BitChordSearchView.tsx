@@ -85,6 +85,8 @@ interface BitChordSearchViewProps {
   onOpenLyrics: (track: Track, queueList: Track[]) => void;
   onShareTrack: (track: Track) => void;
   onOpenVoice: () => void;
+  pendingArtistRequest?: { name: string; requestId: number } | null;
+  onConsumeArtistRequest?: () => void;
 }
 
 const RECENT_SEARCHES_KEY = 'apu_music_recent_searches_v1';
@@ -201,6 +203,8 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
   onOpenLyrics,
   onShareTrack,
   onOpenVoice,
+  pendingArtistRequest,
+  onConsumeArtistRequest,
 }) => {
   const isArtistFav = (name: string, browseId?: string) =>
     favoriteArtists.some(
@@ -216,6 +220,8 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
   const [browseLoading, setBrowseLoading] = useState(false);
   const [browseError, setBrowseError] = useState<string | null>(null);
   const searchBoxRef = useRef<HTMLDivElement>(null);
+  const suppressClearForQueryRef = useRef<string | null>(null);
+  const lastHandledArtistReqIdRef = useRef<number>(0);
 
   const trimmedQuery = query.trim();
   const { topResult, songs, videos, artists, albums } = searchData;
@@ -234,8 +240,15 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
     setRecentSearches((prev) => [clean, ...prev.filter((s) => s.toLowerCase() !== clean.toLowerCase())].slice(0, 10));
   };
 
-  // Clear artist/album drilldown when query text changes
+  // Clear artist/album drilldown when user manually edits search query text
   useEffect(() => {
+    if (
+      suppressClearForQueryRef.current &&
+      suppressClearForQueryRef.current.toLowerCase() === trimmedQuery.toLowerCase()
+    ) {
+      return;
+    }
+    suppressClearForQueryRef.current = null;
     setBrowseDetail(null);
     setBrowseError(null);
   }, [trimmedQuery]);
@@ -325,6 +338,173 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
       setBrowseLoading(false);
     }
   };
+
+  // Directly open an Official Artist Page when user taps an artist name on the Player Screen or Home
+  useEffect(() => {
+    if (!pendingArtistRequest?.name) return;
+    if (lastHandledArtistReqIdRef.current === pendingArtistRequest.requestId) return;
+    lastHandledArtistReqIdRef.current = pendingArtistRequest.requestId;
+
+    const artistName = pendingArtistRequest.name.trim();
+    suppressClearForQueryRef.current = artistName;
+    onConsumeArtistRequest?.();
+
+    let cancelled = false;
+
+    const buildLocalArtistFallback = (): BrowseCollectionDetail => {
+      const needle = artistName.toLowerCase();
+      const matchedLocal = allLibraryTracks.filter((t) =>
+        t.artist.toLowerCase().includes(needle)
+      );
+      const favMatch = favoriteArtists.find(
+        (a) => a.name.trim().toLowerCase() === needle
+      );
+      return {
+        browseId: favMatch?.browseId || `artist-${needle.replace(/[^a-z0-9]+/g, '-')}`,
+        kind: 'artist',
+        title: favMatch?.name || artistName,
+        subtitle:
+          favMatch?.subscribers ||
+          (matchedLocal.length > 0
+            ? `${matchedLocal.length} song${matchedLocal.length === 1 ? '' : 's'} in your library`
+            : 'Artist'),
+        thumbnail: favMatch?.thumbnail || matchedLocal[0]?.coverUrl || '',
+        tracks: matchedLocal,
+        albums: [],
+      };
+    };
+
+    const loadArtistPage = async () => {
+      setBrowseError(null);
+      setBrowseLoading(true);
+
+      const favMatch = favoriteArtists.find(
+        (a) => a.name.trim().toLowerCase() === artistName.toLowerCase()
+      );
+      const existingBrowseId =
+        favMatch?.browseId && !favMatch.browseId.startsWith('art-') && !favMatch.browseId.startsWith('artist-')
+          ? favMatch.browseId
+          : '';
+
+      if (!isOnline || offlineMode) {
+        if (!cancelled) {
+          setBrowseDetail(buildLocalArtistFallback());
+          setBrowseLoading(false);
+        }
+        return;
+      }
+
+      try {
+        let targetBrowseId = existingBrowseId;
+        let fallbackSearchDetail: BrowseCollectionDetail | null = null;
+
+        if (!targetBrowseId) {
+          const searchResp = await fetch(
+            apiUrl(`/api/youtube/search?q=${encodeURIComponent(artistName)}&limit=18`)
+          );
+          if (searchResp.ok) {
+            const sData = await searchResp.json();
+            const topRes = sData.topResult as YtMusicTopResult | null;
+            const artistList = Array.isArray(sData.artists)
+              ? (sData.artists as YtMusicArtistItem[])
+              : [];
+            const exactArtist =
+              artistList.find(
+                (a) => a.name.trim().toLowerCase() === artistName.toLowerCase() && a.browseId
+              ) ||
+              artistList.find((a) => a.browseId);
+
+            if (topRes?.type === 'artist' && topRes.browseId) {
+              targetBrowseId = topRes.browseId;
+            } else if (exactArtist?.browseId) {
+              targetBrowseId = exactArtist.browseId;
+            }
+
+            const rawSongs = Array.isArray(sData.songs)
+              ? (sData.songs as YouTubeResultItem[]).map(ytItemToTrack)
+              : Array.isArray(sData.items)
+              ? (sData.items as YouTubeResultItem[]).map(ytItemToTrack)
+              : [];
+            const topArtistSongs =
+              topRes?.type === 'artist' && Array.isArray(topRes.topSongs)
+                ? topRes.topSongs.map(ytItemToTrack)
+                : [];
+            const mergedSongs = [
+              ...topArtistSongs,
+              ...rawSongs.filter(
+                (s) => !topArtistSongs.some((ts) => ts.youtubeVideoId === s.youtubeVideoId)
+              ),
+            ];
+            fallbackSearchDetail = {
+              browseId: targetBrowseId || `artist-${artistName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+              kind: 'artist',
+              title: exactArtist?.name || (topRes?.type === 'artist' ? topRes.title : artistName),
+              subtitle:
+                exactArtist?.subscribers ||
+                (topRes?.type === 'artist' ? topRes.subtitle : '') ||
+                `${mergedSongs.length} songs`,
+              thumbnail:
+                exactArtist?.thumbnail ||
+                (topRes?.type === 'artist' ? topRes.thumbnail : '') ||
+                mergedSongs[0]?.coverUrl ||
+                '',
+              tracks: mergedSongs,
+              albums: Array.isArray(sData.albums) ? (sData.albums as YtMusicAlbumItem[]) : [],
+            };
+          }
+        }
+
+        if (targetBrowseId && !cancelled) {
+          const browseResp = await fetch(
+            apiUrl(`/api/youtube/browse/${encodeURIComponent(targetBrowseId)}`)
+          );
+          if (browseResp.ok) {
+            const bData = await browseResp.json();
+            const mappedTracks = Array.isArray(bData.tracks)
+              ? (bData.tracks as YouTubeResultItem[]).map(ytItemToTrack)
+              : [];
+            if (!cancelled) {
+              setBrowseDetail({
+                browseId: bData.browseId || targetBrowseId,
+                kind: 'artist',
+                title: bData.title || artistName,
+                subtitle: bData.subtitle || fallbackSearchDetail?.subtitle || '',
+                thumbnail: bData.thumbnail || fallbackSearchDetail?.thumbnail || '',
+                tracks:
+                  mappedTracks.length > 0
+                    ? mappedTracks
+                    : fallbackSearchDetail?.tracks || [],
+                albums:
+                  Array.isArray(bData.albums) && bData.albums.length > 0
+                    ? (bData.albums as YtMusicAlbumItem[])
+                    : fallbackSearchDetail?.albums || [],
+              });
+              setBrowseLoading(false);
+              return;
+            }
+          }
+        }
+
+        if (!cancelled) {
+          setBrowseDetail(fallbackSearchDetail || buildLocalArtistFallback());
+        }
+      } catch {
+        if (!cancelled) {
+          setBrowseDetail(buildLocalArtistFallback());
+        }
+      } finally {
+        if (!cancelled) {
+          setBrowseLoading(false);
+        }
+      }
+    };
+
+    void loadArtistPage();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingArtistRequest]);
 
   // Play top result directly (if Artist, plays their top songs!)
   const handlePlayTopResult = () => {

@@ -47,13 +47,19 @@ public final class ApuStreamExtractor {
         public final int bitrateKbps;
         public final long durationSec;
         public final String engine;
+        public final String userAgent;
 
         public StreamResult(String url, String mimeType, int bitrateKbps, long durationSec, String engine) {
+            this(url, mimeType, bitrateKbps, durationSec, engine, ApuHttpClient.CHROME_UA);
+        }
+
+        public StreamResult(String url, String mimeType, int bitrateKbps, long durationSec, String engine, String userAgent) {
             this.url = url;
             this.mimeType = mimeType;
             this.bitrateKbps = bitrateKbps;
             this.durationSec = durationSec;
             this.engine = engine;
+            this.userAgent = (userAgent != null && !userAgent.isEmpty()) ? userAgent : ApuHttpClient.CHROME_UA;
         }
     }
 
@@ -184,12 +190,40 @@ public final class ApuStreamExtractor {
     }
 
     public static StreamResult resolveAudioStream(Context context, String videoId, String quality) throws Exception {
+        return resolveAudioStreamInternal(context, videoId, quality, false, false);
+    }
+
+    /**
+     * Resolves an audio stream specifically optimized for offline file downloads:
+     * strongly prefers M4A (AAC in MP4 container) so Title, Artist, Album, and Album Art
+     * can be natively embedded and read by Android MediaStore and all phone music apps.
+     */
+    public static StreamResult resolveAudioStreamForDownload(
+        Context context,
+        String videoId,
+        String quality,
+        boolean forceFresh
+    ) throws Exception {
+        return resolveAudioStreamInternal(context, videoId, quality, true, forceFresh);
+    }
+
+    private static StreamResult resolveAudioStreamInternal(
+        Context context,
+        String videoId,
+        String quality,
+        boolean preferM4a,
+        boolean forceFresh
+    ) throws Exception {
         String qTier = (quality == null || quality.isEmpty()) ? "high" : quality.toLowerCase();
         if ("normal".equals(qTier)) qTier = "medium";
-        String cacheKey = videoId + ":" + qTier;
-        CachedStream cached = cache.get(cacheKey);
-        if (cached != null && System.currentTimeMillis() < cached.expiresAt) {
-            return cached.result;
+        String cacheKey = videoId + ":" + qTier + (preferM4a ? ":m4a" : "");
+        if (forceFresh) {
+            invalidate(videoId);
+        } else {
+            CachedStream cached = cache.get(cacheKey);
+            if (cached != null && System.currentTimeMillis() < cached.expiresAt) {
+                return cached.result;
+            }
         }
 
         StreamResult resolved = null;
@@ -202,7 +236,7 @@ public final class ApuStreamExtractor {
             StreamInfo info = StreamInfo.getInfo(ServiceList.YouTube, watchUrl);
             List<AudioStream> audioStreams = info.getAudioStreams();
             if (audioStreams != null && !audioStreams.isEmpty()) {
-                AudioStream best = pickBestAudioStream(audioStreams, qTier);
+                AudioStream best = pickBestAudioStream(audioStreams, qTier, preferM4a);
                 if (best != null && best.getContent() != null && !best.getContent().isEmpty()) {
                     MediaFormat fmt = best.getFormat();
                     String mime = fmt != null ? fmt.mimeType : "audio/mp4";
@@ -212,7 +246,8 @@ public final class ApuStreamExtractor {
                         mime,
                         kbps,
                         Math.max(0, info.getDuration()),
-                        "NewPipeExtractor"
+                        "NewPipeExtractor",
+                        ApuHttpClient.CHROME_UA
                     );
                 }
             }
@@ -224,7 +259,7 @@ public final class ApuStreamExtractor {
         // 2. Fallback: Direct InnerTube ANDROID_VR / IOS player API
         if (resolved == null) {
             try {
-                resolved = resolveViaInnertubeClient(context, videoId, qTier, "ANDROID_VR", "1.60.19",
+                resolved = resolveViaInnertubeClient(context, videoId, qTier, preferM4a, "ANDROID_VR", "1.60.19",
                     "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip");
             } catch (Exception e) {
                 Log.w(TAG, "ANDROID_VR fallback failed for " + videoId + ": " + e.getMessage());
@@ -234,7 +269,7 @@ public final class ApuStreamExtractor {
 
         if (resolved == null) {
             try {
-                resolved = resolveViaInnertubeClient(context, videoId, qTier, "IOS", "19.45.4",
+                resolved = resolveViaInnertubeClient(context, videoId, qTier, preferM4a, "IOS", "19.45.4",
                     "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)");
             } catch (Exception e) {
                 Log.w(TAG, "IOS fallback failed for " + videoId + ": " + e.getMessage());
@@ -356,15 +391,21 @@ public final class ApuStreamExtractor {
         }
     }
 
-    private static AudioStream pickBestAudioStream(List<AudioStream> streams, String quality) {
-        List<AudioStream> candidates = new ArrayList<>();
+    private static AudioStream pickBestAudioStream(List<AudioStream> streams, String quality, boolean preferM4a) {
+        List<AudioStream> allCandidates = new ArrayList<>();
+        List<AudioStream> m4aCandidates = new ArrayList<>();
         for (AudioStream s : streams) {
             if (s == null || !s.isUrl()) continue;
             if (s.getDeliveryMethod() != DeliveryMethod.PROGRESSIVE_HTTP) continue;
             String url = s.getContent();
             if (url == null || !url.startsWith("http")) continue;
-            candidates.add(s);
+            allCandidates.add(s);
+            MediaFormat fmt = s.getFormat();
+            if (fmt == MediaFormat.M4A || (fmt != null && fmt.mimeType != null && fmt.mimeType.contains("mp4"))) {
+                m4aCandidates.add(s);
+            }
         }
+        List<AudioStream> candidates = (preferM4a && !m4aCandidates.isEmpty()) ? m4aCandidates : allCandidates;
         if (candidates.isEmpty()) return null;
 
         candidates.sort(Comparator.comparingInt(AudioStream::getAverageBitrate).reversed());
@@ -397,10 +438,13 @@ public final class ApuStreamExtractor {
             return candidates.get(0);
         }
 
-        // Lossless / Master tier: highest possible bitrate Opus or M4A master available
+        // Lossless / Master tier: highest possible bitrate M4A (when preferM4a) or Opus/M4A master available
         for (AudioStream s : candidates) {
             MediaFormat fmt = s.getFormat();
-            if (fmt == MediaFormat.WEBMA_OPUS || fmt == MediaFormat.M4A) {
+            if (preferM4a && fmt == MediaFormat.M4A) {
+                return s;
+            }
+            if (!preferM4a && (fmt == MediaFormat.WEBMA_OPUS || fmt == MediaFormat.M4A)) {
                 return s;
             }
         }
@@ -411,6 +455,7 @@ public final class ApuStreamExtractor {
         Context context,
         String videoId,
         String quality,
+        boolean preferM4a,
         String clientName,
         String clientVersion,
         String userAgent
@@ -457,6 +502,7 @@ public final class ApuStreamExtractor {
         String bestUrl = null;
         String bestMime = "audio/mp4";
         int bestBitrate = -1;
+        boolean bestIsMp4 = false;
         long durationSec = 0;
 
         JSONObject videoDetails = json.optJSONObject("videoDetails");
@@ -477,18 +523,33 @@ public final class ApuStreamExtractor {
             if (url.isEmpty()) continue;
             int bitrate = fmt.optInt("bitrate", 0);
             int kbps = bitrate / 1000;
+            boolean isMp4 = mime.startsWith("audio/mp4");
+
+            if (preferM4a) {
+                if (bestIsMp4 && !isMp4) continue;
+                if (!bestIsMp4 && isMp4) {
+                    // Prefer M4A over non-M4A even if bitrate differs slightly
+                    bestBitrate = bitrate;
+                    bestUrl = url;
+                    bestMime = mime.split(";")[0];
+                    bestIsMp4 = true;
+                    continue;
+                }
+            }
+
             if (kbps > maxKbps && bestUrl != null) continue;
             if (bitrate > bestBitrate) {
                 bestBitrate = bitrate;
                 bestUrl = url;
                 bestMime = mime.split(";")[0];
+                bestIsMp4 = isMp4;
             }
         }
 
         if (bestUrl == null) {
             throw new IOException("No direct audio URL in " + clientName);
         }
-        return new StreamResult(bestUrl, bestMime, Math.max(64, bestBitrate / 1000), durationSec, clientName);
+        return new StreamResult(bestUrl, bestMime, Math.max(64, bestBitrate / 1000), durationSec, clientName, userAgent);
     }
 
     private static VideoStreamResult resolveVideoViaInnertubeClient(

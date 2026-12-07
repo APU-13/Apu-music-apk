@@ -1129,7 +1129,7 @@ export async function directFetchLyrics(
   });
   const res = await transport(`https://lrclib.net/api/search?${params.toString()}`, {
     method: 'GET',
-    headers: { 'User-Agent': 'APU-Music/1.9 (https://github.com/APU-13/APU-Music)' },
+    headers: { 'User-Agent': 'APU-Music/1.9 (https://github.com/APU-13/Apu-music-apk)' },
   });
   if (res.status < 200 || res.status >= 300) {
     return { source: 'lrclib', synced: false, lines: [] };

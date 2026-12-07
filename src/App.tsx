@@ -10,6 +10,7 @@ import {
   Clock,
   Cloud,
   CloudOff,
+  CloudRain,
   Compass,
   Disc3,
   Download,
@@ -32,6 +33,7 @@ import {
   Search,
   Settings,
   Share2,
+  Shuffle,
   SkipBack,
   SkipForward,
   Sliders,
@@ -136,6 +138,7 @@ import type {
   UserPlaylist,
   UserSyncSettings,
 } from './types/music';
+import { AmbientMixerModal } from './components/AmbientMixerModal';
 import { BitChordExploreView } from './components/BitChordExploreView';
 import { BitChordHomeView } from './components/BitChordHomeView';
 import { BitChordHistoryView, BitChordReplayView } from './components/BitChordReplayView';
@@ -160,6 +163,22 @@ import { SmoothVolumeSlider } from './components/SmoothVolumeSlider';
 import { SyncAndDevicesView } from './components/SyncAndDevicesView';
 import { VoiceControlModal, type VoiceActionResult } from './components/VoiceControlModal';
 import { YouTubeStreamView, ytItemToTrack, type YouTubeResultItem } from './components/YouTubeStreamView';
+import {
+  AMBIENT_CHANNELS,
+  ambientSoundEngine,
+  loadAmbientMixState,
+  saveAmbientMixState,
+  type AmbientMixState,
+} from './utils/ambientSoundEngine';
+import {
+  embedM4aMetadata,
+  embedWavMetadata,
+  fetchSquareCoverJpeg,
+  normalizeDownloadAlbum,
+  sanitizeDownloadFilename,
+  triggerBrowserFileDownload,
+} from './utils/audioMetadataTagger';
+import { buildSmartAutoPlaylists } from './utils/smartPlaylists';
 import { apiUrl } from './utils/apiBase';
 import {
   applyAlbumThemeToRoot,
@@ -532,8 +551,14 @@ function ApuMusicWorkspace() {
     Record<string, AudioQualityTier>
   >({});
   const [downloadingIds, setDownloadingIds] = useState<Set<string>>(new Set());
+  const [downloadProgressById, setDownloadProgressById] = useState<Record<string, number>>({});
   const [offlineStorageBytes, setOfflineStorageBytes] = useState(0);
   const [isBatchDownloading, setIsBatchDownloading] = useState(false);
+
+  // Ambient Soundscape Mixer & Smart Auto-Playlist state
+  const [ambientMixState, setAmbientMixState] = useState<AmbientMixState>(loadAmbientMixState);
+  const [ambientModalOpen, setAmbientModalOpen] = useState(false);
+  const [expandedSmartPlaylistId, setExpandedSmartPlaylistId] = useState<string | null>(null);
 
   // BitChord Audiophile, Scrobbling, Preferences & Video Canvas state (stored locally)
   const [bitChordPrefs, setBitChordPrefs] = useState<BitChordPreferences>(initialBitChordPrefs);
@@ -643,7 +668,21 @@ function ApuMusicWorkspace() {
   const [detectedAudioDevice, setDetectedAudioDevice] = useState<string | null>(null);
   const lastAutoHeadphoneLabelRef = useRef<string>('');
   const [expandedPlaylistId, setExpandedPlaylistId] = useState<string | null>(null);
+  const [pendingArtistRequest, setPendingArtistRequest] = useState<{
+    name: string;
+    requestId: number;
+  } | null>(null);
   const hydratedYtIdsRef = useRef<Set<string>>(new Set());
+
+  const handleOpenArtistPage = useCallback((artistName: string) => {
+    const clean = artistName.trim();
+    if (!clean) return;
+    setNowPlayingOpen(false);
+    setSearchQuery(clean);
+    setSearchSourceFilter('all');
+    setActiveTab('search');
+    setPendingArtistRequest({ name: clean, requestId: Date.now() });
+  }, []);
 
   // Playback state
   const allTracks = useMemo(() => {
@@ -672,6 +711,31 @@ function ApuMusicWorkspace() {
 
   const trackMap = useMemo(() => new Map(allTracks.map((t) => [t.id, t])), [allTracks]);
   const loadedNativeTrackIdRef = useRef<string | null>(null);
+
+  const smartAutoPlaylists = useMemo(
+    () =>
+      buildSmartAutoPlaylists({
+        allTracks,
+        trackMap,
+        scrobbleHistory,
+        likedTrackIds: settings.likedTrackIds,
+        downloadedIds,
+      }),
+    [allTracks, trackMap, scrobbleHistory, settings.likedTrackIds, downloadedIds]
+  );
+
+  const ambientActiveCount = useMemo(
+    () =>
+      ambientMixState.enabled
+        ? AMBIENT_CHANNELS.filter((c) => ambientMixState.channels[c.id] > 0.005).length
+        : 0,
+    [ambientMixState]
+  );
+
+  useEffect(() => {
+    ambientSoundEngine.sync(ambientMixState);
+    saveAmbientMixState(ambientMixState);
+  }, [ambientMixState]);
 
   const [queueIds, setQueueIds] = useState<string[]>(() => INITIAL_TRACKS.map((t) => t.id));
   const [currentTrackId, setCurrentTrackId] = useState<string>(INITIAL_TRACKS[0].id);
@@ -1097,9 +1161,9 @@ function ApuMusicWorkspace() {
           id: dl.id,
           title: dl.title,
           artist: dl.artist,
-          album: dl.album || 'Offline Downloads',
+          album: dl.album || `${dl.title} (Single)`,
           duration: dl.durationSec || 210,
-          coverUrl: dl.coverUrl || INITIAL_TRACKS[0].coverUrl,
+          coverUrl: dl.coverDataUrl || dl.coverUrl || INITIAL_TRACKS[0].coverUrl,
           accentHex: '#fa2d48',
           accentRgb: '250, 45, 72',
           genre: 'Offline Audio',
@@ -1857,6 +1921,13 @@ function ApuMusicWorkspace() {
         setIsPlaying(false);
         ytHandlersRef.current.showToast(`Stream error: ${message}`);
       },
+      onDownloadProgress: (id, percent) => {
+        if (!id) return;
+        setDownloadProgressById((prev) => ({
+          ...prev,
+          [id]: Math.max(0, Math.min(100, Math.round(percent))),
+        }));
+      },
       onUpdateDownloadProgress: (percent) => {
         setUpdateDownloadProgress(percent);
       },
@@ -2210,11 +2281,19 @@ function ApuMusicWorkspace() {
     return () => window.clearInterval(id);
   }, [sleepRemainingSec, sleepFadeOut, muted, volume, showToast]);
 
-  // Offline Download & Cache Management (supports Lossless / High / Medium / Low quality selection)
+  // Offline Download & Cache Management (embeds real Album Art, Artist & Album metadata across Android & Web)
   const handleToggleDownload = useCallback(
     async (trackId: string, qualityOverride?: AudioQualityTier, forceRedownload = false) => {
       const target = trackMap.get(trackId);
-      if (!target) return;
+      if (!target) {
+        showToast('Track metadata not ready yet — please try again.');
+        return;
+      }
+
+      if (target.localUri && !target.youtubeVideoId) {
+        showToast(`"${target.title}" is already stored on your device.`);
+        return;
+      }
 
       const chosenQuality: AudioQualityTier = qualityOverride || bitChordPrefs.downloadQuality;
       const qualityLabel =
@@ -2226,11 +2305,14 @@ function ApuMusicWorkspace() {
           ? 'Medium (160 kbps)'
           : 'Low (96 kbps)';
 
-      if (target.source === 'youtube') {
-        if (!hasNativeAndroidEngine() || !target.youtubeVideoId) {
-          showToast(
-            `Offline ${qualityLabel} YouTube downloads save natively to phone storage in the APU Music Android APK.`
-          );
+      const cleanTitle = target.title.trim() || 'Unknown Track';
+      const cleanArtist = target.artist.trim() || 'Unknown Artist';
+      const cleanAlbum = normalizeDownloadAlbum(target.album, cleanTitle);
+
+      // 1. Native Android APK YouTube download (M4A remux + embedded MP4 iTunes tags + cover art + Music/APU Music export)
+      if (target.source === 'youtube' && hasNativeAndroidEngine()) {
+        if (!target.youtubeVideoId) {
+          showToast('Missing video source for this track.');
           return;
         }
         if (nativeDownloadedIds.has(trackId) && !forceRedownload) {
@@ -2245,20 +2327,20 @@ function ApuMusicWorkspace() {
             ...prev,
             downloadedTrackIds: prev.downloadedTrackIds.filter((id) => id !== trackId),
           }));
-          showToast(`Removed "${target.title}" from phone offline storage.`);
+          showToast(`Removed "${cleanTitle}" from offline storage.`);
           return;
         }
+
         setDownloadingIds((prev) => new Set(prev).add(trackId));
+        setDownloadProgressById((prev) => ({ ...prev, [trackId]: 4 }));
+        showToast(`Downloading "${cleanTitle}" with album art & tags...`);
         try {
-          if (nativeDownloadedIds.has(trackId) && forceRedownload) {
-            await nativeDeleteDownload(trackId).catch(() => {});
-          }
           await nativeDownloadTrack({
             id: target.id,
             videoId: target.youtubeVideoId,
-            title: target.title,
-            artist: target.artist,
-            album: target.album,
+            title: cleanTitle,
+            artist: cleanArtist,
+            album: cleanAlbum,
             coverUrl: target.coverUrl,
             durationSec: target.duration,
             quality: chosenQuality,
@@ -2269,26 +2351,36 @@ function ApuMusicWorkspace() {
             ...prev,
             downloadedTrackIds: Array.from(new Set([...prev.downloadedTrackIds, trackId])),
           }));
-          showToast(`Saved "${target.title}" in ${qualityLabel} for offline playback.`);
+          showToast(`Saved "${cleanTitle}" (${qualityLabel}) with cover art, artist & album.`);
         } catch (err) {
-          showToast(err instanceof Error ? err.message : 'Offline download failed.');
+          showToast(
+            err instanceof Error
+              ? err.message
+              : 'Download failed — please check your internet connection and retry.'
+          );
         } finally {
           setDownloadingIds((prev) => {
             const next = new Set(prev);
             next.delete(trackId);
             return next;
           });
+          setDownloadProgressById((prev) => {
+            const next = { ...prev };
+            delete next[trackId];
+            return next;
+          });
         }
         return;
       }
 
+      // 2. Web / Browser remove existing download
       if (downloadedIds.has(trackId) && !forceRedownload) {
         if (target.isLocalImport) {
           await deleteImportedTrack(trackId);
-          showToast(`Removed imported track "${target.title}".`);
+          showToast(`Removed imported track "${cleanTitle}".`);
         } else {
           await removeOfflineAudioBlob(trackId);
-          showToast(`Removed "${target.title}" from offline vault.`);
+          showToast(`Removed "${cleanTitle}" from offline vault.`);
         }
         setDownloadQualityByTrackId((prev) => {
           const next = { ...prev };
@@ -2303,21 +2395,129 @@ function ApuMusicWorkspace() {
         return;
       }
 
+      // 3. Web / Browser download with embedded Album Art, Artist Name & Album Name
       setDownloadingIds((prev) => new Set(prev).add(trackId));
+      setDownloadProgressById((prev) => ({ ...prev, [trackId]: 5 }));
+      showToast(`Preparing "${cleanTitle}" with album art & metadata...`);
       try {
-        const wavBlob = synthesizeTrackWav(target);
-        await saveOfflineAudioBlob(trackId, wavBlob);
+        let taggedBlob: Blob | null = null;
+        let fileExt = '.m4a';
+
+        // Fetch square cover art (CORS-safe via proxy) in parallel
+        const coverPromise = fetchSquareCoverJpeg(target.coverUrl, target.youtubeVideoId);
+
+        if (target.source === 'youtube' && target.youtubeVideoId) {
+          const resp = await fetch(
+            apiUrl(
+              `/api/youtube/download?videoId=${encodeURIComponent(
+                target.youtubeVideoId
+              )}&quality=${encodeURIComponent(chosenQuality)}`
+            )
+          );
+          if (!resp.ok) {
+            let errMsg = `Download unavailable (HTTP ${resp.status}).`;
+            try {
+              const errJson = (await resp.json()) as { error?: string };
+              if (errJson.error) errMsg = errJson.error;
+            } catch {
+              // ignore non-json
+            }
+            throw new Error(errMsg);
+          }
+
+          const formatHint = resp.headers.get('X-Audio-Format') || 'm4a';
+          const contentLength = Number(resp.headers.get('Content-Length') || '0');
+          const chunks: Uint8Array[] = [];
+          let received = 0;
+
+          if (resp.body) {
+            const reader = resp.body.getReader();
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value) {
+                chunks.push(value);
+                received += value.byteLength;
+                if (contentLength > 0) {
+                  const pct = Math.min(84, Math.max(8, Math.round((received / contentLength) * 84)));
+                  setDownloadProgressById((prev) => ({ ...prev, [trackId]: pct }));
+                }
+              }
+            }
+          } else {
+            const buf = new Uint8Array(await resp.arrayBuffer());
+            chunks.push(buf);
+            received = buf.byteLength;
+          }
+
+          if (received < 4096) {
+            throw new Error('Downloaded audio stream was empty.');
+          }
+
+          const merged = new Uint8Array(received);
+          let off = 0;
+          for (const c of chunks) {
+            merged.set(c, off);
+            off += c.byteLength;
+          }
+
+          setDownloadProgressById((prev) => ({ ...prev, [trackId]: 90 }));
+          const { jpegBytes } = await coverPromise;
+
+          if (formatHint === 'webm') {
+            fileExt = '.webm';
+            taggedBlob = new Blob([merged], { type: 'audio/webm' });
+          } else {
+            fileExt = '.m4a';
+            taggedBlob = embedM4aMetadata(merged.buffer, {
+              title: cleanTitle,
+              artist: cleanArtist,
+              album: cleanAlbum,
+              coverBytes: jpegBytes,
+            });
+          }
+        } else {
+          // Local / built-in studio track -> embed RIFF LIST/INFO + ID3v2.3 Title, Artist, Album & Album Art
+          setDownloadProgressById((prev) => ({ ...prev, [trackId]: 45 }));
+          const rawWav = synthesizeTrackWav(target);
+          const rawBuf = await rawWav.arrayBuffer();
+          setDownloadProgressById((prev) => ({ ...prev, [trackId]: 88 }));
+          const { jpegBytes } = await coverPromise;
+          fileExt = '.wav';
+          taggedBlob = embedWavMetadata(rawBuf, {
+            title: cleanTitle,
+            artist: cleanArtist,
+            album: cleanAlbum,
+            coverBytes: jpegBytes,
+          });
+        }
+
+        setDownloadProgressById((prev) => ({ ...prev, [trackId]: 97 }));
+        await saveOfflineAudioBlob(trackId, taggedBlob);
+        triggerBrowserFileDownload(
+          taggedBlob,
+          sanitizeDownloadFilename(cleanArtist, cleanTitle, fileExt)
+        );
         setDownloadQualityByTrackId((prev) => ({ ...prev, [trackId]: chosenQuality }));
         await refreshOfflineVault();
         setSettings((prev) => ({
           ...prev,
           downloadedTrackIds: Array.from(new Set([...prev.downloadedTrackIds, trackId])),
         }));
-        showToast(`Downloaded "${target.title}" in ${qualityLabel} for offline playback.`);
+        showToast(`Downloaded "${cleanTitle}" (${qualityLabel}) with album art, artist & album.`);
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Download failed — please try again.'
+        );
       } finally {
         setDownloadingIds((prev) => {
           const next = new Set(prev);
           next.delete(trackId);
+          return next;
+        });
+        setDownloadProgressById((prev) => {
+          const next = { ...prev };
+          delete next[trackId];
           return next;
         });
       }
@@ -4244,7 +4444,7 @@ function ApuMusicWorkspace() {
             );
           })}
 
-          {/* Quick Studio Tools in Desktop Sidebar: Hum Recognizer & Music Alarm */}
+          {/* Quick Studio Tools in Desktop Sidebar: Hum Recognizer, Music Alarm & Ambience */}
           <div className="pt-4 px-1 grid grid-cols-2 gap-1.5">
             <button
               type="button"
@@ -4261,6 +4461,20 @@ function ApuMusicWorkspace() {
             >
               <AlarmClock className="w-3.5 h-3.5 text-[#fa243c]" />
               <span>Alarm</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setAmbientModalOpen(true)}
+              className={`col-span-2 min-h-[38px] px-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                ambientActiveCount > 0
+                  ? 'bg-[#fa243c]/15 text-[#fa243c] border border-[#fa243c]/30'
+                  : 'bg-zinc-100/80 dark:bg-white/[0.05] hover:bg-[#fa243c]/12 hover:text-[#fa243c]'
+              }`}
+            >
+              <CloudRain className="w-3.5 h-3.5 text-[#fa243c]" />
+              <span>
+                {ambientActiveCount > 0 ? `Ambience (${ambientActiveCount} active)` : 'Ambient Mixer'}
+              </span>
             </button>
           </div>
 
@@ -4628,11 +4842,7 @@ function ApuMusicWorkspace() {
               onAddToLibrary={handleAddYouTubeToLibrary}
               onToggleLike={handleToggleLike}
               onToggleFavoriteArtist={handleToggleFavoriteArtist}
-              onOpenArtistSearch={(artistName) => {
-                setSearchQuery(artistName);
-                setSearchSourceFilter('all');
-                setActiveTab('search');
-              }}
+              onOpenArtistSearch={handleOpenArtistPage}
               onToggleDownload={(id) => void handleToggleDownload(id)}
               onOpenMoodMix={() => setActiveTab('mood')}
               onOpenReplay={() => setActiveTab('replay')}
@@ -4721,7 +4931,7 @@ function ApuMusicWorkspace() {
             />
           )}
 
-          {/* BITCHORD REPLAY SCREEN */}
+          {/* BITCHORD REPLAY & MONTHLY WRAPPED INSIGHTS SCREEN */}
           {activeTab === 'replay' && (
             <BitChordReplayView
               scrobbleHistory={scrobbleHistory}
@@ -4731,9 +4941,10 @@ function ApuMusicWorkspace() {
               onPlayTrack={(track, list) => handlePlayFromSearch(track, list, false)}
               onTogglePlay={() => void handleTogglePlay()}
               onBack={() => setActiveTab('home')}
+              onOpenArtist={handleOpenArtistPage}
               onCopySummary={(summary) => {
                 void navigator.clipboard?.writeText(summary).catch(() => {});
-                showToast('Replay summary copied to clipboard.');
+                showToast('Wrapped summary copied to clipboard.');
               }}
             />
           )}
@@ -4895,6 +5106,8 @@ function ApuMusicWorkspace() {
               onOpenLyrics={handleOpenLyricsForTrack}
               onShareTrack={(t) => setShareTarget({ type: 'track', track: t })}
               onOpenVoice={() => setVoiceOpen(true)}
+              pendingArtistRequest={pendingArtistRequest}
+              onConsumeArtistRequest={() => setPendingArtistRequest(null)}
             />
           )}
 
@@ -5150,6 +5363,191 @@ function ApuMusicWorkspace() {
                         <RefreshCw className={`w-3.5 h-3.5 ${isSyncingGoogle ? 'animate-spin' : ''}`} />
                         {user ? (isSyncingGoogle ? 'Syncing...' : 'Sync YouTube Playlists') : 'Sign In with Google'}
                       </button>
+                    </div>
+                  )}
+
+                  {/* Smart Auto-Playlists (Auto-Updating Mixes from Listening Activity) */}
+                  {smartAutoPlaylists.length > 0 && (
+                    <div className="space-y-3">
+                      <div className="flex items-baseline justify-between gap-2">
+                        <div>
+                          <h2 className="text-lg font-display font-bold tracking-tight">
+                            Smart Auto-Playlists
+                          </h2>
+                          <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                            Updated automatically from your plays, favorites, and offline vault
+                          </p>
+                        </div>
+                        <span className="text-xs font-mono tabular-nums text-zinc-400">
+                          {smartAutoPlaylists.length} mixes
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        {smartAutoPlaylists.map((sp) => {
+                          const covers = sp.tracks
+                            .map((t) => t.coverUrl)
+                            .filter(Boolean)
+                            .slice(0, 4);
+                          const isExpanded = expandedSmartPlaylistId === sp.id;
+                          return (
+                            <div
+                              key={sp.id}
+                              className="rounded-3xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#1c1c1e] p-5 flex flex-col justify-between gap-4"
+                            >
+                              <div className="flex items-start gap-3.5">
+                                <div
+                                  className="w-16 h-16 rounded-2xl overflow-hidden shrink-0 shadow-sm grid grid-cols-2 grid-rows-2"
+                                  style={{
+                                    background: `linear-gradient(135deg, ${sp.accentFrom}, ${sp.accentTo})`,
+                                  }}
+                                >
+                                  {covers.length >= 4 ? (
+                                    covers.map((src, idx) => (
+                                      <img
+                                        key={`${sp.id}-c-${idx}`}
+                                        src={src}
+                                        alt=""
+                                        referrerPolicy="no-referrer"
+                                        className="w-full h-full object-cover"
+                                      />
+                                    ))
+                                  ) : covers.length > 0 ? (
+                                    <img
+                                      src={covers[0]}
+                                      alt={sp.title}
+                                      referrerPolicy="no-referrer"
+                                      className="w-full h-full object-cover col-span-2 row-span-2"
+                                    />
+                                  ) : (
+                                    <div className="col-span-2 row-span-2 flex items-center justify-center text-white">
+                                      <Sparkles className="w-6 h-6" />
+                                    </div>
+                                  )}
+                                </div>
+                                <div className="min-w-0 flex-1">
+                                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                                    {sp.updatedLabel} ·{' '}
+                                    <span className="font-mono tabular-nums">{sp.tracks.length}</span>{' '}
+                                    {sp.tracks.length === 1 ? 'track' : 'tracks'}
+                                  </p>
+                                  <h3 className="text-base sm:text-lg font-display font-bold mt-0.5 truncate">
+                                    {sp.title}
+                                  </h3>
+                                  <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5 line-clamp-2">
+                                    {sp.subtitle}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    nativeHaptic('medium');
+                                    const ids = sp.tracks.map((t) => t.id);
+                                    if (ids.length > 0) {
+                                      setQueueIds(ids);
+                                      void playTrackById(ids[0], 0, true);
+                                    }
+                                  }}
+                                  className="min-h-[38px] px-4 rounded-xl bg-[#fa243c] hover:bg-[#e61e35] text-white font-semibold text-xs flex items-center gap-1.5 transition-colors"
+                                >
+                                  <Play className="w-3.5 h-3.5 fill-current" />
+                                  Play
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    nativeHaptic('light');
+                                    const shuffled = [...sp.tracks]
+                                      .sort(() => Math.random() - 0.5)
+                                      .map((t) => t.id);
+                                    if (shuffled.length > 0) {
+                                      setShuffle(true);
+                                      setQueueIds(shuffled);
+                                      void playTrackById(shuffled[0], 0, true);
+                                    }
+                                  }}
+                                  className="min-h-[38px] px-3 rounded-xl border border-zinc-200 dark:border-white/10 text-xs font-medium flex items-center gap-1.5 hover:border-[#fa243c]/60"
+                                >
+                                  <Shuffle className="w-3.5 h-3.5" />
+                                  Shuffle
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    nativeHaptic('light');
+                                    const savedCopy: UserPlaylist = {
+                                      id: `pl-smart-${Date.now()}`,
+                                      name: sp.title,
+                                      description: sp.subtitle,
+                                      mood: 'Smart Mix',
+                                      accentColor: sp.accentFrom,
+                                      recommendedEqPreset: 'Studio Flat',
+                                      trackIds: sp.tracks.map((t) => t.id),
+                                      createdAt: Date.now(),
+                                      isOfflineSynced: sp.id === 'smart-offline-ready',
+                                    };
+                                    setPlaylists((prev) => [savedCopy, ...prev]);
+                                    showToast(`Saved "${sp.title}" to your playlists.`);
+                                  }}
+                                  className="min-h-[38px] px-3 rounded-xl border border-zinc-200 dark:border-white/10 text-xs font-medium flex items-center gap-1.5 hover:border-[#fa243c]/60"
+                                >
+                                  <Plus className="w-3.5 h-3.5" />
+                                  Save Copy
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedSmartPlaylistId(isExpanded ? null : sp.id)
+                                  }
+                                  className="min-h-[38px] px-3 rounded-xl border border-zinc-200 dark:border-white/10 text-xs font-medium flex items-center gap-1 hover:border-[#fa243c]/60 ml-auto"
+                                >
+                                  {isExpanded ? (
+                                    <ChevronUp className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <ChevronDown className="w-3.5 h-3.5" />
+                                  )}
+                                  {isExpanded ? 'Hide' : 'Tracks'}
+                                </button>
+                              </div>
+
+                              {isExpanded && (
+                                <div className="pt-2 border-t border-zinc-200/70 dark:border-white/[0.08] space-y-1 max-h-64 overflow-y-auto">
+                                  {sp.tracks.slice(0, 12).map((tr, idx) => (
+                                    <button
+                                      key={`${sp.id}-${tr.id}`}
+                                      type="button"
+                                      onClick={() => {
+                                        setQueueIds(sp.tracks.map((t) => t.id));
+                                        void playTrackById(tr.id, 0, true);
+                                      }}
+                                      className="w-full flex items-center gap-2.5 px-2 py-1.5 rounded-xl hover:bg-zinc-100 dark:hover:bg-white/[0.05] text-left transition-colors"
+                                    >
+                                      <span className="w-5 text-[11px] font-mono tabular-nums text-zinc-400">
+                                        {idx + 1}
+                                      </span>
+                                      <img
+                                        src={tr.coverUrl}
+                                        alt=""
+                                        referrerPolicy="no-referrer"
+                                        className="w-8 h-8 rounded-lg object-cover shrink-0"
+                                      />
+                                      <div className="min-w-0 flex-1">
+                                        <p className="text-xs font-semibold truncate">{tr.title}</p>
+                                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                                          {tr.artist}
+                                        </p>
+                                      </div>
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
                     </div>
                   )}
 
@@ -6028,6 +6426,7 @@ function ApuMusicWorkspace() {
         isArtistFavorited={isCurrentArtistFavorited}
         isDownloaded={isCurrentDownloaded}
         isDownloading={downloadingIds.has(currentTrack.id)}
+        downloadProgress={downloadProgressById[currentTrack.id] ?? null}
         downloadedQuality={currentTrackDownloadedQuality}
         shuffle={shuffle}
         repeatMode={repeatMode}
@@ -6131,6 +6530,9 @@ function ApuMusicWorkspace() {
         }}
         onOpenRecognizer={() => setRecognizerOpen(true)}
         onOpenMusicAlarm={() => setMusicAlarmOpen(true)}
+        onOpenArtist={handleOpenArtistPage}
+        ambientActiveCount={ambientActiveCount}
+        onOpenAmbientMixer={() => setAmbientModalOpen(true)}
       />
 
       {/* Lazy-Loaded Studio & Smart Overlays (zero initial load / zero idle lag) */}
@@ -6334,6 +6736,14 @@ function ApuMusicWorkspace() {
         onToggleFadeOut={setSleepFadeOut}
       />
 
+      {/* Ambient Soundscape Mixer Sheet */}
+      <AmbientMixerModal
+        isOpen={ambientModalOpen}
+        state={ambientMixState}
+        onChange={setAmbientMixState}
+        onClose={() => setAmbientModalOpen(false)}
+      />
+
       {/* Social Media & Deep Link Share Modal */}
       <ShareModal target={shareTarget} onClose={() => setShareTarget(null)} />
 
@@ -6424,15 +6834,15 @@ function ApuMusicWorkspace() {
               );
             })}
 
-            {/* Quick Studio Actions inside Mobile Drawer: Hum ID, Voice Control & Music Alarm */}
-            <div className="pt-3 px-1 grid grid-cols-3 gap-1.5">
+            {/* Quick Studio Actions inside Mobile Drawer: Hum ID, Voice Control, Music Alarm & Ambience */}
+            <div className="pt-3 px-1 grid grid-cols-2 gap-1.5">
               <button
                 type="button"
                 onClick={() => {
                   setMobileSidebarOpen(false);
                   setRecognizerOpen(true);
                 }}
-                className="min-h-[40px] px-2 rounded-xl bg-zinc-100/90 dark:bg-white/[0.06] text-[11px] font-semibold flex items-center justify-center gap-1 text-zinc-800 dark:text-zinc-200"
+                className="min-h-[40px] px-2 rounded-xl bg-zinc-100/90 dark:bg-white/[0.06] text-[11px] font-semibold flex items-center justify-center gap-1.5 text-zinc-800 dark:text-zinc-200"
               >
                 <AudioLines className="w-3.5 h-3.5 text-[#fa243c]" />
                 <span>Hum ID</span>
@@ -6443,7 +6853,7 @@ function ApuMusicWorkspace() {
                   setMobileSidebarOpen(false);
                   setVoiceOpen(true);
                 }}
-                className="min-h-[40px] px-2 rounded-xl bg-zinc-100/90 dark:bg-white/[0.06] text-[11px] font-semibold flex items-center justify-center gap-1 text-zinc-800 dark:text-zinc-200"
+                className="min-h-[40px] px-2 rounded-xl bg-zinc-100/90 dark:bg-white/[0.06] text-[11px] font-semibold flex items-center justify-center gap-1.5 text-zinc-800 dark:text-zinc-200"
               >
                 <Mic className="w-3.5 h-3.5 text-[#fa243c]" />
                 <span>Voice</span>
@@ -6454,10 +6864,25 @@ function ApuMusicWorkspace() {
                   setMobileSidebarOpen(false);
                   setMusicAlarmOpen(true);
                 }}
-                className="min-h-[40px] px-2 rounded-xl bg-zinc-100/90 dark:bg-white/[0.06] text-[11px] font-semibold flex items-center justify-center gap-1 text-zinc-800 dark:text-zinc-200"
+                className="min-h-[40px] px-2 rounded-xl bg-zinc-100/90 dark:bg-white/[0.06] text-[11px] font-semibold flex items-center justify-center gap-1.5 text-zinc-800 dark:text-zinc-200"
               >
                 <AlarmClock className="w-3.5 h-3.5 text-[#fa243c]" />
                 <span>Alarm</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileSidebarOpen(false);
+                  setAmbientModalOpen(true);
+                }}
+                className={`min-h-[40px] px-2 rounded-xl text-[11px] font-semibold flex items-center justify-center gap-1.5 ${
+                  ambientActiveCount > 0
+                    ? 'bg-[#fa243c]/15 text-[#fa243c] border border-[#fa243c]/30'
+                    : 'bg-zinc-100/90 dark:bg-white/[0.06] text-zinc-800 dark:text-zinc-200'
+                }`}
+              >
+                <CloudRain className="w-3.5 h-3.5 text-[#fa243c]" />
+                <span>{ambientActiveCount > 0 ? `Ambience (${ambientActiveCount})` : 'Ambience'}</span>
               </button>
             </div>
 

@@ -1924,6 +1924,205 @@ app.get('/api/youtube/track/:videoId', async (req, res) => {
   }
 });
 
+// --- SSRF-Safe Cover Art Image Proxy for Client-Side Album Art Embedding ---
+const ALLOWED_IMAGE_HOSTS = [
+  'lh3.googleusercontent.com',
+  'lh4.googleusercontent.com',
+  'lh5.googleusercontent.com',
+  'yt3.ggpht.com',
+  'yt3.googleusercontent.com',
+  'i.ytimg.com',
+  'img.youtube.com',
+  'images.unsplash.com',
+];
+
+function isAllowedImageHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return (
+    ALLOWED_IMAGE_HOSTS.includes(h) ||
+    h.endsWith('.googleusercontent.com') ||
+    h.endsWith('.ggpht.com') ||
+    h.endsWith('.mzstatic.com') ||
+    h.endsWith('.ytimg.com')
+  );
+}
+
+app.get('/api/image-proxy', async (req, res) => {
+  try {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!rawUrl || !rawUrl.startsWith('https://')) {
+      res.status(400).json({ error: 'Valid HTTPS image URL required.' });
+      return;
+    }
+    const parsed = new URL(rawUrl);
+    if (!isAllowedImageHost(parsed.hostname)) {
+      res.status(403).json({ error: 'Image host not allowed.' });
+      return;
+    }
+    const imgResp = await fetch(parsed.toString(), {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!imgResp.ok) {
+      res.status(imgResp.status).end();
+      return;
+    }
+    const contentType = imgResp.headers.get('content-type') || 'image/jpeg';
+    if (!contentType.startsWith('image/')) {
+      res.status(400).json({ error: 'Upstream response is not an image.' });
+      return;
+    }
+    const buf = Buffer.from(await imgResp.arrayBuffer());
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.send(buf);
+  } catch {
+    res.status(502).end();
+  }
+});
+
+// --- Web M4A Audio Stream Downloader (InnerTube ANDROID_VR / IOS) ---
+app.get('/api/youtube/download', async (req, res) => {
+  try {
+    const videoId = typeof req.query.videoId === 'string' ? req.query.videoId.trim() : '';
+    const quality = typeof req.query.quality === 'string' ? req.query.quality.toLowerCase() : 'high';
+    if (!YT_ID_REGEX.test(videoId)) {
+      res.status(400).json({ error: 'Invalid YouTube video ID.' });
+      return;
+    }
+
+    const clients = [
+      {
+        clientName: 'ANDROID_VR',
+        clientVersion: '1.60.19',
+        userAgent:
+          'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+      },
+      {
+        clientName: 'IOS',
+        clientVersion: '19.45.4',
+        userAgent: 'com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)',
+      },
+    ];
+
+    const maxKbps =
+      quality === 'low' ? 85 : quality === 'medium' || quality === 'normal' ? 145 : quality === 'high' ? 275 : 99999;
+
+    let resolved: { url: string; mime: string; userAgent: string } | null = null;
+
+    for (const c of clients) {
+      try {
+        const playerResp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': c.userAgent,
+          },
+          body: JSON.stringify({
+            videoId,
+            contentCheckOk: true,
+            racyCheckOk: true,
+            context: {
+              client: {
+                clientName: c.clientName,
+                clientVersion: c.clientVersion,
+                hl: 'en',
+                gl: 'US',
+              },
+            },
+          }),
+          signal: AbortSignal.timeout(12000),
+        });
+        if (!playerResp.ok) continue;
+        const data = (await playerResp.json()) as {
+          streamingData?: {
+            adaptiveFormats?: Array<{ mimeType?: string; url?: string; bitrate?: number }>;
+          };
+        };
+        const adaptive = data.streamingData?.adaptiveFormats || [];
+        let bestUrl = '';
+        let bestMime = 'audio/mp4';
+        let bestBitrate = -1;
+        let bestIsMp4 = false;
+
+        for (const fmt of adaptive) {
+          const mime = fmt.mimeType || '';
+          if (!mime.startsWith('audio/') || !fmt.url) continue;
+          const bitrate = Number(fmt.bitrate || 0);
+          const kbps = bitrate / 1000;
+          const isMp4 = mime.startsWith('audio/mp4');
+          if (bestIsMp4 && !isMp4) continue;
+          if (!bestIsMp4 && isMp4) {
+            bestUrl = fmt.url;
+            bestMime = mime.split(';')[0];
+            bestBitrate = bitrate;
+            bestIsMp4 = true;
+            continue;
+          }
+          if (kbps > maxKbps && bestUrl) continue;
+          if (bitrate > bestBitrate) {
+            bestUrl = fmt.url;
+            bestMime = mime.split(';')[0];
+            bestBitrate = bitrate;
+            bestIsMp4 = isMp4;
+          }
+        }
+        if (bestUrl) {
+          resolved = { url: bestUrl, mime: bestMime, userAgent: c.userAgent };
+          break;
+        }
+      } catch {
+        // Try next InnerTube client
+      }
+    }
+
+    if (!resolved) {
+      res.status(502).json({ error: 'Unable to resolve downloadable audio stream for this track right now.' });
+      return;
+    }
+
+    const audioResp = await fetch(resolved.url, {
+      headers: {
+        'User-Agent': resolved.userAgent,
+        Accept: '*/*',
+      },
+      signal: AbortSignal.timeout(90000),
+    });
+
+    if (!audioResp.ok || !audioResp.body) {
+      res.status(502).json({ error: `Audio CDN returned HTTP ${audioResp.status}.` });
+      return;
+    }
+
+    res.setHeader('Content-Type', resolved.mime || 'audio/mp4');
+    res.setHeader('X-Audio-Format', resolved.mime.includes('webm') ? 'webm' : 'm4a');
+    const contentLen = audioResp.headers.get('content-length');
+    if (contentLen) {
+      res.setHeader('Content-Length', contentLen);
+    }
+
+    const reader = audioResp.body.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        res.write(Buffer.from(value));
+      }
+    }
+    res.end();
+  } catch (error) {
+    if (!res.headersSent) {
+      const message = error instanceof Error ? error.message : 'Download stream failed.';
+      res.status(502).json({ error: message });
+    } else {
+      res.end();
+    }
+  }
+});
+
 // --- LRCLIB Millisecond-Synchronized Lyrics Lookup ---
 app.get('/api/lyrics/lrclib', async (req, res) => {
   try {
