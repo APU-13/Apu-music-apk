@@ -321,7 +321,21 @@ export function installNativeFetchBridge(): void {
           const videoId = params.get('videoId') || '';
           const title = params.get('title') || '';
           const artist = params.get('artist') || '';
-          const data = await directFetchUpNext(nativeHttp, videoId, title, artist);
+          const continuation = params.get('continuation') || '';
+          const playlistId = params.get('playlistId') || '';
+          const chipParams = params.get('params') || '';
+          const mode = params.get('mode') || 'all';
+          const excludeIds = (params.get('excludeIds') || '')
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          const data = await directFetchUpNext(nativeHttp, videoId, title, artist, {
+            continuation,
+            playlistId,
+            params: chipParams,
+            mode,
+            excludeIds,
+          });
           return jsonResponse(data);
         }
 

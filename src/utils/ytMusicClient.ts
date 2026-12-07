@@ -2099,24 +2099,245 @@ export async function directFetchCharts(transport: NativeHttpTransport, chartTyp
   };
 }
 
+export interface DirectUpNextChip {
+  id: string;
+  label: string;
+  params?: string;
+  playlistId?: string;
+  mode?: 'all' | 'familiar' | 'discover' | 'popular' | 'native';
+}
+
+export interface DirectUpNextOptions {
+  continuation?: string;
+  playlistId?: string;
+  params?: string;
+  mode?: string;
+  excludeIds?: string[];
+}
+
+function extractDirectUpNextPanelItems(
+  panelContents: Array<Record<string, unknown>>,
+  seen: Set<string>,
+  fallbackArtist: string,
+  maxItems = 30
+): { items: YtSongItem[]; automixPlaylistId: string } {
+  const items: YtSongItem[] = [];
+  let automixPlaylistId = '';
+
+  for (const item of panelContents) {
+    const automix = (
+      (item.automixPreviewVideoRenderer as Record<string, unknown> | undefined)?.content as
+        | Record<string, unknown>
+        | undefined
+    )?.automixPlaylistVideoRenderer as Record<string, unknown> | undefined;
+    if (automix) {
+      const watchPl = (
+        automix.navigationEndpoint as Record<string, unknown> | undefined
+      )?.watchPlaylistEndpoint as { playlistId?: string } | undefined;
+      if (watchPl?.playlistId) automixPlaylistId = watchPl.playlistId;
+      continue;
+    }
+
+    const wrapperPrimary = (
+      (item.playlistPanelVideoWrapperRenderer as Record<string, unknown> | undefined)
+        ?.primaryRenderer as Record<string, unknown> | undefined
+    )?.playlistPanelVideoRenderer as Record<string, unknown> | undefined;
+
+    const r =
+      (item.playlistPanelVideoRenderer as Record<string, unknown> | undefined) || wrapperPrimary;
+    if (!r) continue;
+    const id = typeof r.videoId === 'string' ? r.videoId : '';
+    if (!id || !YT_ID_REGEX.test(id) || seen.has(id)) continue;
+    const songTitle = runsToText(r.title);
+    if (!songTitle) continue;
+    const byline = runsToText(r.shortBylineText) || runsToText(r.longBylineText);
+    const parts = byline
+      .split(/[•·]/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    const artistPart = parts[0] || fallbackArtist || 'YouTube Music';
+    const albumPart =
+      parts.find((p, idx) => idx > 0 && !/^\d{4}$/.test(p) && !/views|plays/i.test(p)) ||
+      'YouTube Up Next';
+    const lenText = runsToText(r.lengthText);
+    const thumbList =
+      (r.thumbnail as { thumbnails?: Array<{ url?: string }> } | undefined)?.thumbnails || [];
+    const thumbUrl =
+      thumbList[thumbList.length - 1]?.url || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+
+    seen.add(id);
+    items.push({
+      videoId: id,
+      title: songTitle,
+      artist: artistPart,
+      album: albumPart,
+      durationSec: parseDurationToSeconds(lenText),
+      thumbnail: thumbUrl,
+      viewsLabel: '',
+      explicit: false,
+      isVideo: false,
+    });
+    if (items.length >= maxItems) break;
+  }
+
+  return { items, automixPlaylistId };
+}
+
+function extractDirectContinuation(continuations: unknown): string {
+  if (!Array.isArray(continuations)) return '';
+  for (const c of continuations) {
+    if (!c || typeof c !== 'object') continue;
+    const rec = c as Record<string, unknown>;
+    const radioData = rec.nextRadioContinuationData as { continuation?: string } | undefined;
+    if (radioData?.continuation) return radioData.continuation;
+    const nextData = rec.nextContinuationData as { continuation?: string } | undefined;
+    if (nextData?.continuation) return nextData.continuation;
+  }
+  return '';
+}
+
+function extractDirectUpNextChips(
+  musicQueueRenderer: Record<string, unknown> | undefined,
+  defaultPlaylistId: string
+): DirectUpNextChip[] {
+  const rawChips =
+    (
+      (musicQueueRenderer?.subHeaderChipCloud as Record<string, unknown> | undefined)
+        ?.chipCloudRenderer as { chips?: Array<Record<string, unknown>> } | undefined
+    )?.chips || [];
+
+  const extracted: DirectUpNextChip[] = [];
+  const seenLabels = new Set<string>();
+
+  for (const c of rawChips) {
+    const renderer = c.chipCloudChipRenderer as Record<string, unknown> | undefined;
+    if (!renderer) continue;
+    const label = runsToText(renderer.text).trim();
+    if (!label) continue;
+    const lower = label.toLowerCase();
+    if (seenLabels.has(lower)) continue;
+    seenLabels.add(lower);
+
+    const nav = renderer.navigationEndpoint as Record<string, unknown> | undefined;
+    const watchEndpoint =
+      (
+        (
+          (nav?.queueUpdateCommand as Record<string, unknown> | undefined)
+            ?.fetchContentsCommand as Record<string, unknown> | undefined
+        )?.watchEndpoint as { playlistId?: string; params?: string } | undefined
+      ) ||
+      (nav?.watchEndpoint as { playlistId?: string; params?: string } | undefined);
+
+    const mode: DirectUpNextChip['mode'] =
+      lower === 'all'
+        ? 'all'
+        : lower.includes('familiar')
+        ? 'familiar'
+        : lower.includes('discover')
+        ? 'discover'
+        : lower.includes('popular')
+        ? 'popular'
+        : 'native';
+
+    extracted.push({
+      id: `chip-${lower.replace(/[^a-z0-9]+/g, '-')}`,
+      label,
+      playlistId: watchEndpoint?.playlistId || defaultPlaylistId,
+      params: watchEndpoint?.params || undefined,
+      mode,
+    });
+  }
+
+  const baseline: DirectUpNextChip[] = [
+    { id: 'chip-all', label: 'All', playlistId: defaultPlaylistId, mode: 'all' },
+    { id: 'chip-familiar', label: 'Familiar', playlistId: defaultPlaylistId, mode: 'familiar' },
+    { id: 'chip-discover', label: 'Discover', playlistId: defaultPlaylistId, mode: 'discover' },
+    { id: 'chip-popular', label: 'Popular', playlistId: defaultPlaylistId, mode: 'popular' },
+  ];
+
+  if (extracted.length === 0) return baseline;
+
+  const merged = [...extracted];
+  for (const base of baseline) {
+    const exists = merged.some(
+      (x) => x.mode === base.mode || x.label.toLowerCase() === base.label.toLowerCase()
+    );
+    if (!exists) {
+      if (base.mode === 'all') merged.unshift(base);
+      else merged.push(base);
+    }
+  }
+  return merged.slice(0, 8);
+}
+
 export async function directFetchUpNext(
   transport: NativeHttpTransport,
   videoId: string,
   title = '',
-  artist = ''
+  artist = '',
+  opts: DirectUpNextOptions = {}
 ) {
   const suggestions: YtSongItem[] = [];
   const seen = new Set<string>();
   if (videoId) seen.add(videoId);
+  for (const rawId of (opts.excludeIds || []).slice(0, 120)) {
+    const clean = rawId.trim().replace(/^yt-/, '');
+    if (clean) seen.add(clean);
+  }
 
-  if (YT_ID_REGEX.test(videoId)) {
+  const continuation = (opts.continuation || '').trim();
+  const chipParams = (opts.params || '').trim();
+  const mode = (opts.mode || 'all').trim().toLowerCase();
+  let activePlaylistId =
+    (opts.playlistId || '').trim() || (YT_ID_REGEX.test(videoId) ? `RDAMVM${videoId}` : '');
+  let nextContinuation = '';
+  let chips: DirectUpNextChip[] = [];
+
+  if (continuation) {
     try {
       const data = await callInnertube(
         transport,
         'next',
-        { videoId, playlistId: `RDAMVM${videoId}`, isAudioOnly: true },
+        {
+          continuation,
+          isAudioOnly: true,
+          enablePersistentPlaylistPanel: true,
+        },
         'IN'
       );
+      const contPanel = (
+        data.continuationContents as Record<string, unknown> | undefined
+      )?.playlistPanelContinuation as Record<string, unknown> | undefined;
+      const panelContents = (contPanel?.contents as Array<Record<string, unknown>> | undefined) || [];
+      const extracted = extractDirectUpNextPanelItems(panelContents, seen, artist, 30);
+      suggestions.push(...extracted.items);
+      nextContinuation = extractDirectContinuation(contPanel?.continuations);
+      if (!nextContinuation && extracted.automixPlaylistId) {
+        activePlaylistId = extracted.automixPlaylistId;
+      }
+    } catch {
+      // Fall through to seed-based radio or search fallback
+    }
+  }
+
+  if (suggestions.length < 5 && YT_ID_REGEX.test(videoId)) {
+    try {
+      const body: Record<string, unknown> = {
+        videoId,
+        playlistId: activePlaylistId || `RDAMVM${videoId}`,
+        isAudioOnly: true,
+        enablePersistentPlaylistPanel: true,
+        tunerSettingValue:
+          mode === 'discover'
+            ? 'AUTOMIX_SETTING_LESS_FAMILIAR'
+            : mode === 'familiar'
+            ? 'AUTOMIX_SETTING_MORE_FAMILIAR'
+            : 'AUTOMIX_SETTING_NORMAL',
+      };
+      if (chipParams) {
+        body.params = chipParams;
+      }
+      const data = await callInnertube(transport, 'next', body, 'IN');
       const tabs =
         (
           (
@@ -2125,66 +2346,79 @@ export async function directFetchUpNext(
           )?.tabbedRenderer as { watchNextTabbedResultsRenderer?: { tabs?: Array<Record<string, unknown>> } } | undefined
         )?.watchNextTabbedResultsRenderer?.tabs || [];
 
+      const musicQueueRenderer = (
+        (tabs[0]?.tabRenderer as Record<string, unknown> | undefined)?.content as
+          | Record<string, unknown>
+          | undefined
+      )?.musicQueueRenderer as Record<string, unknown> | undefined;
+
+      const playlistPanel = (
+        musicQueueRenderer?.content as Record<string, unknown> | undefined
+      )?.playlistPanelRenderer as Record<string, unknown> | undefined;
+
       const panelContents =
-        (
-          (
-            (
-              (tabs[0]?.tabRenderer as Record<string, unknown> | undefined)?.content as
-                | Record<string, unknown>
-                | undefined
-            )?.musicQueueRenderer as Record<string, unknown> | undefined
-          )?.content as { playlistPanelRenderer?: { contents?: Array<Record<string, unknown>> } } | undefined
-        )?.playlistPanelRenderer?.contents || [];
+        (playlistPanel?.contents as Array<Record<string, unknown>> | undefined) || [];
 
-      for (const item of panelContents) {
-        const r = item.playlistPanelVideoRenderer as Record<string, unknown> | undefined;
-        if (!r) continue;
-        const id = typeof r.videoId === 'string' ? r.videoId : '';
-        if (!id || !YT_ID_REGEX.test(id) || seen.has(id)) continue;
-        const songTitle = runsToText(r.title);
-        if (!songTitle) continue;
-        const byline = runsToText(r.shortBylineText) || runsToText(r.longBylineText);
-        const artistPart = byline.split('•')[0]?.trim() || artist || 'YouTube Music';
-        const albumPart = byline.split('•')[1]?.trim() || 'YouTube Up Next';
-        const lenText = runsToText(r.lengthText);
-        const thumbList = (r.thumbnail as { thumbnails?: Array<{ url?: string }> } | undefined)?.thumbnails || [];
-        const thumbUrl =
-          thumbList[thumbList.length - 1]?.url || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
-
-        seen.add(id);
-        suggestions.push({
-          videoId: id,
-          title: songTitle,
-          artist: artistPart,
-          album: albumPart,
-          durationSec: parseDurationToSeconds(lenText),
-          thumbnail: thumbUrl,
-          viewsLabel: '',
-          explicit: false,
-          isVideo: false,
-        });
-        if (suggestions.length >= 25) break;
+      const extracted = extractDirectUpNextPanelItems(panelContents, seen, artist, 30);
+      suggestions.push(...extracted.items);
+      nextContinuation = extractDirectContinuation(playlistPanel?.continuations);
+      if (!nextContinuation && extracted.automixPlaylistId) {
+        activePlaylistId = extracted.automixPlaylistId;
       }
+      chips = extractDirectUpNextChips(musicQueueRenderer, activePlaylistId || `RDAMVM${videoId}`);
     } catch {
       // Fallback search below
     }
   }
 
-  if (suggestions.length < 5 && (title || artist)) {
-    const q = `${artist} ${title} similar songs`.trim();
-    const resSearch = await directSearchYouTubeMusic(transport, q, 'songs').catch(() => null);
+  const needsModeSearch =
+    suggestions.length < 8 ||
+    (!chipParams && (mode === 'discover' || mode === 'popular' || mode === 'familiar') && !continuation);
+
+  if (needsModeSearch && (title || artist)) {
+    const primaryArtist = artist.split(/[,&•·]|feat\.|ft\./i)[0]?.trim() || artist;
+    const modeQuery =
+      mode === 'discover'
+        ? `${title} indie hidden gem similar vibe songs`.trim()
+        : mode === 'popular'
+        ? `${primaryArtist || title} top hit popular songs`.trim()
+        : mode === 'familiar'
+        ? `${primaryArtist} best songs`.trim()
+        : `${primaryArtist} ${title} similar songs`.trim();
+
+    const resSearch = await directSearchYouTubeMusic(transport, modeQuery, 'songs').catch(() => null);
+    const modeItems: YtSongItem[] = [];
     for (const s of resSearch?.songs || []) {
       if (!seen.has(s.videoId)) {
+        if (
+          mode === 'discover' &&
+          primaryArtist &&
+          s.artist.toLowerCase().includes(primaryArtist.toLowerCase())
+        ) {
+          continue;
+        }
         seen.add(s.videoId);
-        suggestions.push(s);
-        if (suggestions.length >= 20) break;
+        modeItems.push(s);
+        if (modeItems.length >= 16) break;
       }
     }
+    if (!chipParams && (mode === 'discover' || mode === 'popular' || mode === 'familiar')) {
+      suggestions.unshift(...modeItems.slice(0, 12));
+    } else {
+      suggestions.push(...modeItems);
+    }
+  }
+
+  if (chips.length === 0 && !continuation) {
+    chips = extractDirectUpNextChips(undefined, activePlaylistId || `RDAMVM${videoId}`);
   }
 
   return {
     source: 'youtube-music',
-    suggestions: suggestions.slice(0, 25),
+    suggestions: suggestions.slice(0, 28),
+    continuation: nextContinuation || null,
+    playlistId: activePlaylistId || null,
+    chips,
   };
 }
 

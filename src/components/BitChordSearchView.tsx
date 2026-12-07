@@ -538,9 +538,9 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
           thumbnail: topResult.thumbnail,
           isVideo: topResult.type === 'video',
         });
-      onPlayTrack(matched, songs.length > 0 ? songs : [matched], topResult.type === 'video');
+      onPlayTrack(matched, [matched], topResult.type === 'video');
     } else if (songs[0]) {
-      onPlayTrack(songs[0], songs, false);
+      onPlayTrack(songs[0], [songs[0]], false);
     }
   };
 
@@ -1308,7 +1308,7 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
                     <div className="flex items-center gap-2.5">
                       <button
                         type="button"
-                        onClick={() => onPlayTrack(songs[0], songs, false)}
+                        onClick={() => onPlayTrack(songs[0], [songs[0]], false)}
                         className="min-h-[42px] px-5 rounded-xl bg-[#fa243c] hover:bg-[#e61e35] text-white font-semibold text-sm flex items-center gap-2"
                       >
                         <Play className="w-4 h-4 fill-current" />
@@ -1364,7 +1364,7 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
                       No official songs found for “{trimmedQuery}”.
                     </div>
                   ) : (
-                    spotlightSongs.map((t) => renderSongRow(t, songs.length > 0 ? songs : spotlightSongs))
+                    spotlightSongs.map((t) => renderSongRow(t, [t]))
                   )}
                 </div>
               </div>
@@ -1474,7 +1474,7 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
                     No official songs matched “{trimmedQuery}”.
                   </div>
                 ) : (
-                  songs.map((t, idx) => renderSongRow(t, songs, idx))
+                  songs.map((t, idx) => renderSongRow(t, [t], idx))
                 )}
               </div>
             </section>
@@ -1577,7 +1577,7 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
                         >
                           <button
                             type="button"
-                            onClick={() => onPlayTrack(video, videos, true)}
+                            onClick={() => onPlayTrack(video, [video], true)}
                             className={`relative w-full overflow-hidden bg-black block ${
                               squareVideoThumbnails ? 'aspect-square' : 'aspect-video'
                             }`}
@@ -1621,7 +1621,7 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
             <section className="space-y-3">
               <h3 className="text-lg font-display font-bold tracking-tight">More Songs</h3>
               <div className="rounded-3xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06]">
-                {songs.slice(4, 14).map((t) => renderSongRow(t, songs))}
+                {songs.slice(4, 14).map((t) => renderSongRow(t, [t]))}
               </div>
             </section>
           )}

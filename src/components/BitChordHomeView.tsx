@@ -974,7 +974,7 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
                 <button
                   key={`top-pick-${track.id}`}
                   type="button"
-                  onClick={() => (active ? onTogglePlay() : onPlayTrack(track, quickPicks))}
+                  onClick={() => (active ? onTogglePlay() : onPlayTrack(track, [track]))}
                   className="group relative w-44 sm:w-52 aspect-[3/4] rounded-3xl overflow-hidden shrink-0 bg-[#1c1c1e] border border-zinc-200/60 dark:border-white/10 text-left shadow-md"
                 >
                   <img
@@ -1064,7 +1064,7 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
                   type="button"
                   onClick={() => {
                     if (active) onTogglePlay();
-                    else onPlayTrack(track, listenAgainTracks);
+                    else onPlayTrack(track, [track]);
                   }}
                   className="group text-left space-y-2"
                 >
@@ -1168,7 +1168,7 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
                       type="button"
                       onClick={() => {
                         if (active) onTogglePlay();
-                        else onPlayTrack(track, quickPicks);
+                        else onPlayTrack(track, [track]);
                       }}
                       className="flex items-center gap-3 flex-1 min-w-0 text-left"
                     >

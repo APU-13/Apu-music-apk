@@ -188,6 +188,14 @@ export interface Track {
   downloadedQuality?: AudioQualityTier;
 }
 
+export interface UpNextChip {
+  id: string;
+  label: string;
+  params?: string;
+  playlistId?: string;
+  mode?: 'all' | 'familiar' | 'discover' | 'popular' | 'native';
+}
+
 export interface ScrobbleEntry {
   id: string;
   trackId: string;

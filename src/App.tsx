@@ -135,6 +135,7 @@ import type {
   ThemeMode,
   Track,
   TrackTagOverride,
+  UpNextChip,
   UserPlaylist,
   UserSyncSettings,
 } from './types/music';
@@ -636,10 +637,30 @@ function ApuMusicWorkspace() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [mobileSidebarOpen]);
 
-  // YouTube Music Up Next live suggestions & Google account personalization profile
+  // YouTube Music Unlimited Up Next Radio engine & Google account personalization profile
   const [ytSuggestions, setYtSuggestions] = useState<Track[]>([]);
   const [ytSuggestionsLoading, setYtSuggestionsLoading] = useState(false);
-  const ytSuggestionsCacheRef = useRef<Map<string, Track[]>>(new Map());
+  const [upNextChips, setUpNextChips] = useState<UpNextChip[]>([
+    { id: 'chip-all', label: 'All', mode: 'all' },
+    { id: 'chip-familiar', label: 'Familiar', mode: 'familiar' },
+    { id: 'chip-discover', label: 'Discover', mode: 'discover' },
+    { id: 'chip-popular', label: 'Popular', mode: 'popular' },
+  ]);
+  const [activeUpNextChipId, setActiveUpNextChipId] = useState<string>('chip-all');
+  const [upNextLoadingMore, setUpNextLoadingMore] = useState(false);
+  const [upNextChipSwitching, setUpNextChipSwitching] = useState(false);
+  const [autoplayStartIndex, setAutoplayStartIndex] = useState<number | null>(1);
+  const [queueSourceLabel, setQueueSourceLabel] = useState<string>('YouTube Music Radio');
+  const [upNextSeedTitle, setUpNextSeedTitle] = useState<string>('');
+  const upNextContinuationRef = useRef<string | null>(null);
+  const upNextPlaylistIdRef = useRef<string | null>(null);
+  const upNextSeenIdsRef = useRef<Set<string>>(new Set());
+  const upNextRequestGenRef = useRef<number>(0);
+  const upNextFetchingMoreRef = useRef<boolean>(false);
+  const upNextSeedTrackRef = useRef<Track | null>(null);
+  const upNextAbortRef = useRef<AbortController | null>(null);
+  const queueIdsRef = useRef<string[]>([]);
+  const autoplayStartIndexRef = useRef<number | null>(1);
   const [personalization, setPersonalization] = useState<UserPersonalizationProfile | null>(null);
   const [isSyncingGoogle, setIsSyncingGoogle] = useState(false);
   const lastAutoSyncedUidRef = useRef<string | null>(null);
@@ -738,6 +759,8 @@ function ApuMusicWorkspace() {
   }, [ambientMixState]);
 
   const [queueIds, setQueueIds] = useState<string[]>(() => INITIAL_TRACKS.map((t) => t.id));
+  queueIdsRef.current = queueIds;
+  autoplayStartIndexRef.current = autoplayStartIndex;
   const [currentTrackId, setCurrentTrackId] = useState<string>(INITIAL_TRACKS[0].id);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -1606,11 +1629,11 @@ function ApuMusicWorkspace() {
     const currentIdx = playableIds.indexOf(currentTrackId);
     const atEndOfQueue = currentIdx >= playableIds.length - 1;
 
-    // Auto-continue using live YouTube Music Up Next suggestions at end of queue when online
+    // Auto-continue using live YouTube Music Up Next suggestions if user skipped rapidly to end of queue
     if (
       !shuffle &&
       atEndOfQueue &&
-      repeatMode === 'off' &&
+      repeatMode !== 'one' &&
       bitChordPrefs.autoplay &&
       !effectiveOfflineMode &&
       isOnline &&
@@ -1622,7 +1645,7 @@ function ApuMusicWorkspace() {
       if (nextSuggestion) {
         setYoutubeTracks((prev) => {
           if (prev.some((x) => x.id === nextSuggestion.id)) return prev;
-          return [nextSuggestion, ...prev].slice(0, 300);
+          return [nextSuggestion, ...prev];
         });
         setQueueIds((prev) => (prev.includes(nextSuggestion.id) ? prev : [...prev, nextSuggestion.id]));
         void playTrackById(nextSuggestion.id, 0, true, nextSuggestion);
@@ -3328,39 +3351,496 @@ function ApuMusicWorkspace() {
     setYoutubeTracks((prev) => {
       const byId = new Map(prev.map((t) => [t.id, t]));
       ytOnly.forEach((t) => byId.set(t.id, t));
-      return Array.from(byId.values());
+      const all = Array.from(byId.values());
+      if (all.length <= 750) return all;
+      const activeSet = new Set(queueIdsRef.current);
+      const pinned = all.filter((t) => activeSet.has(t.id));
+      const pinnedSet = new Set(pinned.map((t) => t.id));
+      const rest = all.filter((t) => !pinnedSet.has(t.id));
+      return [...pinned, ...rest.slice(-(Math.max(100, 750 - pinned.length)))];
     });
   }, []);
+
+  const rememberSeenTrackIds = useCallback((tracksOrIds: Array<Track | string>) => {
+    const set = upNextSeenIdsRef.current;
+    for (const item of tracksOrIds) {
+      const raw =
+        typeof item === 'string'
+          ? item.replace(/^yt-/, '')
+          : (item.youtubeVideoId || item.id.replace(/^yt-/, ''));
+      if (raw) set.add(raw);
+    }
+    if (set.size > 240) {
+      const excess = set.size - 200;
+      let i = 0;
+      for (const k of set) {
+        set.delete(k);
+        i++;
+        if (i >= excess) break;
+      }
+    }
+  }, []);
+
+  // Core Unlimited YouTube Music Up Next Radio fetcher (handles initial seed, vibe chips, continuations, and tail-seed chaining)
+  const fetchAndApplyUpNextBatch = useCallback(
+    async (opts: {
+      seedTrack: Track;
+      chip?: UpNextChip | null;
+      continuation?: string | null;
+      playlistId?: string | null;
+      mode: 'replace' | 'append';
+      cutIndex?: number;
+      resetChips?: boolean;
+      gen: number;
+      isChainRetry?: boolean;
+    }) => {
+      const {
+        seedTrack,
+        chip,
+        continuation,
+        playlistId,
+        mode,
+        cutIndex,
+        resetChips = false,
+        gen,
+        isChainRetry = false,
+      } = opts;
+
+      if (!isOnline || effectiveOfflineMode) return;
+
+      const controller = new AbortController();
+      if (mode === 'replace') {
+        upNextAbortRef.current?.abort();
+        upNextAbortRef.current = controller;
+        setYtSuggestionsLoading(true);
+      } else {
+        upNextFetchingMoreRef.current = true;
+        setUpNextLoadingMore(true);
+      }
+
+      try {
+        const params = new URLSearchParams();
+        if (seedTrack.youtubeVideoId) params.set('videoId', seedTrack.youtubeVideoId);
+        params.set('title', seedTrack.title);
+        params.set('artist', seedTrack.artist);
+
+        if (continuation) {
+          params.set('continuation', continuation);
+        } else {
+          const activeMode = chip?.mode || 'all';
+          params.set('mode', activeMode);
+          if (chip?.params) params.set('params', chip.params);
+          if (chip?.playlistId) params.set('playlistId', chip.playlistId);
+          else if (playlistId) params.set('playlistId', playlistId);
+        }
+
+        const preservedIds =
+          mode === 'replace' && typeof cutIndex === 'number'
+            ? queueIdsRef.current.slice(0, cutIndex)
+            : queueIdsRef.current;
+
+        const excludeSet = new Set<string>();
+        for (const qId of preservedIds) {
+          excludeSet.add(qId.replace(/^yt-/, ''));
+        }
+        if (mode === 'append') {
+          for (const seenId of upNextSeenIdsRef.current) {
+            excludeSet.add(seenId);
+          }
+        }
+        if (seedTrack.youtubeVideoId) excludeSet.add(seedTrack.youtubeVideoId);
+
+        const excludeArr = Array.from(excludeSet).slice(-75);
+        if (excludeArr.length > 0) {
+          params.set('excludeIds', excludeArr.join(','));
+        }
+
+        const resp = await fetch(apiUrl(`/api/youtube/up-next?${params.toString()}`), {
+          signal: controller.signal,
+        });
+        const data = await resp.json().catch(() => null);
+        if (!resp.ok || !data || !Array.isArray(data.suggestions)) return;
+        if (upNextRequestGenRef.current !== gen) return;
+
+        const rawTracks = (data.suggestions as YouTubeResultItem[]).map(ytItemToTrack);
+        const preservedSet = new Set(preservedIds);
+        let freshTracks = rawTracks.filter((t) => {
+          if (t.id === seedTrack.id) return false;
+          if (preservedSet.has(t.id)) return false;
+          if (mode === 'append' && t.youtubeVideoId && upNextSeenIdsRef.current.has(t.youtubeVideoId)) {
+            return false;
+          }
+          return true;
+        });
+
+        // Personalize ranking gently toward user's favorite artists on All/Familiar
+        const topArtistsLower = (personalization?.topArtists || []).map((a) => a.toLowerCase());
+        const chipMode = chip?.mode || 'all';
+        if (
+          topArtistsLower.length > 0 &&
+          freshTracks.length > 3 &&
+          (chipMode === 'all' || chipMode === 'familiar')
+        ) {
+          freshTracks = [...freshTracks].sort((a, b) => {
+            const aMatch = topArtistsLower.some((art) => a.artist.toLowerCase().includes(art)) ? 1 : 0;
+            const bMatch = topArtistsLower.some((art) => b.artist.toLowerCase().includes(art)) ? 1 : 0;
+            return bMatch - aMatch;
+          });
+        }
+
+        // If continuation ran dry, seamlessly chain a fresh RDAMVM radio from the tail track!
+        if (mode === 'append' && continuation && freshTracks.length < 4 && !isChainRetry) {
+          upNextContinuationRef.current = null;
+          upNextPlaylistIdRef.current = null;
+          const tailId = queueIdsRef.current[queueIdsRef.current.length - 1];
+          const tailTrack = (tailId ? trackMap.get(tailId) : null) || seedTrack;
+          await fetchAndApplyUpNextBatch({
+            seedTrack: tailTrack,
+            chip,
+            continuation: null,
+            playlistId: null,
+            mode: 'append',
+            resetChips: false,
+            gen,
+            isChainRetry: true,
+          });
+          return;
+        }
+
+        upNextContinuationRef.current =
+          typeof data.continuation === 'string' && data.continuation.trim()
+            ? data.continuation.trim()
+            : null;
+        if (typeof data.playlistId === 'string' && data.playlistId.trim()) {
+          upNextPlaylistIdRef.current = data.playlistId.trim();
+        }
+
+        if (resetChips && Array.isArray(data.chips) && data.chips.length > 0) {
+          setUpNextChips(data.chips as UpNextChip[]);
+        }
+
+        if (freshTracks.length > 0) {
+          mergeYouTubeTracks(freshTracks);
+          rememberSeenTrackIds(freshTracks);
+          setYtSuggestions((prev) => {
+            if (mode === 'replace') return freshTracks;
+            const seen = new Set(prev.map((x) => x.id));
+            return [...prev, ...freshTracks.filter((x) => !seen.has(x.id))].slice(-80);
+          });
+
+          setQueueIds((prev) => {
+            if (mode === 'replace') {
+              const effCut = Math.min(
+                prev.length,
+                Math.max(1, typeof cutIndex === 'number' ? cutIndex : prev.length)
+              );
+              const head = prev.slice(0, effCut);
+              const headSet = new Set(head);
+              const additions = freshTracks.map((t) => t.id).filter((id) => !headSet.has(id));
+              setAutoplayStartIndex(head.length);
+              return [...head, ...additions];
+            }
+            const existing = new Set(prev);
+            const additions = freshTracks.map((t) => t.id).filter((id) => !existing.has(id));
+            if (additions.length === 0) return prev;
+            if (autoplayStartIndexRef.current === null) {
+              setAutoplayStartIndex(prev.length);
+            }
+            return [...prev, ...additions];
+          });
+        }
+      } catch {
+        // ignore abort / transient network issue
+      } finally {
+        if (mode === 'replace') {
+          if (upNextRequestGenRef.current === gen) {
+            setYtSuggestionsLoading(false);
+            setUpNextChipSwitching(false);
+          }
+        } else {
+          upNextFetchingMoreRef.current = false;
+          setUpNextLoadingMore(false);
+        }
+      }
+    },
+    [
+      isOnline,
+      effectiveOfflineMode,
+      personalization?.topArtists,
+      mergeYouTubeTracks,
+      rememberSeenTrackIds,
+      trackMap,
+    ]
+  );
+
+  const triggerAutoplayFromSeed = useCallback(
+    (seedTrack: Track, cutIndex: number, sourceLabel: string) => {
+      const gen = ++upNextRequestGenRef.current;
+      upNextSeedTrackRef.current = seedTrack;
+      upNextContinuationRef.current = null;
+      upNextPlaylistIdRef.current = null;
+      setUpNextSeedTitle(seedTrack.title);
+      setQueueSourceLabel(sourceLabel);
+      setActiveUpNextChipId('chip-all');
+      setAutoplayStartIndex(bitChordPrefs.autoplay ? cutIndex : null);
+      rememberSeenTrackIds([seedTrack]);
+
+      if (!bitChordPrefs.autoplay || !isOnline || effectiveOfflineMode) {
+        return;
+      }
+
+      void fetchAndApplyUpNextBatch({
+        seedTrack,
+        chip: { id: 'chip-all', label: 'All', mode: 'all' },
+        mode: 'replace',
+        cutIndex,
+        resetChips: true,
+        gen,
+      });
+    },
+    [bitChordPrefs.autoplay, isOnline, effectiveOfflineMode, rememberSeenTrackIds, fetchAndApplyUpNextBatch]
+  );
+
+  const handleLoadMoreUpNext = useCallback(() => {
+    if (upNextFetchingMoreRef.current || !bitChordPrefs.autoplay || !isOnline || effectiveOfflineMode) {
+      return;
+    }
+    const q = queueIdsRef.current;
+    const tailId = q[q.length - 1];
+    const tailTrack = (tailId ? trackMap.get(tailId) : null) || upNextSeedTrackRef.current || currentTrack;
+    if (!tailTrack) return;
+    const activeChip = upNextChips.find((c) => c.id === activeUpNextChipId) || null;
+    void fetchAndApplyUpNextBatch({
+      seedTrack: tailTrack,
+      chip: activeChip,
+      continuation: upNextContinuationRef.current,
+      playlistId: upNextPlaylistIdRef.current,
+      mode: 'append',
+      resetChips: false,
+      gen: upNextRequestGenRef.current,
+    });
+  }, [
+    bitChordPrefs.autoplay,
+    isOnline,
+    effectiveOfflineMode,
+    trackMap,
+    currentTrack,
+    upNextChips,
+    activeUpNextChipId,
+    fetchAndApplyUpNextBatch,
+  ]);
+
+  const handleSelectUpNextChip = useCallback(
+    (chip: UpNextChip) => {
+      setActiveUpNextChipId(chip.id);
+      if (!bitChordPrefs.autoplay) {
+        setBitChordPrefs((prev) => ({ ...prev, autoplay: true }));
+      }
+      if (!isOnline || effectiveOfflineMode) {
+        showToast('Connect online to filter YouTube Music recommendations.');
+        return;
+      }
+
+      const q = queueIdsRef.current;
+      const currIdx = q.indexOf(currentTrackId);
+      const minCut = currIdx >= 0 ? currIdx + 1 : 1;
+      const cutIndex = Math.min(
+        q.length,
+        Math.max(minCut, autoplayStartIndexRef.current ?? minCut)
+      );
+      const seedId = q[Math.max(0, cutIndex - 1)];
+      const seedTrack = (seedId ? trackMap.get(seedId) : null) || upNextSeedTrackRef.current || currentTrack;
+      if (!seedTrack) return;
+
+      const gen = ++upNextRequestGenRef.current;
+      upNextContinuationRef.current = null;
+      upNextPlaylistIdRef.current = chip.playlistId || null;
+      setUpNextChipSwitching(true);
+
+      void fetchAndApplyUpNextBatch({
+        seedTrack,
+        chip,
+        mode: 'replace',
+        cutIndex,
+        resetChips: false,
+        gen,
+      });
+    },
+    [
+      bitChordPrefs.autoplay,
+      isOnline,
+      effectiveOfflineMode,
+      showToast,
+      currentTrackId,
+      trackMap,
+      currentTrack,
+      fetchAndApplyUpNextBatch,
+    ]
+  );
+
+  const handleToggleAutoplay = useCallback(() => {
+    const nextEnabled = !bitChordPrefs.autoplay;
+    setBitChordPrefs((prev) => ({ ...prev, autoplay: nextEnabled }));
+
+    if (!nextEnabled) {
+      upNextAbortRef.current?.abort();
+      upNextRequestGenRef.current += 1;
+      setYtSuggestionsLoading(false);
+      setUpNextLoadingMore(false);
+      setUpNextChipSwitching(false);
+      setQueueIds((prev) => {
+        const currIdx = prev.indexOf(currentTrackId);
+        const cut = Math.max(currIdx >= 0 ? currIdx + 1 : 1, autoplayStartIndexRef.current ?? prev.length);
+        return prev.slice(0, cut);
+      });
+      setAutoplayStartIndex(null);
+      showToast('Autoplay paused. Up Next will stop after your queued tracks.');
+      return;
+    }
+
+    const q = queueIdsRef.current;
+    const tailTrack = (q.length > 0 ? trackMap.get(q[q.length - 1]) : null) || currentTrack;
+    if (tailTrack) {
+      const gen = ++upNextRequestGenRef.current;
+      upNextSeedTrackRef.current = tailTrack;
+      upNextContinuationRef.current = null;
+      upNextPlaylistIdRef.current = null;
+      setUpNextSeedTitle(tailTrack.title);
+      setAutoplayStartIndex(q.length);
+      if (isOnline && !effectiveOfflineMode) {
+        const activeChip = upNextChips.find((c) => c.id === activeUpNextChipId) || {
+          id: 'chip-all',
+          label: 'All',
+          mode: 'all' as const,
+        };
+        void fetchAndApplyUpNextBatch({
+          seedTrack: tailTrack,
+          chip: activeChip,
+          mode: 'replace',
+          cutIndex: q.length,
+          resetChips: true,
+          gen,
+        });
+      }
+    }
+    showToast('Autoplay on — unlimited YouTube Music recommendations resumed.');
+  }, [
+    bitChordPrefs.autoplay,
+    currentTrackId,
+    trackMap,
+    currentTrack,
+    isOnline,
+    effectiveOfflineMode,
+    upNextChips,
+    activeUpNextChipId,
+    fetchAndApplyUpNextBatch,
+    showToast,
+  ]);
+
+  const startPlaylistQueueAndPlay = useCallback(
+    (ids: string[], startTrackId: string, label: string, directTrack?: Track) => {
+      if (ids.length === 0) return;
+      const uniqueIds = Array.from(new Set(ids));
+      setQueueIds(uniqueIds);
+      queueIdsRef.current = uniqueIds;
+      rememberSeenTrackIds(uniqueIds);
+      void playTrackById(startTrackId, 0, true, directTrack);
+
+      const tailId = uniqueIds[uniqueIds.length - 1];
+      const seedTrack =
+        (tailId === directTrack?.id ? directTrack : trackMap.get(tailId)) ||
+        directTrack ||
+        trackMap.get(startTrackId);
+      if (seedTrack) {
+        triggerAutoplayFromSeed(
+          seedTrack,
+          uniqueIds.length,
+          uniqueIds.length <= 1 ? 'YouTube Music Radio' : label
+        );
+      }
+    },
+    [playTrackById, rememberSeenTrackIds, trackMap, triggerAutoplayFromSeed]
+  );
 
   const handlePlayFromSearch = useCallback(
     (track: Track, queueList: Track[], openVideoCanvas = false) => {
       const baseBatch = queueList.length > 0 ? queueList : [track];
-      // If a single song was tapped, append recent playable library tracks so background playback & AutoMix always keep rolling!
-      const batch =
-        baseBatch.length <= 1
-          ? [track, ...youtubeTracks.filter((t) => t.id !== track.id).slice(0, 29)]
-          : baseBatch;
-      mergeYouTubeTracks(batch.some((t) => t.id === track.id) ? batch : [track, ...batch]);
-      const ids = Array.from(new Set([track.id, ...batch.map((t) => t.id)]));
-      setQueueIds(ids);
+      const isSingleSong = baseBatch.length <= 1;
+
+      if (isSingleSong) {
+        mergeYouTubeTracks([track]);
+        if (!isOnline || effectiveOfflineMode) {
+          const offlineFallback = [
+            track,
+            ...youtubeTracks.filter((t) => t.id !== track.id && downloadedIds.has(t.id)).slice(0, 29),
+          ];
+          const ids = Array.from(new Set(offlineFallback.map((t) => t.id)));
+          setQueueIds(ids);
+          queueIdsRef.current = ids;
+          setAutoplayStartIndex(null);
+          setQueueSourceLabel('Offline Queue');
+        } else {
+          setQueueIds([track.id]);
+          queueIdsRef.current = [track.id];
+          triggerAutoplayFromSeed(track, 1, 'YouTube Music Radio');
+        }
+      } else {
+        const mergedBatch = baseBatch.some((t) => t.id === track.id) ? baseBatch : [track, ...baseBatch];
+        mergeYouTubeTracks(mergedBatch);
+        const startIdx = mergedBatch.findIndex((t) => t.id === track.id);
+        const ordered =
+          startIdx > 0
+            ? [...mergedBatch.slice(startIdx), ...mergedBatch.slice(0, startIdx)]
+            : mergedBatch;
+        const ids = Array.from(new Set(ordered.map((t) => t.id)));
+        setQueueIds(ids);
+        queueIdsRef.current = ids;
+        rememberSeenTrackIds(ordered);
+        const seedTrack = ordered[ordered.length - 1] || track;
+        triggerAutoplayFromSeed(
+          seedTrack,
+          ids.length,
+          track.album && track.album !== 'YouTube Music' ? track.album : 'Playlist'
+        );
+      }
+
       if (openVideoCanvas && track.source === 'youtube') {
         setShowVideoCanvas(true);
         openNowPlaying('player');
       }
       void playTrackById(track.id, 0, true, track);
     },
-    [mergeYouTubeTracks, openNowPlaying, playTrackById, youtubeTracks]
+    [
+      mergeYouTubeTracks,
+      isOnline,
+      effectiveOfflineMode,
+      youtubeTracks,
+      downloadedIds,
+      triggerAutoplayFromSeed,
+      rememberSeenTrackIds,
+      openNowPlaying,
+      playTrackById,
+    ]
   );
 
   const handlePlayNext = useCallback(
     (track: Track) => {
       mergeYouTubeTracks([track]);
       setQueueIds((prev) => {
+        const existingIdx = prev.indexOf(track.id);
         const filtered = prev.filter((id) => id !== track.id);
         const currIdx = filtered.indexOf(currentTrackId);
-        if (currIdx === -1) return [track.id, ...filtered];
+        const insertIdx = currIdx === -1 ? 0 : currIdx + 1;
         const next = [...filtered];
-        next.splice(currIdx + 1, 0, track.id);
+        next.splice(insertIdx, 0, track.id);
+
+        setAutoplayStartIndex((prevBoundary) => {
+          if (prevBoundary === null) return null;
+          let adjusted = prevBoundary;
+          if (existingIdx !== -1 && existingIdx < adjusted) adjusted -= 1;
+          if (insertIdx <= adjusted) adjusted += 1;
+          return Math.max(1, Math.min(next.length, adjusted));
+        });
         return next;
       });
       showToast(`"${track.title}" will play next.`);
@@ -3371,7 +3851,17 @@ function ApuMusicWorkspace() {
   const handleAddToQueue = useCallback(
     (track: Track) => {
       mergeYouTubeTracks([track]);
-      setQueueIds((prev) => (prev.includes(track.id) ? prev : [...prev, track.id]));
+      setQueueIds((prev) => {
+        if (prev.includes(track.id)) return prev;
+        const boundary = autoplayStartIndexRef.current;
+        if (boundary !== null && boundary <= prev.length) {
+          const next = [...prev];
+          next.splice(boundary, 0, track.id);
+          setAutoplayStartIndex(boundary + 1);
+          return next;
+        }
+        return [...prev, track.id];
+      });
       showToast(`Added "${track.title}" to Up Next queue.`);
     },
     [mergeYouTubeTracks, showToast]
@@ -3398,7 +3888,15 @@ function ApuMusicWorkspace() {
   const handleRemoveFromQueue = useCallback(
     (trackId: string) => {
       if (trackId === currentTrackId) return;
-      setQueueIds((prev) => prev.filter((id) => id !== trackId));
+      setQueueIds((prev) => {
+        const idx = prev.indexOf(trackId);
+        if (idx === -1) return prev;
+        setAutoplayStartIndex((prevBoundary) => {
+          if (prevBoundary === null) return null;
+          return idx < prevBoundary ? Math.max(1, prevBoundary - 1) : prevBoundary;
+        });
+        return prev.filter((id) => id !== trackId);
+      });
     },
     [currentTrackId]
   );
@@ -3657,72 +4155,57 @@ function ApuMusicWorkspace() {
     }
   }, [user, isOnline, effectiveOfflineMode, syncGooglePersonalData]);
 
-  // Fetch real YouTube Music Up Next suggestions whenever the active track changes
+  // Track played IDs for session-wide deduplication & proactively keep the unlimited Up Next queue topped up
   useEffect(() => {
-    if (!isOnline || effectiveOfflineMode || !currentTrack) {
-      setYtSuggestions([]);
+    if (!currentTrack) return;
+    rememberSeenTrackIds([currentTrack]);
+  }, [currentTrack, rememberSeenTrackIds]);
+
+  useEffect(() => {
+    if (!isOnline || effectiveOfflineMode || !bitChordPrefs.autoplay || !currentTrack) {
       return;
     }
-    const cacheKey = `${currentTrack.id}|${user?.uid || 'guest'}`;
-    const cached = ytSuggestionsCacheRef.current.get(cacheKey);
-    if (cached && cached.length > 0) {
-      setYtSuggestions(cached);
-      setYtSuggestionsLoading(false);
+    const currIdx = queueIds.indexOf(currentTrackId);
+    const remainingAhead = currIdx >= 0 ? queueIds.length - 1 - currIdx : 0;
+
+    // Initial auto-fill if playing a single track or queue was never seeded yet
+    if (
+      remainingAhead === 0 &&
+      !ytSuggestionsLoading &&
+      !upNextFetchingMoreRef.current &&
+      upNextSeedTrackRef.current?.id !== currentTrack.id
+    ) {
+      const cut = currIdx >= 0 ? currIdx + 1 : queueIds.length;
+      triggerAutoplayFromSeed(currentTrack, cut, 'YouTube Music Radio');
       return;
     }
 
-    const controller = new AbortController();
-    setYtSuggestionsLoading(true);
-    const params = new URLSearchParams();
-    if (currentTrack.youtubeVideoId) params.set('videoId', currentTrack.youtubeVideoId);
-    params.set('title', currentTrack.title);
-    params.set('artist', currentTrack.artist);
-
-    void fetch(apiUrl(`/api/youtube/up-next?${params.toString()}`), {
-      signal: controller.signal,
-    })
-      .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
-      .then(({ ok, d }) => {
-        if (!ok || !Array.isArray(d.suggestions)) return;
-        let tracks = (d.suggestions as YouTubeResultItem[])
-          .map(ytItemToTrack)
-          .filter((t) => t.id !== currentTrack.id);
-
-        // Personalize ranking slightly toward user's synced favorite artists when signed in
-        const topArtistsLower = (personalization?.topArtists || []).map((a) => a.toLowerCase());
-        if (topArtistsLower.length > 0 && tracks.length > 3) {
-          tracks = [...tracks].sort((a, b) => {
-            const aMatch = topArtistsLower.some((art) => a.artist.toLowerCase().includes(art)) ? 1 : 0;
-            const bMatch = topArtistsLower.some((art) => b.artist.toLowerCase().includes(art)) ? 1 : 0;
-            return bMatch - aMatch;
-          });
-        }
-
-        if (ytSuggestionsCacheRef.current.size > 40) {
-          const firstKey = ytSuggestionsCacheRef.current.keys().next().value;
-          if (firstKey) ytSuggestionsCacheRef.current.delete(firstKey);
-        }
-        ytSuggestionsCacheRef.current.set(cacheKey, tracks);
-        setYtSuggestions(tracks);
-      })
-      .catch(() => {
-        // ignore abort / transient network issue
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setYtSuggestionsLoading(false);
-      });
-
-    return () => controller.abort();
-  }, [currentTrack, isOnline, effectiveOfflineMode, user?.uid, personalization?.topArtists]);
+    // Proactive lookahead refill whenever fewer than 8 songs remain ahead of the active track
+    if (
+      remainingAhead < 8 &&
+      !ytSuggestionsLoading &&
+      !upNextFetchingMoreRef.current &&
+      autoplayStartIndex !== null
+    ) {
+      handleLoadMoreUpNext();
+    }
+  }, [
+    currentTrack,
+    currentTrackId,
+    queueIds,
+    isOnline,
+    effectiveOfflineMode,
+    bitChordPrefs.autoplay,
+    ytSuggestionsLoading,
+    autoplayStartIndex,
+    triggerAutoplayFromSeed,
+    handleLoadMoreUpNext,
+  ]);
 
   const handleQueueAllSuggestions = useCallback(
     (tracks: Track[]) => {
       if (tracks.length === 0) return;
-      setYoutubeTracks((prev) => {
-        const seen = new Set(prev.map((x) => x.id));
-        const additions = tracks.filter((t) => !seen.has(t.id));
-        return additions.length > 0 ? [...additions, ...prev].slice(0, 300) : prev;
-      });
+      mergeYouTubeTracks(tracks);
       setQueueIds((prev) => {
         const seen = new Set(prev);
         const toAdd = tracks.map((t) => t.id).filter((id) => !seen.has(id));
@@ -3730,7 +4213,7 @@ function ApuMusicWorkspace() {
       });
       showToast(`Added ${tracks.length} YouTube Music suggestions to Up Next.`);
     },
-    [showToast]
+    [mergeYouTubeTracks, showToast]
   );
 
   const handleSignIn = async () => {
@@ -4283,6 +4766,11 @@ function ApuMusicWorkspace() {
 
       const radioIds = collected.map((t) => t.id);
       setQueueIds(radioIds);
+      queueIdsRef.current = radioIds;
+      upNextSeedTrackRef.current = seedTrack;
+      setUpNextSeedTitle(seedTrack.title);
+      setQueueSourceLabel('Song Radio');
+      setAutoplayStartIndex(1);
       if (radioIds.length > 1) {
         showToast(`Song Radio queued ${radioIds.length} tracks around “${seedTrack.title}”.`);
         void playTrackById(radioIds[0], 0, true);
@@ -5447,8 +5935,7 @@ function ApuMusicWorkspace() {
                                     nativeHaptic('medium');
                                     const ids = sp.tracks.map((t) => t.id);
                                     if (ids.length > 0) {
-                                      setQueueIds(ids);
-                                      void playTrackById(ids[0], 0, true);
+                                      startPlaylistQueueAndPlay(ids, ids[0], sp.title);
                                     }
                                   }}
                                   className="min-h-[38px] px-4 rounded-xl bg-[#fa243c] hover:bg-[#e61e35] text-white font-semibold text-xs flex items-center gap-1.5 transition-colors"
@@ -5465,8 +5952,7 @@ function ApuMusicWorkspace() {
                                       .map((t) => t.id);
                                     if (shuffled.length > 0) {
                                       setShuffle(true);
-                                      setQueueIds(shuffled);
-                                      void playTrackById(shuffled[0], 0, true);
+                                      startPlaylistQueueAndPlay(shuffled, shuffled[0], sp.title);
                                     }
                                   }}
                                   className="min-h-[38px] px-3 rounded-xl border border-zinc-200 dark:border-white/10 text-xs font-medium flex items-center gap-1.5 hover:border-[#fa243c]/60"
@@ -5520,8 +6006,12 @@ function ApuMusicWorkspace() {
                                       key={`${sp.id}-${tr.id}`}
                                       type="button"
                                       onClick={() => {
-                                        setQueueIds(sp.tracks.map((t) => t.id));
-                                        void playTrackById(tr.id, 0, true);
+                                        startPlaylistQueueAndPlay(
+                                          sp.tracks.map((t) => t.id),
+                                          tr.id,
+                                          sp.title,
+                                          tr
+                                        );
                                       }}
                                       className="w-full flex items-center gap-2.5 px-2 py-1.5 rounded-xl hover:bg-zinc-100 dark:hover:bg-white/[0.05] text-left transition-colors"
                                     >
@@ -5631,8 +6121,7 @@ function ApuMusicWorkspace() {
                                 onClick={() => {
                                   const playableIds = resolvedTracks.map((t) => t.id);
                                   if (playableIds.length > 0) {
-                                    setQueueIds(playableIds);
-                                    void playTrackById(playableIds[0], 0, true);
+                                    startPlaylistQueueAndPlay(playableIds, playableIds[0], pl.name);
                                   } else {
                                     showToast('Syncing playlist tracks — try again in a moment.');
                                   }
@@ -5693,8 +6182,12 @@ function ApuMusicWorkspace() {
                                       key={`${pl.id}-tr-${tr.id}`}
                                       type="button"
                                       onClick={() => {
-                                        setQueueIds(resolvedTracks.map((x) => x.id));
-                                        void playTrackById(tr.id, 0, true, tr);
+                                        startPlaylistQueueAndPlay(
+                                          resolvedTracks.map((x) => x.id),
+                                          tr.id,
+                                          pl.name,
+                                          tr
+                                        );
                                       }}
                                       className="w-full py-2 flex items-center gap-3 text-left hover:bg-zinc-50 dark:hover:bg-white/[0.04] rounded-xl px-1.5 transition-colors"
                                     >
@@ -5871,8 +6364,7 @@ function ApuMusicWorkspace() {
               initialPrompt={moodPromptSeed}
               onPlayPlaylist={(ids) => {
                 if (ids.length === 0) return;
-                setQueueIds(ids);
-                void playTrackById(ids[0], 0, true);
+                startPlaylistQueueAndPlay(ids, ids[0], 'Mood Mix');
               }}
               onSavePlaylist={(pl) => void handleSavePlaylist(pl)}
               onDownloadTracks={(ids) => void handleDownloadTracksBatch(ids)}
@@ -5951,13 +6443,7 @@ function ApuMusicWorkspace() {
               isOnline={isOnline}
               onPlayYouTubeTrack={(track, queueTracks) => {
                 const batch = queueTracks && queueTracks.length > 0 ? queueTracks : [track];
-                setYoutubeTracks((prev) => {
-                  const byId = new Map(prev.map((t) => [t.id, t]));
-                  batch.forEach((t) => byId.set(t.id, t));
-                  return Array.from(byId.values());
-                });
-                setQueueIds(batch.map((t) => t.id));
-                void playTrackById(track.id, 0, true, track);
+                handlePlayFromSearch(track, batch, false);
               }}
               onAddYouTubeTrackToLibrary={(track) => {
                 setYoutubeTracks((prev) =>
@@ -6508,6 +6994,17 @@ function ApuMusicWorkspace() {
         onOpenLyricsCard={() => setLyricsCardOpen(true)}
         ytSuggestions={ytSuggestions}
         ytSuggestionsLoading={ytSuggestionsLoading}
+        upNextChips={upNextChips}
+        activeUpNextChipId={activeUpNextChipId}
+        upNextLoadingMore={upNextLoadingMore}
+        upNextChipSwitching={upNextChipSwitching}
+        autoplayEnabled={bitChordPrefs.autoplay}
+        autoplayStartIndex={autoplayStartIndex}
+        queueSourceLabel={queueSourceLabel}
+        upNextSeedTitle={upNextSeedTitle || currentTrack.title}
+        onToggleAutoplay={handleToggleAutoplay}
+        onSelectUpNextChip={handleSelectUpNextChip}
+        onLoadMoreUpNext={handleLoadMoreUpNext}
         isSignedIn={Boolean(user)}
         userName={user?.displayName || null}
         onSignIn={() => void handleSignIn()}

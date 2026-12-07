@@ -60,6 +60,7 @@ import type {
   ScrobbleEntry,
   SpatialAudioMode,
   Track,
+  UpNextChip,
 } from '../types/music';
 import type { AlbumPalette } from '../utils/albumTheme';
 import { apiUrl } from '../utils/apiBase';
@@ -142,6 +143,17 @@ interface NowPlayingViewProps {
   onOpenLyricsCard?: () => void;
   ytSuggestions?: Track[];
   ytSuggestionsLoading?: boolean;
+  upNextChips?: UpNextChip[];
+  activeUpNextChipId?: string;
+  upNextLoadingMore?: boolean;
+  upNextChipSwitching?: boolean;
+  autoplayEnabled?: boolean;
+  autoplayStartIndex?: number | null;
+  queueSourceLabel?: string;
+  upNextSeedTitle?: string;
+  onToggleAutoplay?: () => void;
+  onSelectUpNextChip?: (chip: UpNextChip) => void;
+  onLoadMoreUpNext?: () => void;
   isSignedIn?: boolean;
   userName?: string | null;
   onSignIn?: () => void;
@@ -376,6 +388,17 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
   onOpenLyricsCard,
   ytSuggestions = [],
   ytSuggestionsLoading = false,
+  upNextChips = [],
+  activeUpNextChipId = 'chip-all',
+  upNextLoadingMore = false,
+  upNextChipSwitching = false,
+  autoplayEnabled = true,
+  autoplayStartIndex = null,
+  queueSourceLabel = 'YouTube Music Radio',
+  upNextSeedTitle = '',
+  onToggleAutoplay,
+  onSelectUpNextChip,
+  onLoadMoreUpNext,
   isSignedIn = false,
   userName,
   onSignIn,
@@ -516,6 +539,8 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
 
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
   const dragIdxRef = useRef<number | null>(null);
+  const upNextScrollRef = useRef<HTMLDivElement | null>(null);
+  const upNextSentinelRef = useRef<HTMLDivElement | null>(null);
 
   const isNativeApk = hasNativeAndroidEngine();
   const isYouTube = track.source === 'youtube' && Boolean(track.youtubeVideoId);
@@ -1177,7 +1202,49 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
 
   const progressPct = Math.min(100, (currentTime / Math.max(1, duration)) * 100);
   const currentQueueIdx = queueTracks.findIndex((t) => t.id === track.id);
-  const upcomingTracks = currentQueueIdx >= 0 ? queueTracks.slice(currentQueueIdx + 1) : queueTracks;
+  const upcomingStartIdx = currentQueueIdx >= 0 ? currentQueueIdx + 1 : 0;
+  const upcomingTracks = queueTracks.slice(upcomingStartIdx);
+
+  const { manualUpcomingTracks, autoplayUpcomingTracks } = useMemo(() => {
+    if (!autoplayEnabled || autoplayStartIndex === null || autoplayStartIndex === undefined) {
+      return { manualUpcomingTracks: upcomingTracks, autoplayUpcomingTracks: [] as Track[] };
+    }
+    const splitOffset = Math.max(0, Math.min(upcomingTracks.length, autoplayStartIndex - upcomingStartIdx));
+    return {
+      manualUpcomingTracks: upcomingTracks.slice(0, splitOffset),
+      autoplayUpcomingTracks: upcomingTracks.slice(splitOffset),
+    };
+  }, [autoplayEnabled, autoplayStartIndex, upcomingStartIdx, upcomingTracks]);
+
+  // Infinite scroll observer for unlimited YouTube Music Up Next queue
+  useEffect(() => {
+    if (!isOpen || panel !== 'queue' || queueSubTab !== 'upnext' || !autoplayEnabled || !onLoadMoreUpNext) {
+      return;
+    }
+    const sentinel = upNextSentinelRef.current;
+    const root = upNextScrollRef.current;
+    if (!sentinel || !root || typeof IntersectionObserver === 'undefined') return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting) && !upNextLoadingMore && !ytSuggestionsLoading) {
+          onLoadMoreUpNext();
+        }
+      },
+      { root, rootMargin: '220px 0px', threshold: 0.01 }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [
+    isOpen,
+    panel,
+    queueSubTab,
+    autoplayEnabled,
+    onLoadMoreUpNext,
+    upNextLoadingMore,
+    ytSuggestionsLoading,
+    upcomingTracks.length,
+  ]);
   const activeLyricText =
     activeLyricIndex >= 0 && track.lyrics[activeLyricIndex]
       ? track.lyrics[activeLyricIndex].text
@@ -2644,71 +2711,88 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
           </div>
         )}
 
-        {/* PANEL 3: BITCHORD UP NEXT QUEUE & HISTORY MANAGER */}
+        {/* PANEL 3: YOUTUBE MUSIC UNLIMITED UP NEXT QUEUE & HISTORY MANAGER */}
         {panel === 'queue' && (
-          <div className="flex-1 flex flex-col max-w-2xl w-full mx-auto py-3 gap-4 min-h-0">
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
+          <div className="flex-1 flex flex-col max-w-2xl w-full mx-auto py-2.5 gap-3 min-h-0">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
                 <button
                   type="button"
                   onClick={() => setQueueSubTab('upnext')}
-                  className={`min-h-[36px] px-4 rounded-xl text-xs font-semibold transition-colors ${
+                  className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-colors ${
                     queueSubTab === 'upnext'
                       ? 'bg-[#fa2d48] text-white'
                       : 'bg-white/10 text-white/75 hover:text-white'
                   }`}
                 >
-                  Up Next ({upcomingTracks.length})
+                  Up Next{' '}
+                  <span className="tabular-nums opacity-85">
+                    ({upcomingTracks.length}
+                    {autoplayEnabled && upcomingTracks.length > 0 ? '+' : ''})
+                  </span>
                 </button>
                 {prefs.showQueueHistory && (
                   <button
                     type="button"
                     onClick={() => setQueueSubTab('history')}
-                    className={`min-h-[36px] px-4 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                    className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors ${
                       queueSubTab === 'history'
                         ? 'bg-[#fa2d48] text-white'
                         : 'bg-white/10 text-white/75 hover:text-white'
                     }`}
                   >
-                    <History className="w-3.5 h-3.5" />
-                    History ({scrobbleHistory.length})
+                    <History className="w-3.5 h-3.5 shrink-0" />
+                    History <span className="tabular-nums opacity-85">({scrobbleHistory.length})</span>
                   </button>
                 )}
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
                   onClick={onToggleShuffle}
-                  className={`min-h-[36px] px-3 rounded-xl text-xs font-medium flex items-center gap-1.5 ${
-                    shuffle ? 'bg-[#fa2d48] text-white' : 'bg-white/10 text-white/75'
+                  className={`min-h-[38px] px-3 rounded-xl text-xs font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                    shuffle ? 'bg-[#fa2d48] text-white' : 'bg-white/10 text-white/75 hover:text-white'
                   }`}
+                  aria-label="Toggle shuffle"
                 >
-                  <Shuffle className="w-3.5 h-3.5" />
-                  Shuffle
+                  <Shuffle className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden sm:inline">Shuffle</span>
                 </button>
                 <button
                   type="button"
                   onClick={onCycleRepeat}
-                  className={`min-h-[36px] px-3 rounded-xl text-xs font-medium flex items-center gap-1.5 ${
-                    repeatMode !== 'off' ? 'bg-[#fa2d48] text-white' : 'bg-white/10 text-white/75'
+                  className={`min-h-[38px] px-3 rounded-xl text-xs font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                    repeatMode !== 'off'
+                      ? 'bg-[#fa2d48] text-white'
+                      : 'bg-white/10 text-white/75 hover:text-white'
                   }`}
+                  aria-label={`Repeat mode: ${repeatMode}`}
                 >
                   {repeatMode === 'one' ? (
-                    <Repeat1 className="w-3.5 h-3.5" />
+                    <Repeat1 className="w-3.5 h-3.5 shrink-0" />
                   ) : (
-                    <Repeat className="w-3.5 h-3.5" />
+                    <Repeat className="w-3.5 h-3.5 shrink-0" />
                   )}
-                  <span className="capitalize">{repeatMode}</span>
+                  <span className="capitalize hidden sm:inline">{repeatMode}</span>
                 </button>
               </div>
             </div>
 
             {queueSubTab === 'upnext' ? (
-              <div className="flex-1 overflow-y-auto space-y-2 pr-1">
-                <p className="text-[11px] uppercase tracking-wider text-white/50 font-medium px-1">
-                  Now Playing
-                </p>
+              <div ref={upNextScrollRef} className="flex-1 overflow-y-auto space-y-2 pr-1 pb-6">
+                <div className="flex items-center justify-between gap-2 px-1">
+                  <p className="text-[11px] uppercase tracking-wider text-white/50 font-medium truncate">
+                    Playing from · {queueSourceLabel}
+                  </p>
+                  {isSignedIn && userName && (
+                    <span className="text-[11px] text-emerald-400/90 shrink-0 truncate max-w-[45%]">
+                      Tailored for {userName.trim().split(/\s+/)[0]}
+                    </span>
+                  )}
+                </div>
+
+                {/* Active Track Card */}
                 <div className="p-3 rounded-2xl bg-white/12 border border-white/15 flex items-center gap-3">
                   <img
                     src={track.coverUrl}
@@ -2731,23 +2815,26 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                       <p className="text-xs text-white/70 truncate">{track.artist}</p>
                     )}
                   </div>
-                  <span className="text-xs font-mono text-white/60">{fmt(track.duration)}</span>
+                  <span className="text-xs font-mono tabular-nums text-white/60 shrink-0">
+                    {fmt(track.duration)}
+                  </span>
                 </div>
 
-                <p className="text-[11px] uppercase tracking-wider text-white/50 font-medium px-1 pt-3">
-                  Playing Next — Drag or Use Arrows to Reorder
-                </p>
-                {upcomingTracks.length === 0 ? (
-                  <div className="p-8 rounded-2xl bg-white/[0.06] text-center text-sm text-white/60">
-                    End of queue. Search any song and tap “Play Next” or “Add to Queue”.
-                  </div>
-                ) : (
-                  <div className="space-y-1.5">
-                    {upcomingTracks.map((item, offset) => {
-                      const realIdx = currentQueueIdx >= 0 ? currentQueueIdx + 1 + offset : offset;
+                {/* TIER 1: Manual / Playlist Tracks (preserved ahead of Autoplay) */}
+                {manualUpcomingTracks.length > 0 && (
+                  <div className="pt-2 space-y-1.5">
+                    <div className="flex items-center justify-between px-1">
+                      <p className="text-[11px] uppercase tracking-wider text-white/55 font-semibold">
+                        Playing Next · {manualUpcomingTracks.length}{' '}
+                        {manualUpcomingTracks.length === 1 ? 'track' : 'tracks'}
+                      </p>
+                      <span className="text-[11px] text-white/40">Drag or use arrows</span>
+                    </div>
+                    {manualUpcomingTracks.map((item, offset) => {
+                      const realIdx = upcomingStartIdx + offset;
                       return (
                         <div
-                          key={`${item.id}-${realIdx}`}
+                          key={`man-${item.id}-${realIdx}`}
                           draggable
                           onDragStart={() => {
                             dragIdxRef.current = realIdx;
@@ -2759,7 +2846,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                             }
                             dragIdxRef.current = null;
                           }}
-                          className="p-2.5 rounded-2xl bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.06] flex items-center gap-3 transition-colors"
+                          className="p-2.5 rounded-2xl bg-white/[0.07] hover:bg-white/[0.12] border border-white/[0.07] flex items-center gap-3 transition-colors"
                         >
                           <button
                             type="button"
@@ -2772,18 +2859,20 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                               referrerPolicy="no-referrer"
                               className="w-10 h-10 rounded-xl object-cover shrink-0"
                             />
-                            <div className="min-w-0">
-                              <p className="text-sm font-medium truncate">{item.title}</p>
+                            <div className="min-w-0 flex-1">
+                              <p className="text-sm font-medium truncate text-white">{item.title}</p>
                               <p className="text-xs text-white/60 truncate">{item.artist}</p>
                             </div>
                           </button>
-
+                          <span className="text-[11px] font-mono tabular-nums text-white/45 hidden sm:inline shrink-0">
+                            {fmt(item.duration)}
+                          </span>
                           <div className="flex items-center gap-0.5 shrink-0">
                             <button
                               type="button"
                               disabled={offset === 0}
                               onClick={() => onMoveQueueItem(realIdx, realIdx - 1)}
-                              className="p-1.5 rounded-lg text-white/60 hover:text-white disabled:opacity-25"
+                              className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-white/60 hover:text-white disabled:opacity-25"
                               aria-label="Move up"
                             >
                               <ArrowUp className="w-3.5 h-3.5" />
@@ -2792,7 +2881,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                               type="button"
                               disabled={realIdx >= queueTracks.length - 1}
                               onClick={() => onMoveQueueItem(realIdx, realIdx + 1)}
-                              className="p-1.5 rounded-lg text-white/60 hover:text-white disabled:opacity-25"
+                              className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-white/60 hover:text-white disabled:opacity-25"
                               aria-label="Move down"
                             >
                               <ArrowDown className="w-3.5 h-3.5" />
@@ -2800,7 +2889,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                             <button
                               type="button"
                               onClick={() => onRemoveFromQueue(item.id)}
-                              className="p-1.5 rounded-lg text-white/60 hover:text-red-400"
+                              className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-white/60 hover:text-red-400"
                               aria-label={`Remove ${item.title} from queue`}
                             >
                               <X className="w-3.5 h-3.5" />
@@ -2812,88 +2901,223 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   </div>
                 )}
 
-                {/* YOUTUBE MUSIC NEXT PLAY SUGGESTIONS + GOOGLE PERSONALIZATION PROMPT */}
-                <div className="pt-4 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2 px-1">
+                {/* TIER 2: AUTOPLAY HEADER + SWITCH + VIBE FILTER CHIPS + UNLIMITED RADIO LIST */}
+                <div className="pt-3 space-y-2.5">
+                  <div className="pt-3 border-t border-white/10 flex items-center justify-between gap-3 px-1">
                     <div className="min-w-0">
-                      <p className="text-[11px] uppercase tracking-wider text-white/60 font-semibold flex items-center gap-1.5">
-                        <Sparkles className="w-3.5 h-3.5 text-[#fa2d48]" />
-                        Suggested Next · YouTube Music
+                      <p className="text-xs font-semibold text-white flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-[#fa2d48] shrink-0" />
+                        <span>Autoplay</span>
                       </p>
-                      {isSignedIn && userName && (
-                        <p className="text-[11px] text-emerald-400/90 mt-0.5 truncate">
-                          Personalized for {userName.trim().split(/\s+/)[0]}
-                        </p>
-                      )}
+                      <p className="text-[11px] text-white/55 truncate mt-0.5">
+                        {autoplayEnabled
+                          ? `Similar to ${upNextSeedTitle || track.title}`
+                          : 'Paused · Turn on for endless recommendations'}
+                      </p>
                     </div>
-                    {ytSuggestions.length > 0 && onQueueAllSuggestions && (
+
+                    {onToggleAutoplay && (
                       <button
                         type="button"
-                        onClick={() => onQueueAllSuggestions(ytSuggestions)}
-                        className="min-h-[30px] px-3 rounded-lg bg-white/12 hover:bg-white/20 text-[11px] font-semibold text-white transition-colors shrink-0"
+                        role="switch"
+                        aria-checked={autoplayEnabled}
+                        aria-label={autoplayEnabled ? 'Pause Autoplay' : 'Enable Autoplay'}
+                        onClick={() => {
+                          nativeHaptic('light');
+                          onToggleAutoplay();
+                        }}
+                        className="min-w-[48px] min-h-[44px] flex items-center justify-end shrink-0"
                       >
-                        Queue All
+                        <span
+                          className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors duration-200 ${
+                            autoplayEnabled ? 'bg-[#fa2d48]' : 'bg-white/20'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition-transform duration-200 ${
+                              autoplayEnabled ? 'translate-x-5.5' : 'translate-x-0.5'
+                            }`}
+                          />
+                        </span>
                       </button>
                     )}
                   </div>
 
-                  {!isSignedIn && onSignIn && (
-                    <div className="p-3 rounded-2xl bg-gradient-to-r from-[#fa2d48]/18 via-white/[0.06] to-white/[0.04] border border-[#fa2d48]/30 flex items-center justify-between gap-3">
+                  {/* YouTube Music Style Vibe Filter Bar (All, Familiar, Discover, Popular, + live mood chips) */}
+                  {upNextChips.length > 0 && onSelectUpNextChip && (
+                    <div className="flex items-center gap-2 overflow-x-auto pb-1 -mx-1 px-1 no-scrollbar">
+                      {upNextChips.map((chip) => {
+                        const isSelected = activeUpNextChipId === chip.id && autoplayEnabled;
+                        return (
+                          <button
+                            key={chip.id}
+                            type="button"
+                            onClick={() => {
+                              nativeHaptic('light');
+                              onSelectUpNextChip(chip);
+                            }}
+                            className={`min-h-[38px] px-4 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                              isSelected
+                                ? 'bg-[#fa2d48] text-white shadow-sm'
+                                : 'bg-white/10 text-white/80 hover:bg-white/16 hover:text-white'
+                            }`}
+                          >
+                            {chip.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {!isSignedIn && onSignIn && autoplayEnabled && (
+                    <div className="p-3 rounded-2xl bg-gradient-to-r from-[#fa2d48]/16 via-white/[0.06] to-white/[0.04] border border-[#fa2d48]/28 flex items-center justify-between gap-3">
                       <div className="min-w-0">
                         <p className="text-xs font-semibold text-white">
-                          Want smarter YouTube suggestions?
+                          Personalize your Up Next radio
                         </p>
-                        <p className="text-[11px] text-white/70 leading-snug mt-0.5">
-                          Add your Google account to sync your playlists, liked songs &amp; personalized Up Next queue.
+                        <p className="text-[11px] text-white/65 leading-snug mt-0.5">
+                          Sign in with Google to blend your liked songs &amp; favorite artists into recommendations.
                         </p>
                       </div>
                       <button
                         type="button"
                         onClick={onSignIn}
-                        className="min-h-[34px] px-3.5 rounded-xl bg-white text-black hover:bg-white/90 text-xs font-bold shrink-0 transition-colors"
+                        className="min-h-[36px] px-3.5 rounded-xl bg-white text-black hover:bg-white/90 text-xs font-bold shrink-0 whitespace-nowrap transition-colors"
                       >
                         Sign In
                       </button>
                     </div>
                   )}
 
-                  {ytSuggestionsLoading ? (
-                    <div className="p-5 rounded-2xl bg-white/[0.05] flex items-center justify-center gap-2 text-xs text-white/65">
-                      <Loader2 className="w-4 h-4 animate-spin text-[#fa2d48]" />
-                      Fetching YouTube Music suggestions...
+                  {!autoplayEnabled ? (
+                    manualUpcomingTracks.length === 0 ? (
+                      <div className="p-6 rounded-2xl bg-white/[0.05] text-center space-y-2">
+                        <p className="text-sm text-white/75 font-medium">Autoplay is paused</p>
+                        <p className="text-xs text-white/50">
+                          Turn Autoplay back on above for unlimited YouTube Music recommendations, or add songs manually.
+                        </p>
+                      </div>
+                    ) : null
+                  ) : upNextChipSwitching || (ytSuggestionsLoading && autoplayUpcomingTracks.length === 0) ? (
+                    <div className="space-y-1.5">
+                      {[1, 2, 3, 4, 5].map((n) => (
+                        <div
+                          key={`sk-${n}`}
+                          className="p-2.5 rounded-2xl bg-white/[0.05] border border-white/[0.05] flex items-center gap-3 animate-pulse"
+                        >
+                          <div className="w-10 h-10 rounded-xl bg-white/10 shrink-0" />
+                          <div className="flex-1 space-y-2">
+                            <div className="h-3.5 w-3/5 rounded bg-white/12" />
+                            <div className="h-3 w-2/5 rounded bg-white/10" />
+                          </div>
+                        </div>
+                      ))}
                     </div>
-                  ) : ytSuggestions.length === 0 ? (
-                    <div className="p-4 rounded-2xl bg-white/[0.04] text-xs text-white/55 text-center">
-                      Play any song online to see live YouTube Music next-play suggestions.
+                  ) : autoplayUpcomingTracks.length === 0 ? (
+                    <div className="p-6 rounded-2xl bg-white/[0.05] text-center space-y-3">
+                      <p className="text-xs text-white/60">
+                        Play any song online to build your unlimited YouTube Music Up Next mix.
+                      </p>
+                      {onLoadMoreUpNext && (
+                        <button
+                          type="button"
+                          onClick={onLoadMoreUpNext}
+                          className="min-h-[38px] px-4 rounded-xl bg-white/12 hover:bg-white/20 text-xs font-semibold text-white transition-colors"
+                        >
+                          Load Recommendations
+                        </button>
+                      )}
                     </div>
                   ) : (
                     <div className="space-y-1.5">
-                      {ytSuggestions.slice(0, 14).map((item) => (
-                        <button
-                          key={`yt-sug-${item.id}`}
-                          type="button"
-                          onClick={() =>
-                            onPlaySuggestion
-                              ? onPlaySuggestion(item, [item, ...ytSuggestions.filter((x) => x.id !== item.id)])
-                              : onPlayFromQueue(item.id)
-                          }
-                          className="w-full p-2.5 rounded-2xl bg-white/[0.05] hover:bg-white/[0.11] border border-white/[0.05] flex items-center gap-3 text-left transition-colors"
-                        >
-                          <img
-                            src={item.coverUrl}
-                            alt={item.title}
-                            referrerPolicy="no-referrer"
-                            className="w-10 h-10 rounded-xl object-cover shrink-0"
-                          />
-                          <div className="min-w-0 flex-1">
-                            <p className="text-sm font-medium truncate text-white">{item.title}</p>
-                            <p className="text-xs text-white/60 truncate">{item.artist}</p>
+                      {autoplayUpcomingTracks.map((item, idx) => {
+                        const realIdx = upcomingStartIdx + manualUpcomingTracks.length + idx;
+                        return (
+                          <div
+                            key={`auto-${item.id}-${realIdx}`}
+                            draggable
+                            onDragStart={() => {
+                              dragIdxRef.current = realIdx;
+                            }}
+                            onDragOver={(e) => e.preventDefault()}
+                            onDrop={() => {
+                              if (dragIdxRef.current !== null && dragIdxRef.current !== realIdx) {
+                                onMoveQueueItem(dragIdxRef.current, realIdx);
+                              }
+                              dragIdxRef.current = null;
+                            }}
+                            className="p-2.5 rounded-2xl bg-white/[0.05] hover:bg-white/[0.11] border border-white/[0.05] flex items-center gap-3 transition-colors"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => onPlayFromQueue(item.id)}
+                              className="flex items-center gap-3 flex-1 min-w-0 text-left"
+                            >
+                              <img
+                                src={item.coverUrl}
+                                alt={item.title}
+                                referrerPolicy="no-referrer"
+                                className="w-10 h-10 rounded-xl object-cover shrink-0"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <p className="text-sm font-medium truncate text-white">{item.title}</p>
+                                <p className="text-xs text-white/60 truncate">{item.artist}</p>
+                              </div>
+                            </button>
+
+                            <span className="text-[11px] font-mono tabular-nums text-white/45 hidden sm:inline shrink-0">
+                              {fmt(item.duration)}
+                            </span>
+
+                            <div className="flex items-center gap-0.5 shrink-0">
+                              <button
+                                type="button"
+                                disabled={realIdx <= upcomingStartIdx}
+                                onClick={() => onMoveQueueItem(realIdx, realIdx - 1)}
+                                className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-white/55 hover:text-white disabled:opacity-25"
+                                aria-label="Move up"
+                              >
+                                <ArrowUp className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={realIdx >= queueTracks.length - 1}
+                                onClick={() => onMoveQueueItem(realIdx, realIdx + 1)}
+                                className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-white/55 hover:text-white disabled:opacity-25"
+                                aria-label="Move down"
+                              >
+                                <ArrowDown className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onRemoveFromQueue(item.id)}
+                                className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-white/55 hover:text-red-400"
+                                aria-label={`Remove ${item.title} from queue`}
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </div>
-                          <span className="text-[11px] font-mono text-white/50 shrink-0">
-                            {fmt(item.duration)}
-                          </span>
-                        </button>
-                      ))}
+                        );
+                      })}
+
+                      {/* Infinite Scroll Sentinel + Loading State / Manual Load More Fallback */}
+                      <div ref={upNextSentinelRef} className="pt-2 pb-1 flex flex-col items-center gap-2">
+                        {upNextLoadingMore ? (
+                          <div className="w-full py-3 rounded-2xl bg-white/[0.04] flex items-center justify-center gap-2 text-xs text-white/65">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#fa2d48]" />
+                            <span>Loading more Up Next tracks...</span>
+                          </div>
+                        ) : onLoadMoreUpNext ? (
+                          <button
+                            type="button"
+                            onClick={onLoadMoreUpNext}
+                            className="min-h-[40px] px-4 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] text-xs font-medium text-white/80 hover:text-white transition-colors"
+                          >
+                            Load more recommendations
+                          </button>
+                        ) : null}
+                      </div>
                     </div>
                   )}
                 </div>
