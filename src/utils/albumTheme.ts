@@ -277,6 +277,32 @@ export async function extractAlbumPalette(
   }
 }
 
+export const BLOOMEE_OBSIDIAN_PALETTE: AlbumPalette = {
+  accentHex: '#38bdf8',
+  accentRgb: '56, 189, 248',
+  accentLightHex: '#0284c7',
+  accentLightRgb: '2, 132, 199',
+  secondaryRgb: '236, 72, 153',
+  deepBgHex: '#0a040c',
+};
+
+export const ACCENT_SWATCHES: Array<{ id: string; label: string; hex: string }> = [
+  { id: 'sky', label: 'Bloomee Sky', hex: '#38bdf8' },
+  { id: 'pink', label: 'Bloomee Pink', hex: '#ec4899' },
+  { id: 'crimson', label: 'APU Crimson', hex: '#fa243c' },
+  { id: 'violet', label: 'Electric Violet', hex: '#a855f7' },
+  { id: 'emerald', label: 'Mint Emerald', hex: '#10b981' },
+  { id: 'amber', label: 'Warm Amber', hex: '#f59e0b' },
+  { id: 'indigo', label: 'Cobalt Indigo', hex: '#6366f1' },
+  { id: 'coral', label: 'Coral Sunset', hex: '#fb7185' },
+];
+
+export function buildCustomAccentPalette(hex: string): AlbumPalette {
+  const rgb = hexToRgb(hex);
+  if (!rgb) return BLOOMEE_OBSIDIAN_PALETTE;
+  return buildPaletteFromRgb(rgb);
+}
+
 export function applyAlbumThemeToRoot(palette: AlbumPalette, isDark: boolean): void {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
@@ -291,4 +317,39 @@ export function applyAlbumThemeToRoot(palette: AlbumPalette, isDark: boolean): v
     '--apu-surface-glow',
     isDark ? `rgba(${accentRgb}, 0.20)` : `rgba(${accentRgb}, 0.12)`
   );
+}
+
+export interface AppThemeApplyOptions {
+  surfaceTheme: 'dark' | 'light' | 'oled' | 'bloomee';
+  accentMode: 'dynamic' | 'bloomee' | 'crimson' | 'custom';
+  customAccentHex?: string;
+  albumPalette: AlbumPalette;
+}
+
+export function applyAppThemeToRoot(opts: AppThemeApplyOptions): void {
+  if (typeof document === 'undefined') return;
+  const root = document.documentElement;
+  const isDark = opts.surfaceTheme !== 'light';
+
+  root.classList.toggle('dark', isDark);
+  root.dataset.surface = opts.surfaceTheme;
+
+  let activePalette: AlbumPalette;
+  if (opts.accentMode === 'bloomee') {
+    activePalette = BLOOMEE_OBSIDIAN_PALETTE;
+  } else if (opts.accentMode === 'crimson') {
+    activePalette = DEFAULT_ALBUM_PALETTE;
+  } else if (opts.accentMode === 'custom' && opts.customAccentHex) {
+    activePalette = buildCustomAccentPalette(opts.customAccentHex);
+  } else {
+    activePalette = opts.albumPalette || DEFAULT_ALBUM_PALETTE;
+  }
+
+  applyAlbumThemeToRoot(activePalette, isDark);
+
+  const secondaryHex =
+    opts.accentMode === 'bloomee' || opts.surfaceTheme === 'bloomee'
+      ? '#ec4899'
+      : `rgb(${activePalette.secondaryRgb})`;
+  root.style.setProperty('--apu-accent-secondary', secondaryHex);
 }

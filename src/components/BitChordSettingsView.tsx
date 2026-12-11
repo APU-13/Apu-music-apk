@@ -29,16 +29,21 @@ import {
   Wrench,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
-import type {
-  AudioQualityTier,
-  BitChordPreferences,
-  BitPerfectMode,
-  LyricStyle,
-  PlayerThemeMode,
-  RefreshRateMode,
-  SongCacheLimit,
-  UserSyncSettings,
+import {
+  CHART_COUNTRIES,
+  type AccentThemeMode,
+  type AudioQualityTier,
+  type BitChordPreferences,
+  type BitPerfectMode,
+  type ChartCountryCode,
+  type LyricStyle,
+  type PlayerThemeMode,
+  type RefreshRateMode,
+  type SongCacheLimit,
+  type SurfaceThemeMode,
+  type UserSyncSettings,
 } from '../types/music';
+import { ACCENT_SWATCHES } from '../utils/albumTheme';
 import { getConfiguredApiBase, setConfiguredApiBase } from '../utils/apiBase';
 import { hasNativeAndroidEngine } from '../utils/nativeBridge';
 
@@ -103,7 +108,7 @@ const IosToggle: React.FC<{ checked: boolean; onChange: (next: boolean) => void;
     aria-label={label}
     onClick={() => onChange(!checked)}
     className={`w-12 h-7 rounded-full p-0.5 transition-colors shrink-0 flex items-center ${
-      checked ? 'bg-[#fa2d48]' : 'bg-zinc-300 dark:bg-[#3a3a3c]'
+      checked ? 'apu-accent-bg' : 'bg-zinc-300 dark:bg-[#3a3a3c]'
     }`}
   >
     <span
@@ -775,6 +780,12 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
               onChange={(v) => onUpdatePrefs({ bluetoothAutoPlay: v })}
             />
             <ToggleRow
+              title="Smart Replace Auto-Recovery"
+              subtitle="Automatically finds a working official audio replacement if a stream is unavailable or blocked"
+              checked={prefs.smartReplaceEnabled !== false}
+              onChange={(v) => onUpdatePrefs({ smartReplaceEnabled: v })}
+            />
+            <ToggleRow
               title="Smart Offline Cache"
               subtitle="Auto-cache favorite songs played 3+ times for instant gapless offline playback"
               checked={Boolean(prefs.smartOfflineCache)}
@@ -809,7 +820,7 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
                     onClick={() => onUpdatePrefs({ playbackSpeed: sp })}
                     className={`px-3 py-1.5 rounded-lg text-xs font-mono font-semibold ${
                       Math.abs(prefs.playbackSpeed - sp) < 0.01
-                        ? 'bg-[#fa2d48] text-white'
+                        ? 'apu-accent-bg text-white'
                         : 'bg-zinc-100 dark:bg-[#2c2c2e] text-zinc-600 dark:text-zinc-300'
                     }`}
                   >
@@ -824,68 +835,230 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
     }
 
     if (section === 'content') {
+      const currentCountry: ChartCountryCode = prefs.chartCountry || 'IN';
       return (
-        <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
-          <ToggleRow
-            title="Prefer Music Only"
-            subtitle="Prioritize official audio tracks over music videos in Search"
-            checked={prefs.preferMusicOnly}
-            onChange={(v) => onUpdatePrefs({ preferMusicOnly: v })}
-          />
-          <ToggleRow
-            title="Hide Top Picks on Home"
-            subtitle="Remove the vertical 3:4 Top Picks spotlight carousel"
-            checked={prefs.hideTopPicks}
-            onChange={(v) => onUpdatePrefs({ hideTopPicks: v })}
-          />
-          <ToggleRow
-            title="Hide Mood Chips on Home"
-            subtitle="Hide the horizontal mood filter chips row at top of Home"
-            checked={prefs.hideHomeMoods}
-            onChange={(v) => onUpdatePrefs({ hideHomeMoods: v })}
-          />
-          <ToggleRow
-            title="Hide Listen Again Recents"
-            subtitle="Hide recently played shortcuts on your Home screen"
-            checked={prefs.hideRecents}
-            onChange={(v) => onUpdatePrefs({ hideRecents: v })}
-          />
-          <ToggleRow
-            title="Hide Home Videos"
-            subtitle="Filter out video cards from Home editorial shelves"
-            checked={prefs.hideHomeVideos}
-            onChange={(v) => onUpdatePrefs({ hideHomeVideos: v })}
-          />
-          <ToggleRow
-            title="Square Video Thumbnails"
-            subtitle="Crop wide video thumbnails into uniform square album covers"
-            checked={prefs.squareVideoThumbnails}
-            onChange={(v) => onUpdatePrefs({ squareVideoThumbnails: v })}
-          />
+        <div className="space-y-4">
+          <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
+            <ToggleRow
+              title="Official Music Audio First"
+              subtitle="Play official studio audio first across Search, Play, Up Next & Smart Replace. Falls back to video music only when unavailable."
+              checked={prefs.preferMusicOnly}
+              onChange={(v) => onUpdatePrefs({ preferMusicOnly: v })}
+            />
+            <ToggleRow
+              title="Hide Top Picks on Home"
+              subtitle="Remove the vertical 3:4 Top Picks spotlight carousel"
+              checked={prefs.hideTopPicks}
+              onChange={(v) => onUpdatePrefs({ hideTopPicks: v })}
+            />
+            <ToggleRow
+              title="Hide Mood Chips on Home"
+              subtitle="Hide the horizontal mood filter chips row at top of Home"
+              checked={prefs.hideHomeMoods}
+              onChange={(v) => onUpdatePrefs({ hideHomeMoods: v })}
+            />
+            <ToggleRow
+              title="Hide Listen Again Recents"
+              subtitle="Hide recently played shortcuts on your Home screen"
+              checked={prefs.hideRecents}
+              onChange={(v) => onUpdatePrefs({ hideRecents: v })}
+            />
+            <ToggleRow
+              title="Hide Home Videos"
+              subtitle="Filter out video cards from Home editorial shelves"
+              checked={prefs.hideHomeVideos}
+              onChange={(v) => onUpdatePrefs({ hideHomeVideos: v })}
+            />
+            <ToggleRow
+              title="Square Video Thumbnails"
+              subtitle="Crop wide video thumbnails into uniform square album covers"
+              checked={prefs.squareVideoThumbnails}
+              onChange={(v) => onUpdatePrefs({ squareVideoThumbnails: v })}
+            />
+          </div>
+
+          <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-4 space-y-3">
+            <div>
+              <p className="text-sm font-semibold">Charts Country &amp; Region</p>
+              <p className="text-xs text-zinc-500 dark:text-[#8e8e93] mt-0.5">
+                Choose which country’s Top 50, Music Videos, and Top Artists appear in Explore
+              </p>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              {CHART_COUNTRIES.map((c) => {
+                const active = currentCountry === c.code;
+                return (
+                  <button
+                    key={c.code}
+                    type="button"
+                    onClick={() => onUpdatePrefs({ chartCountry: c.code })}
+                    className={`min-h-[44px] px-3 rounded-xl border text-xs font-semibold flex items-center gap-2 transition-colors ${
+                      active
+                        ? 'apu-accent-soft border-[var(--apu-accent)]'
+                        : 'border-zinc-200 dark:border-white/10 hover:bg-zinc-50 dark:hover:bg-white/[0.04]'
+                    }`}
+                  >
+                    <span className="font-mono text-[10px] opacity-70 shrink-0">
+                      {c.code === 'ZZ' ? 'GLB' : c.code}
+                    </span>
+                    <span className="truncate">{c.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
       );
     }
 
     if (section === 'appearance') {
+      const currentSurface: SurfaceThemeMode =
+        prefs.surfaceTheme || (settings.theme === 'light' ? 'light' : 'dark');
+      const currentAccentMode: AccentThemeMode = prefs.accentMode || 'dynamic';
+      const customHex = prefs.customAccentHex || '#38bdf8';
+
+      const SURFACE_OPTIONS: Array<{
+        id: SurfaceThemeMode;
+        label: string;
+        detail: string;
+        bgHex: string;
+        cardHex: string;
+      }> = [
+        { id: 'light', label: 'Light', detail: 'Crisp studio white', bgHex: '#f5f5f7', cardHex: '#ffffff' },
+        { id: 'dark', label: 'Classic Dark', detail: 'Deep charcoal gray', bgHex: '#0a0a0c', cardHex: '#18181b' },
+        { id: 'oled', label: 'Pure OLED Black', detail: 'True #000000 pixels', bgHex: '#000000', cardHex: '#09090b' },
+        { id: 'bloomee', label: 'Bloomee Obsidian', detail: 'Plum-black & frosted glass', bgHex: '#0a040c', cardHex: '#170d1d' },
+      ];
+
+      const ACCENT_MODES: Array<{ id: AccentThemeMode; label: string; detail: string }> = [
+        { id: 'dynamic', label: 'Match Song Artwork', detail: 'Adapts live to the current cover' },
+        { id: 'bloomee', label: 'Bloomee Sky & Pink', detail: '#38BDF8 sky blue + #EC4899 pink' },
+        { id: 'crimson', label: 'APU Crimson', detail: 'Signature studio crimson' },
+        { id: 'custom', label: 'Custom Color', detail: 'Pick any hex color below' },
+      ];
+
       return (
         <div className="space-y-4">
+          {/* 1. Surface Style Picker (Light / Dark / Pure OLED / Bloomee Obsidian) */}
           <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-4 space-y-3">
-            <p className="text-sm font-semibold">App Theme</p>
+            <div>
+              <p className="text-sm font-semibold">Surface Style</p>
+              <p className="text-xs text-zinc-500 dark:text-[#8e8e93] mt-0.5">
+                Includes Pure OLED Black for AMOLED displays and Bloomee Obsidian
+              </p>
+            </div>
             <div className="grid grid-cols-2 gap-2.5">
-              {(['dark', 'light'] as const).map((t) => (
-                <button
-                  key={t}
-                  type="button"
-                  onClick={() => onUpdateSettings({ theme: t })}
-                  className={`min-h-[44px] rounded-xl border text-sm font-semibold capitalize transition-colors ${
-                    settings.theme === t
-                      ? 'border-[#fa2d48] bg-[#fa2d48]/12 text-[#fa2d48]'
-                      : 'border-zinc-200 dark:border-white/10'
-                  }`}
-                >
-                  {t} Mode
-                </button>
-              ))}
+              {SURFACE_OPTIONS.map((opt) => {
+                const active = currentSurface === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      onUpdatePrefs({ surfaceTheme: opt.id });
+                      onUpdateSettings({ theme: opt.id === 'light' ? 'light' : 'dark' });
+                    }}
+                    className={`min-h-[68px] p-3 rounded-xl border text-left transition-all flex items-center gap-3 ${
+                      active
+                        ? 'apu-accent-soft border-[var(--apu-accent)]'
+                        : 'border-zinc-200 dark:border-white/10 hover:bg-zinc-50 dark:hover:bg-white/[0.04]'
+                    }`}
+                  >
+                    <span
+                      className="w-8 h-8 rounded-lg border border-black/15 dark:border-white/15 shrink-0 flex items-end justify-end p-1 shadow-inner"
+                      style={{ backgroundColor: opt.bgHex }}
+                    >
+                      <span
+                        className="w-3.5 h-3.5 rounded-sm border border-black/10 dark:border-white/15"
+                        style={{ backgroundColor: opt.cardHex }}
+                      />
+                    </span>
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold truncate">{opt.label}</p>
+                      <p className="text-[11px] text-zinc-500 dark:text-[#8e8e93] truncate">
+                        {opt.detail}
+                      </p>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 2. App-Wide Accent Engine (Dynamic Album Art / Bloomee Sky-Pink / Crimson / Custom Hex) */}
+          <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-4 space-y-3.5">
+            <div>
+              <p className="text-sm font-semibold">App Accent Color</p>
+              <p className="text-xs text-zinc-500 dark:text-[#8e8e93] mt-0.5">
+                Tints buttons, toggles, active tabs, and progress bars across the entire app
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {ACCENT_MODES.map((m) => {
+                const active = currentAccentMode === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => onUpdatePrefs({ accentMode: m.id })}
+                    className={`min-h-[54px] px-3.5 py-2.5 rounded-xl border text-left transition-colors ${
+                      active
+                        ? 'apu-accent-soft border-[var(--apu-accent)]'
+                        : 'border-zinc-200 dark:border-white/10 hover:bg-zinc-50 dark:hover:bg-white/[0.04]'
+                    }`}
+                  >
+                    <p className="text-xs font-semibold">{m.label}</p>
+                    <p className="text-[11px] text-zinc-500 dark:text-[#8e8e93] mt-0.5">
+                      {m.detail}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Curated Swatches + Native Hex Picker */}
+            <div className="pt-1 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                  Quick Swatches &amp; Custom Picker
+                </span>
+                <label className="inline-flex items-center gap-2 text-xs font-mono cursor-pointer">
+                  <span className="text-zinc-500 dark:text-zinc-400 uppercase">{customHex}</span>
+                  <input
+                    type="color"
+                    value={customHex}
+                    onChange={(e) =>
+                      onUpdatePrefs({ accentMode: 'custom', customAccentHex: e.target.value })
+                    }
+                    aria-label="Pick custom app accent color"
+                    className="w-8 h-8 rounded-lg cursor-pointer bg-transparent border border-zinc-300 dark:border-white/20 p-0.5"
+                  />
+                </label>
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                {ACCENT_SWATCHES.map((sw) => {
+                  const selected =
+                    currentAccentMode === 'custom' &&
+                    customHex.toLowerCase() === sw.hex.toLowerCase();
+                  return (
+                    <button
+                      key={sw.hex}
+                      type="button"
+                      title={sw.label}
+                      aria-label={`Set accent color to ${sw.label}`}
+                      onClick={() =>
+                        onUpdatePrefs({ accentMode: 'custom', customAccentHex: sw.hex })
+                      }
+                      className={`w-10 h-10 rounded-full transition-transform hover:scale-105 active:scale-95 flex items-center justify-center ${
+                        selected ? 'ring-2 ring-offset-2 ring-offset-white dark:ring-offset-[#1c1c1e] ring-zinc-900 dark:ring-white scale-105' : ''
+                      }`}
+                      style={{ backgroundColor: sw.hex }}
+                    >
+                      {selected && <span className="w-2.5 h-2.5 rounded-full bg-white shadow" />}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
 
@@ -904,7 +1077,7 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
                   onClick={() => onUpdatePrefs({ fontStyle: f.id })}
                   className={`min-h-[44px] rounded-xl border text-sm font-semibold transition-colors ${
                     prefs.fontStyle === f.id
-                      ? 'border-[#fa2d48] bg-[#fa2d48]/12 text-[#fa2d48]'
+                      ? 'apu-accent-soft border-[var(--apu-accent)]'
                       : 'border-zinc-200 dark:border-white/10'
                   }`}
                 >
@@ -923,13 +1096,13 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
                 onClick={() => onUpdatePrefs({ playerTheme: pt.id })}
                 className={`w-full p-3 rounded-xl border text-left transition-colors ${
                   prefs.playerTheme === pt.id
-                    ? 'border-[#fa2d48] bg-[#fa2d48]/10'
+                    ? 'apu-accent-soft border-[var(--apu-accent)]'
                     : 'border-zinc-200/80 dark:border-white/[0.08]'
                 }`}
               >
                 <p
                   className={`text-sm font-semibold ${
-                    prefs.playerTheme === pt.id ? 'text-[#fa2d48]' : ''
+                    prefs.playerTheme === pt.id ? 'apu-accent-text' : ''
                   }`}
                 >
                   {pt.label}
@@ -940,6 +1113,12 @@ export const BitChordSettingsView: React.FC<BitChordSettingsViewProps> = ({
           </div>
 
           <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] divide-y divide-zinc-100 dark:divide-white/[0.06] overflow-hidden">
+            <ToggleRow
+              title="Floating Frosted-Glass Mini-Player"
+              subtitle="Elevate the bottom player bar into a translucent Bloomee-style floating card"
+              checked={prefs.floatingGlassPlayer !== false}
+              onChange={(v) => onUpdatePrefs({ floatingGlassPlayer: v })}
+            />
             <ToggleRow
               title="Live Audio Visualizer / Ambient Waveform"
               subtitle="Show album-colored live waveform inside Now Playing (pauses automatically when idle)"

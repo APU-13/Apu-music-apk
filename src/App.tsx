@@ -25,6 +25,8 @@ import {
   Mic,
   Moon,
   Pause,
+  Pin,
+  PinOff,
   Play,
   Plus,
   Radio,
@@ -182,7 +184,7 @@ import {
 import { buildSmartAutoPlaylists } from './utils/smartPlaylists';
 import { apiUrl } from './utils/apiBase';
 import {
-  applyAlbumThemeToRoot,
+  applyAppThemeToRoot,
   DEFAULT_ALBUM_PALETTE,
   extractAlbumPalette,
   type AlbumPalette,
@@ -425,6 +427,7 @@ const DEFAULT_BITCHORD_PREFS: BitChordPreferences = {
   spatialAudio: false,
   autoplay: true,
   sleepTimerFadeOut: true,
+  smartReplaceEnabled: true,
 
   // Account & Scrobbling
   autoScrobbleEnabled: true,
@@ -433,7 +436,8 @@ const DEFAULT_BITCHORD_PREFS: BitChordPreferences = {
   lastFmUsername: '',
 
   // Content Preferences
-  preferMusicOnly: false,
+  preferMusicOnly: true,
+  chartCountry: 'IN',
   hideTopPicks: false,
   hideHomeMoods: false,
   hideRecents: false,
@@ -441,6 +445,10 @@ const DEFAULT_BITCHORD_PREFS: BitChordPreferences = {
   squareVideoThumbnails: false,
 
   // Appearance & Player
+  surfaceTheme: 'dark',
+  accentMode: 'dynamic',
+  customAccentHex: '#38bdf8',
+  floatingGlassPlayer: true,
   playerTheme: 'default',
   fontStyle: 'default',
   animatedCoverArt: true,
@@ -960,21 +968,22 @@ function ApuMusicWorkspace() {
       } catch {
         // ignore storage errors
       }
+      setBitChordPrefs((p) => ({
+        ...p,
+        surfaceTheme: nextTheme === 'light' ? 'light' : p.surfaceTheme === 'light' ? 'dark' : p.surfaceTheme || 'dark',
+      }));
       return { ...prev, theme: nextTheme };
     });
   }, []);
 
-  // Smoothly adapt the entire app's accent color & ambient atmosphere to the currently playing album cover
-  // Debounced slightly so rapid Next/Prev skipping never stalls frames with stale canvas image reads
+  // Extract palette from currently playing cover art (debounced slightly so rapid skips stay 60fps)
   useEffect(() => {
     let cancelled = false;
-    const isDark = settings.theme === 'dark';
     const seed = `${currentTrack.title}-${currentTrack.artist}-${currentTrack.id}`;
     const timer = window.setTimeout(() => {
       void extractAlbumPalette(currentTrack.coverUrl, currentTrack.accentHex, seed).then((palette) => {
         if (cancelled) return;
         setAlbumPalette(palette);
-        applyAlbumThemeToRoot(palette, isDark);
       });
     }, 180);
     return () => {
@@ -987,7 +996,28 @@ function ApuMusicWorkspace() {
     currentTrack.accentHex,
     currentTrack.title,
     currentTrack.artist,
+  ]);
+
+  // Immediately apply Surface Style (Light / Dark / OLED / Bloomee Obsidian) & App Accent Mode (Dynamic / Bloomee / Crimson / Custom)
+  useEffect(() => {
+    const resolvedSurface =
+      settings.theme === 'light'
+        ? 'light'
+        : bitChordPrefs.surfaceTheme && bitChordPrefs.surfaceTheme !== 'light'
+        ? bitChordPrefs.surfaceTheme
+        : 'dark';
+    applyAppThemeToRoot({
+      surfaceTheme: resolvedSurface,
+      accentMode: bitChordPrefs.accentMode || 'dynamic',
+      customAccentHex: bitChordPrefs.customAccentHex || '#38bdf8',
+      albumPalette,
+    });
+  }, [
     settings.theme,
+    bitChordPrefs.surfaceTheme,
+    bitChordPrefs.accentMode,
+    bitChordPrefs.customAccentHex,
+    albumPalette,
   ]);
 
   // Unified Main Search (BitChord / Spotify style): live debounced YouTube Music query with official artists, albums, songs, and videos
@@ -1049,11 +1079,11 @@ function ApuMusicWorkspace() {
             albums: [],
           });
         } else {
-          const effectiveFilter =
-            searchSourceFilter === 'all' && bitChordPrefs.preferMusicOnly ? 'songs' : searchSourceFilter;
+          // Always pass searchSourceFilter as-is ('all' fetches both official songs & fallback videos;
+          // BitChordSearchView displays Official Songs first and shows Video Music only when Songs are empty).
           const resp = await fetch(
             apiUrl(
-              `/api/youtube/search?q=${encodeURIComponent(trimmed)}&filter=${encodeURIComponent(effectiveFilter)}`
+              `/api/youtube/search?q=${encodeURIComponent(trimmed)}&filter=${encodeURIComponent(searchSourceFilter)}`
             ),
             { signal: controller.signal }
           );
@@ -1423,11 +1453,105 @@ function ApuMusicWorkspace() {
     [nativeDownloadedIds]
   );
 
+  const officialAudioCacheRef = useRef<Map<string, YouTubeResultItem | null>>(new Map());
+  const failedVideoIdsByTrackRef = useRef<Map<string, Set<string>>>(new Map());
+  const smartReplacingRef = useRef<Set<string>>(new Set());
+
+  const looksLikeVideoTrack = useCallback((t: Track): boolean => {
+    if (t.source !== 'youtube' || !t.youtubeVideoId) return false;
+    const fmt = (t.formatLabel || '').toLowerCase();
+    const alb = (t.album || '').toLowerCase();
+    if (fmt.includes('video') || alb === 'music video') return true;
+    return /\b(official\s+(music\s+)?video|music\s+video|video\s+song|lyric\s+video|full\s+video|4k\s+video|hd\s+video|mv)\b/i.test(
+      t.title
+    );
+  }, []);
+
+  const resolveOfficialAudioTrack = useCallback(
+    async (candidate: Track): Promise<Track> => {
+      if (
+        !bitChordPrefs.preferMusicOnly ||
+        !isOnline ||
+        effectiveOfflineMode ||
+        candidate.localUri ||
+        downloadedIds.has(candidate.id) ||
+        !looksLikeVideoTrack(candidate) ||
+        !candidate.youtubeVideoId
+      ) {
+        return candidate;
+      }
+
+      const cacheKey = candidate.youtubeVideoId;
+      let resolvedItem: YouTubeResultItem | null | undefined =
+        officialAudioCacheRef.current.get(cacheKey);
+
+      if (resolvedItem === undefined) {
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), 2400);
+        try {
+          const qs = new URLSearchParams({
+            videoId: candidate.youtubeVideoId,
+            title: candidate.title,
+            artist: candidate.artist,
+            duration: String(candidate.duration || 0),
+          });
+          const resp = await fetch(apiUrl(`/api/youtube/resolve-official-audio?${qs.toString()}`), {
+            signal: controller.signal,
+          });
+          if (resp.ok) {
+            const data = await resp.json();
+            const found = data?.track ?? data?.item;
+            resolvedItem = data?.matched && found?.videoId ? (found as YouTubeResultItem) : null;
+          } else {
+            resolvedItem = null;
+          }
+        } catch {
+          resolvedItem = null;
+        } finally {
+          window.clearTimeout(timeoutId);
+        }
+        officialAudioCacheRef.current.set(cacheKey, resolvedItem);
+      }
+
+      if (!resolvedItem || !resolvedItem.videoId || resolvedItem.videoId === candidate.youtubeVideoId) {
+        return candidate;
+      }
+
+      const upgraded: Track = {
+        ...candidate,
+        youtubeVideoId: resolvedItem.videoId,
+        duration: resolvedItem.durationSec || candidate.duration,
+        coverUrl: resolvedItem.thumbnail || candidate.coverUrl,
+        album:
+          resolvedItem.album && resolvedItem.album !== 'Music Video'
+            ? resolvedItem.album
+            : 'Official Audio',
+        formatLabel: 'Official Audio · YouTube Music',
+      };
+
+      setYoutubeTracks((prev) => {
+        const idx = prev.findIndex((x) => x.id === candidate.id);
+        if (idx === -1) return [upgraded, ...prev];
+        const next = [...prev];
+        next[idx] = { ...next[idx], ...upgraded };
+        return next;
+      });
+      return upgraded;
+    },
+    [bitChordPrefs.preferMusicOnly, isOnline, effectiveOfflineMode, downloadedIds, looksLikeVideoTrack]
+  );
+
   // Load & Play Track (Routes cleanly between Native Android Media3 ExoPlayer, Web Audio Engine, and YouTube IFrame Engine)
   const playTrackById = useCallback(
     async (trackId: string, startSec = 0, autoPlay = true, overrideTrack?: Track) => {
-      const target = overrideTrack ?? trackMap.get(trackId);
-      if (!target) return;
+      const initialTarget = overrideTrack ?? trackMap.get(trackId);
+      if (!initialTarget) return;
+
+      // Official Music Audio First: auto-switch music video tracks to verified Official Studio Audio when available
+      const target = await resolveOfficialAudioTrack(initialTarget);
+      if (target.youtubeVideoId && target.youtubeVideoId !== initialTarget.youtubeVideoId) {
+        showToast('Playing Official Studio Audio');
+      }
 
       const isYouTube = target.source === 'youtube' && Boolean(target.youtubeVideoId);
 
@@ -1582,6 +1706,7 @@ function ApuMusicWorkspace() {
     },
     [
       trackMap,
+      resolveOfficialAudioTrack,
       shouldUseNativeMedia3,
       nativeDownloadedIds,
       effectiveOfflineMode,
@@ -1953,6 +2078,138 @@ function ApuMusicWorkspace() {
     clearPlaybackSession();
   }, []);
 
+  // Bloomee-inspired Smart Replace Auto-Recovery (Official Studio Audio first, Video Music fallback only if unavailable)
+  const smartReplaceTrack = useCallback(
+    async (failedTrack: Track, opts?: { manual?: boolean }): Promise<boolean> => {
+      const isManual = Boolean(opts?.manual);
+      if (!isManual && bitChordPrefs.smartReplaceEnabled === false) return false;
+      if (!isOnline || effectiveOfflineMode) {
+        if (isManual) showToast('Connect to the internet to run Smart Replace.');
+        return false;
+      }
+      if (failedTrack.source !== 'youtube' && !failedTrack.youtubeVideoId) {
+        if (isManual) showToast('Smart Replace works on streamed tracks.');
+        return false;
+      }
+      if (smartReplacingRef.current.has(failedTrack.id)) return false;
+
+      let tried = failedVideoIdsByTrackRef.current.get(failedTrack.id);
+      if (!tried) {
+        tried = new Set<string>();
+        failedVideoIdsByTrackRef.current.set(failedTrack.id, tried);
+      }
+      if (failedTrack.youtubeVideoId) {
+        tried.add(failedTrack.youtubeVideoId);
+      }
+      if (!isManual && tried.size > 2) {
+        return false;
+      }
+
+      smartReplacingRef.current.add(failedTrack.id);
+      if (isManual) {
+        showToast(`Finding a clean official stream for "${failedTrack.title}"...`);
+      }
+
+      try {
+        const cleanTitle = failedTrack.title
+          .replace(/\s*[\(\[](official|music|video|lyric|lyrics|audio|hd|4k|full|mv)[^\)\]]*[\)\]]/gi, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const primaryArtist = failedTrack.artist.split(/[,&•·]|feat\.|ft\./i)[0]?.trim() || failedTrack.artist;
+        const query = `${cleanTitle || failedTrack.title} ${primaryArtist}`.trim();
+
+        const pickBestCandidate = (items: YouTubeResultItem[]): YouTubeResultItem | null => {
+          const filtered = items.filter((c) => c.videoId && !tried!.has(c.videoId));
+          if (filtered.length === 0) return null;
+          const targetDur = failedTrack.duration || 0;
+          const scored = filtered
+            .map((c) => {
+              let score = c.isVideo ? 0 : 25;
+              if (targetDur > 30 && c.durationSec > 30) {
+                const diff = Math.abs(c.durationSec - targetDur);
+                if (diff <= 15) score += 20;
+                else if (diff <= 35) score += 10;
+              }
+              const lowTitle = (c.title || '').toLowerCase();
+              if (!/\b(karaoke|8d|slowed|reverb|sped\s+up|nightcore|cover)\b/i.test(lowTitle)) {
+                score += 12;
+              }
+              return { item: c, score };
+            })
+            .sort((a, b) => b.score - a.score);
+          return scored[0]?.item || null;
+        };
+
+        // 1. Official Studio Songs FIRST
+        let replacement: YouTubeResultItem | null = null;
+        const songResp = await fetch(
+          apiUrl(`/api/youtube/search?q=${encodeURIComponent(query)}&filter=songs`)
+        );
+        if (songResp.ok) {
+          const songData = await songResp.json();
+          const songCandidates = Array.isArray(songData.songs)
+            ? (songData.songs as YouTubeResultItem[])
+            : [];
+          replacement = pickBestCandidate(songCandidates);
+        }
+
+        // 2. Fallback to Video Music ONLY if no Official Song candidate worked
+        if (!replacement) {
+          const vidResp = await fetch(
+            apiUrl(`/api/youtube/search?q=${encodeURIComponent(query)}&filter=videos`)
+          );
+          if (vidResp.ok) {
+            const vidData = await vidResp.json();
+            const vidCandidates = [
+              ...(Array.isArray(vidData.songs) ? (vidData.songs as YouTubeResultItem[]) : []),
+              ...(Array.isArray(vidData.videos) ? (vidData.videos as YouTubeResultItem[]) : []),
+            ];
+            replacement = pickBestCandidate(vidCandidates);
+          }
+        }
+
+        if (!replacement?.videoId) {
+          showToast('Smart Replace could not find another working stream.');
+          return false;
+        }
+
+        tried.add(replacement.videoId);
+        const healedTrack: Track = {
+          ...failedTrack,
+          youtubeVideoId: replacement.videoId,
+          duration: replacement.durationSec || failedTrack.duration,
+          coverUrl: replacement.thumbnail || failedTrack.coverUrl,
+          formatLabel: replacement.isVideo
+            ? 'Video Music · Smart Replace'
+            : 'Official Audio · Smart Replace',
+        };
+
+        // Permanently heal this track's YouTube ID in library & saved playlists
+        setYoutubeTracks((prev) => {
+          const idx = prev.findIndex((x) => x.id === failedTrack.id);
+          if (idx === -1) return [healedTrack, ...prev];
+          const next = [...prev];
+          next[idx] = { ...next[idx], ...healedTrack };
+          return next;
+        });
+
+        await playTrackById(failedTrack.id, 0, true, healedTrack);
+        showToast(
+          replacement.isVideo
+            ? `Smart Replace recovered "${failedTrack.title}" (Video Music fallback).`
+            : `Smart Replace recovered "${failedTrack.title}" with Official Audio.`
+        );
+        return true;
+      } catch {
+        showToast('Smart Replace failed — try another track.');
+        return false;
+      } finally {
+        smartReplacingRef.current.delete(failedTrack.id);
+      }
+    },
+    [bitChordPrefs.smartReplaceEnabled, isOnline, effectiveOfflineMode, playTrackById, showToast]
+  );
+
   // Keep latest callbacks in refs for stable YouTube & Native Media3 subscriptions
   const ytHandlersRef = useRef({
     stopAtTrackEnd,
@@ -1962,7 +2219,9 @@ function ApuMusicWorkspace() {
     shuffle,
     automixBeta,
     crossfadeSec: settings.crossfadeSec,
+    trackMap,
     playTrackById,
+    smartReplaceTrack,
     handleNext,
     handlePrev,
     handleTogglePlay,
@@ -1977,7 +2236,9 @@ function ApuMusicWorkspace() {
     shuffle,
     automixBeta,
     crossfadeSec: settings.crossfadeSec,
+    trackMap,
     playTrackById,
+    smartReplaceTrack,
     handleNext,
     handlePrev,
     handleTogglePlay,
@@ -2081,9 +2342,20 @@ function ApuMusicWorkspace() {
       onMediaPrev: () => {
         ytHandlersRef.current.handlePrev();
       },
-      onPlaybackError: (_trackId, message) => {
+      onPlaybackError: (failedTrackId, message) => {
         setIsPlaying(false);
-        ytHandlersRef.current.showToast(`Stream error: ${message}`);
+        const h = ytHandlersRef.current;
+        const targetId = failedTrackId || loadedNativeTrackIdRef.current || h.currentTrackId;
+        const failedTrack = targetId ? h.trackMap.get(targetId) : undefined;
+        if (failedTrack && failedTrack.source === 'youtube') {
+          void h.smartReplaceTrack(failedTrack).then((recovered) => {
+            if (!recovered) {
+              h.showToast(`Stream error: ${message}`);
+            }
+          });
+          return;
+        }
+        h.showToast(`Stream error: ${message}`);
       },
       onDownloadProgress: (id, percent) => {
         if (!id) return;
@@ -2114,8 +2386,6 @@ function ApuMusicWorkspace() {
     }
   }, [isOnline, effectiveOfflineMode]);
 
-  const ytFallbackTriedRef = useRef<Set<string>>(new Set());
-
   useEffect(() => {
     const unsubState = youtubeEngine.subscribeState((ev) => {
       if (!loadedYtTrackIdRef.current) return;
@@ -2130,37 +2400,17 @@ function ApuMusicWorkspace() {
         setIsPlaying(false);
         const h = ytHandlersRef.current;
         const activeId = loadedYtTrackIdRef.current;
-        const failedTrack = trackMap.get(activeId);
-        // Auto-recover if a label Art Track blocks iframe embedding (error 101 / 150)
-        if (
-          failedTrack &&
-          (ev.errorCode === 101 || ev.errorCode === 150 || ev.errorCode === 100) &&
-          !ytFallbackTriedRef.current.has(activeId)
-        ) {
-          ytFallbackTriedRef.current.add(activeId);
-          const q = `${failedTrack.title} ${failedTrack.artist} official video`;
-          void fetch(apiUrl(`/api/youtube/search?q=${encodeURIComponent(q)}&filter=videos`))
-            .then((r) => r.json())
-            .then((data) => {
-              const candidates = [
-                ...(Array.isArray(data.videos) ? data.videos : []),
-                ...(Array.isArray(data.songs) ? data.songs : []),
-              ];
-              const alt = candidates.find(
-                (c: { videoId?: string }) => c.videoId && c.videoId !== failedTrack.youtubeVideoId
-              );
-              if (alt?.videoId && loadedYtTrackIdRef.current === activeId) {
-                void youtubeEngine.loadAndPlay(alt.videoId, 0, true);
-              } else {
-                h.showToast('This stream is restricted — try another track.');
-              }
-            })
-            .catch(() => {
-              h.showToast('This YouTube stream cannot be played embedded — try another result.');
-            });
+        const failedTrack = h.trackMap.get(activeId);
+        // Smart Replace Auto-Recovery: tries Official Studio Audio first, falls back to Video Music only if unavailable
+        if (failedTrack) {
+          void h.smartReplaceTrack(failedTrack).then((recovered) => {
+            if (!recovered) {
+              h.showToast('This stream is unavailable — try another track.');
+            }
+          });
           return;
         }
-        h.showToast('This YouTube video cannot be played embedded — try another stream.');
+        h.showToast('This stream is unavailable — try another result.');
       } else if (ev.state === 'ended') {
         const h = ytHandlersRef.current;
         if (h.stopAtTrackEnd) {
@@ -3103,6 +3353,31 @@ function ApuMusicWorkspace() {
         }
       }
       showToast('Playlist removed.');
+    },
+    [user, settings.offlineMode, showToast]
+  );
+
+  const handleTogglePinPlaylist = useCallback(
+    async (playlistId: string) => {
+      nativeHaptic('light');
+      let updatedPlaylist: UserPlaylist | null = null;
+      let nextPinned = false;
+      setPlaylists((prev) =>
+        prev.map((pl) => {
+          if (pl.id !== playlistId) return pl;
+          nextPinned = !pl.isPinned;
+          updatedPlaylist = {
+            ...pl,
+            isPinned: nextPinned,
+            pinnedAt: nextPinned ? Date.now() : undefined,
+          };
+          return updatedPlaylist;
+        })
+      );
+      if (updatedPlaylist && user && navigator.onLine && !settings.offlineMode) {
+        void saveUserPlaylistToCloud(user.uid, updatedPlaylist).catch(() => {});
+      }
+      showToast(nextPinned ? 'Pinned to Home & top of Library.' : 'Unpinned playlist.');
     },
     [user, settings.offlineMode, showToast]
   );
@@ -5017,7 +5292,7 @@ function ApuMusicWorkspace() {
 
   return (
     <div
-      className={`h-[100dvh] w-full max-w-[100vw] overflow-hidden flex flex-col md:flex-row bg-[#f5f5f7] dark:bg-[#000000] text-[#1d1d1f] dark:text-[#f5f5f7] relative selection:bg-[#fa243c]/30 ${
+      className={`h-[100dvh] w-full max-w-[100vw] overflow-hidden flex flex-col md:flex-row apu-surface-bg text-[#1d1d1f] dark:text-[#f5f5f7] relative selection:bg-[var(--apu-accent)]/30 ${
         bitChordPrefs.fontStyle === 'editorial' ? 'font-serif' : ''
       }`}
     >
@@ -5502,6 +5777,15 @@ function ApuMusicWorkspace() {
                 setExpandedPlaylistId(pl.id);
                 setActiveTab('library');
               }}
+              onPlayPlaylist={(pl) => {
+                const playableIds = pl.trackIds.filter((id) => trackMap.has(id));
+                if (playableIds.length > 0) {
+                  startPlaylistQueueAndPlay(playableIds, playableIds[0], pl.name);
+                } else {
+                  showToast('Syncing playlist tracks — try again in a moment.');
+                }
+              }}
+              onTogglePinPlaylist={(id) => void handleTogglePinPlaylist(id)}
               onOpenLikedSongs={() => {
                 setLibraryFilter('liked');
                 setActiveTab('library');
@@ -5550,6 +5834,8 @@ function ApuMusicWorkspace() {
               savedTrackIds={savedTrackIdSet}
               favoriteArtists={settings.favoriteArtists || []}
               isSignedIn={Boolean(user)}
+              chartCountry={bitChordPrefs.chartCountry || 'IN'}
+              onChangeChartCountry={(code) => handleUpdateBitChordPrefs({ chartCountry: code })}
               onPlayTrack={(track, list) => handlePlayFromSearch(track, list, false)}
               onTogglePlay={() => void handleTogglePlay()}
               onPlayNext={handlePlayNext}
@@ -5721,6 +6007,7 @@ function ApuMusicWorkspace() {
               likedTrackIds={settings.likedTrackIds}
               favoriteArtists={settings.favoriteArtists || []}
               squareVideoThumbnails={bitChordPrefs.squareVideoThumbnails}
+              preferMusicOnly={bitChordPrefs.preferMusicOnly}
               currentTrackId={currentTrack.id}
               isPlaying={isPlaying}
               isOnline={isOnline}
@@ -6201,7 +6488,17 @@ function ApuMusicWorkspace() {
                     </div>
                   ) : (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      {playlists.map((pl) => {
+                      {[...playlists]
+                        .sort((a, b) => {
+                          if (Boolean(a.isPinned) !== Boolean(b.isPinned)) {
+                            return a.isPinned ? -1 : 1;
+                          }
+                          if (a.isPinned && b.isPinned) {
+                            return (b.pinnedAt || 0) - (a.pinnedAt || 0);
+                          }
+                          return 0;
+                        })
+                        .map((pl) => {
                         const resolvedTracks = pl.trackIds
                           .map((id) => trackMap.get(id))
                           .filter((t): t is Track => Boolean(t));
@@ -6214,7 +6511,11 @@ function ApuMusicWorkspace() {
                         return (
                           <div
                             key={pl.id}
-                            className="rounded-3xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#1c1c1e] p-5 flex flex-col justify-between gap-4"
+                            className={`rounded-3xl border bg-white dark:bg-[#1c1c1e] p-5 flex flex-col justify-between gap-4 transition-colors ${
+                              pl.isPinned
+                                ? 'border-[var(--apu-accent)]/45 shadow-sm'
+                                : 'border-zinc-200 dark:border-white/10'
+                            }`}
                           >
                             <div className="flex items-start gap-3.5">
                               {/* Cover Art Mosaic */}
@@ -6295,23 +6596,40 @@ function ApuMusicWorkspace() {
                                 <Download className="w-3.5 h-3.5" />
                                 Offline
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => setShareTarget({ type: 'playlist', playlist: pl })}
-                                className="min-h-[38px] px-3 rounded-xl border border-zinc-200 dark:border-white/10 text-xs font-medium flex items-center gap-1.5 hover:border-[#fa243c]/60"
-                              >
-                                <Share2 className="w-3.5 h-3.5" />
-                                Share
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void handleDeletePlaylist(pl.id)}
-                                className="min-h-[38px] min-w-[38px] ml-auto flex items-center justify-center rounded-xl text-zinc-400 hover:text-red-500"
-                                aria-label={`Delete ${pl.name}`}
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            </div>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleTogglePinPlaylist(pl.id)}
+                                  className={`min-h-[44px] px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                                    pl.isPinned
+                                      ? 'apu-accent-soft border-[var(--apu-accent)]'
+                                      : 'border-zinc-200 dark:border-white/10 hover:border-[var(--apu-accent)]/60'
+                                  }`}
+                                  aria-label={pl.isPinned ? `Unpin ${pl.name}` : `Pin ${pl.name}`}
+                                >
+                                  {pl.isPinned ? (
+                                    <PinOff className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <Pin className="w-3.5 h-3.5" />
+                                  )}
+                                  {pl.isPinned ? 'Pinned' : 'Pin'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setShareTarget({ type: 'playlist', playlist: pl })}
+                                  className="min-h-[44px] px-3 rounded-xl border border-zinc-200 dark:border-white/10 text-xs font-medium flex items-center gap-1.5 hover:border-[var(--apu-accent)]/60"
+                                >
+                                  <Share2 className="w-3.5 h-3.5" />
+                                  Share
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeletePlaylist(pl.id)}
+                                  className="min-h-[44px] min-w-[44px] ml-auto flex items-center justify-center rounded-xl text-zinc-400 hover:text-red-500"
+                                  aria-label={`Delete ${pl.name}`}
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
 
                             {/* Expandable Tracklist Inside Playlist Card */}
                             {isExpanded && (
@@ -6709,8 +7027,14 @@ function ApuMusicWorkspace() {
           )}
         </main>
 
-        {/* Docked Adaptive Bottom Chrome (Mini Player with Inline Quality Picker + Mobile 4-Tab Nav) */}
-        <div className="shrink-0 z-30 w-full relative bg-[#f5f5f7]/96 dark:bg-[#09090b]/96 border-t border-zinc-200/80 dark:border-white/[0.08] pb-[env(safe-area-inset-bottom)]">
+        {/* Docked Adaptive Bottom Chrome (Bloomee Floating Frosted-Glass Mini Player + Mobile 4-Tab Nav) */}
+        <div
+          className={`shrink-0 z-30 w-full relative pb-[env(safe-area-inset-bottom)] ${
+            bitChordPrefs.floatingGlassPlayer !== false
+              ? 'bg-transparent'
+              : 'apu-surface-bg border-t border-zinc-200/80 dark:border-white/[0.08]'
+          }`}
+        >
           {/* Floating Audio Quality Selector Popover directly above Player Bar */}
           {playerQualityMenuOpen && (
             <>
@@ -6753,15 +7077,20 @@ function ApuMusicWorkspace() {
             </>
           )}
 
-          {/* Adaptive Liquid Glass Mini Player */}
-          <div className="px-2.5 pt-2 pb-1.5 md:px-4 md:py-2.5">
+          {/* Bloomee-Style Floating Frosted-Glass Mini Player (or Classic Liquid Glass Dock) */}
+          <div
+            className={
+              bitChordPrefs.floatingGlassPlayer !== false
+                ? 'px-3 pt-1 pb-2 md:px-5 md:py-3'
+                : 'px-2.5 pt-2 pb-1.5 md:px-4 md:py-2.5'
+            }
+          >
             <div
-              className="rounded-2xl liquid-glass border border-zinc-200/80 dark:border-white/12 shadow-[0_8px_24px_rgba(0,0,0,0.14)] dark:shadow-[0_10px_32px_rgba(0,0,0,0.58)] overflow-hidden"
-              style={{
-                borderColor: `rgba(${
-                  settings.theme === 'dark' ? albumPalette.accentRgb : albumPalette.accentLightRgb
-                }, 0.24)`,
-              }}
+              className={
+                bitChordPrefs.floatingGlassPlayer !== false
+                  ? 'rounded-[22px] apu-floating-glass overflow-hidden transition-all duration-300'
+                  : 'rounded-2xl liquid-glass border border-zinc-200/80 dark:border-white/12 shadow-[0_8px_24px_rgba(0,0,0,0.14)] dark:shadow-[0_10px_32px_rgba(0,0,0,0.58)] overflow-hidden'
+              }
             >
               {/* Top 2.5px Album-Adaptive Real-Time Progress Indicator */}
               <div className="h-[2.5px] w-full bg-zinc-200/70 dark:bg-white/10">
@@ -7132,6 +7461,7 @@ function ApuMusicWorkspace() {
           setActiveTab('jam');
         }}
         onStartRadio={() => void handleStartSongRadio(currentTrack)}
+        onSmartReplaceTrack={(t) => void smartReplaceTrack(t, { manual: true })}
         onOpenPitchLab={() => setPitchLabOpen(true)}
         onOpenCarMode={() => setCarModeOpen(true)}
         onOpenRingtoneMaker={() => setActiveTab('ringtone')}

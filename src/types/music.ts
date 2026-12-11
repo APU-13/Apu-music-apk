@@ -4,6 +4,43 @@ export type AdaptiveEnvMode = 'off' | 'quiet' | 'commute' | 'office' | 'gym' | '
 
 export type ThemeMode = 'dark' | 'light';
 
+export type SurfaceThemeMode = 'dark' | 'light' | 'oled' | 'bloomee';
+
+export type AccentThemeMode = 'dynamic' | 'bloomee' | 'crimson' | 'custom';
+
+export type ChartCountryCode =
+  | 'IN'
+  | 'US'
+  | 'GB'
+  | 'KR'
+  | 'JP'
+  | 'BR'
+  | 'DE'
+  | 'FR'
+  | 'AU'
+  | 'CA'
+  | 'ZZ';
+
+export interface ChartCountryOption {
+  code: ChartCountryCode;
+  name: string;
+  shortLabel: string;
+}
+
+export const CHART_COUNTRIES: ChartCountryOption[] = [
+  { code: 'IN', name: 'India', shortLabel: 'India' },
+  { code: 'US', name: 'United States', shortLabel: 'US' },
+  { code: 'GB', name: 'United Kingdom', shortLabel: 'UK' },
+  { code: 'KR', name: 'South Korea', shortLabel: 'Korea' },
+  { code: 'JP', name: 'Japan', shortLabel: 'Japan' },
+  { code: 'BR', name: 'Brazil', shortLabel: 'Brazil' },
+  { code: 'DE', name: 'Germany', shortLabel: 'Germany' },
+  { code: 'FR', name: 'France', shortLabel: 'France' },
+  { code: 'AU', name: 'Australia', shortLabel: 'Australia' },
+  { code: 'CA', name: 'Canada', shortLabel: 'Canada' },
+  { code: 'ZZ', name: 'Worldwide', shortLabel: 'Global' },
+];
+
 export type PlayerThemeMode = 'default' | 'simple' | 'legacy';
 
 export type AudioQualityTier = 'lossless' | 'high' | 'medium' | 'low';
@@ -129,6 +166,14 @@ export interface BitChordPreferences {
   karaokeVocalCut?: number; // 0 to 1
   headphoneAutoEq?: boolean;
   activeHeadphoneProfileId?: string;
+
+  // Bloomee-inspired Theme Studio, Smart Replace & Regional Charts
+  surfaceTheme?: SurfaceThemeMode;
+  accentMode?: AccentThemeMode;
+  customAccentHex?: string;
+  floatingGlassPlayer?: boolean;
+  smartReplaceEnabled?: boolean;
+  chartCountry?: ChartCountryCode;
 }
 
 export interface TrackTagOverride {
@@ -237,6 +282,8 @@ export interface UserPlaylist {
   trackIds: string[];
   isOfflineSynced: boolean;
   createdAt?: number;
+  isPinned?: boolean;
+  pinnedAt?: number;
 }
 
 export interface DeviceSession {

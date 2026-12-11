@@ -8,6 +8,8 @@ import {
   ListPlus,
   Loader2,
   Pause,
+  Pin,
+  PinOff,
   Play,
   Plus,
   RefreshCw,
@@ -99,6 +101,8 @@ interface BitChordHomeViewProps {
   onSignIn?: () => void;
   onRefreshGoogleSync?: () => void;
   onOpenPlaylist?: (playlist: UserPlaylist) => void;
+  onPlayPlaylist?: (playlist: UserPlaylist) => void;
+  onTogglePinPlaylist?: (playlistId: string) => void;
   onOpenLikedSongs?: () => void;
   resumeCheckpoint?: SavedPlaybackSession | null;
   onResumeLastSession?: () => void;
@@ -256,11 +260,20 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
   onSignIn,
   onRefreshGoogleSync,
   onOpenPlaylist,
+  onPlayPlaylist,
+  onTogglePinPlaylist,
   onOpenLikedSongs,
   resumeCheckpoint,
   onResumeLastSession,
   onDismissResumeCard,
 }) => {
+  const pinnedPlaylists = useMemo(
+    () =>
+      playlists
+        .filter((p) => Boolean(p.isPinned))
+        .sort((a, b) => (b.pinnedAt || 0) - (a.pinnedAt || 0)),
+    [playlists]
+  );
   const [greeting, setGreeting] = useState<string>(() => getGreeting());
   const [quoteDeck, setQuoteDeck] = useState<QuoteDeckState>(() => loadOrAdvanceQuoteDeck(false));
   const [chips, setChips] = useState<HomeMoodChip[]>([]);
@@ -988,6 +1001,92 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
               </button>
             </div>
           )
+        )}
+
+        {/* PINNED PLAYLISTS QUICK-ACCESS STRIP (Hidden when none are pinned) */}
+        {pinnedPlaylists.length > 0 && (
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 flex items-center gap-1.5">
+                <Pin className="w-3.5 h-3.5 apu-accent-text" />
+                Pinned Playlists
+              </p>
+              <span className="text-[11px] font-mono text-zinc-400">
+                {pinnedPlaylists.length} pinned
+              </span>
+            </div>
+            <div className="flex items-stretch gap-3 overflow-x-auto pb-1 -mx-1 px-1">
+              {pinnedPlaylists.map((pl) => {
+                const resolvedTracks = pl.trackIds
+                  .map((id) => trackMap.get(id))
+                  .filter((t): t is Track => Boolean(t));
+                const cover = resolvedTracks[0]?.coverUrl;
+                const count = resolvedTracks.length || pl.trackIds.length;
+                return (
+                  <div
+                    key={`pinned-home-${pl.id}`}
+                    className="shrink-0 w-[238px] rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#16161a] p-2.5 flex items-center gap-2.5 shadow-sm transition-colors hover:border-zinc-300 dark:hover:border-white/20"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onOpenPlaylist?.(pl)}
+                      className="flex items-center gap-2.5 flex-1 min-w-0 text-left"
+                    >
+                      {cover ? (
+                        <img
+                          src={cover}
+                          alt={pl.name}
+                          referrerPolicy="no-referrer"
+                          className="w-11 h-11 rounded-xl object-cover shrink-0 shadow-sm"
+                        />
+                      ) : (
+                        <div
+                          className="w-11 h-11 rounded-xl shrink-0 flex items-center justify-center text-white font-display font-bold text-sm shadow-sm"
+                          style={{ backgroundColor: pl.accentColor || 'var(--apu-accent)' }}
+                        >
+                          {pl.name.slice(0, 1).toUpperCase()}
+                        </div>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-display font-bold truncate">{pl.name}</p>
+                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate mt-0.5">
+                          {count} {count === 1 ? 'song' : 'songs'}
+                        </p>
+                      </div>
+                    </button>
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      {resolvedTracks.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onPlayPlaylist
+                              ? onPlayPlaylist(pl)
+                              : onPlayTrack(resolvedTracks[0], resolvedTracks)
+                          }
+                          className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center apu-accent-text hover:bg-zinc-100 dark:hover:bg-white/[0.08] transition-colors"
+                          aria-label={`Play ${pl.name}`}
+                          title={`Play ${pl.name}`}
+                        >
+                          <Play className="w-4 h-4 fill-current" />
+                        </button>
+                      )}
+                      {onTogglePinPlaylist && (
+                        <button
+                          type="button"
+                          onClick={() => onTogglePinPlaylist(pl.id)}
+                          className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-zinc-400 hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-white/[0.08] transition-colors"
+                          aria-label={`Unpin ${pl.name}`}
+                          title="Unpin from Home"
+                        >
+                          <PinOff className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
         )}
 
         {/* Horizontal Mood Filter Chips */}

@@ -12,6 +12,7 @@ import {
   directFetchSuggest,
   directFetchTrack,
   directFetchUpNext,
+  directResolveOfficialAudio,
   directScrobbleListenBrainz,
   directSearchYouTubeMusic,
   type NativeHttpOptions,
@@ -313,8 +314,18 @@ export function installNativeFetchBridge(): void {
         }
 
         if (path === '/api/youtube/charts') {
-          const chartType = params.get('type') || 'india-top50';
-          const data = await directFetchCharts(nativeHttp, chartType);
+          const chartType = params.get('type') || 'regional-top50';
+          const country = params.get('country') || 'IN';
+          const data = await directFetchCharts(nativeHttp, chartType, country);
+          return jsonResponse(data);
+        }
+
+        if (path === '/api/youtube/resolve-official-audio') {
+          const title = params.get('title') || '';
+          const artist = params.get('artist') || '';
+          const videoId = params.get('videoId') || '';
+          const duration = Number(params.get('duration') || 0);
+          const data = await directResolveOfficialAudio(nativeHttp, title, artist, videoId, duration);
           return jsonResponse(data);
         }
 
@@ -379,7 +390,8 @@ export function installNativeFetchBridge(): void {
           const title = params.get('title') || '';
           const artist = params.get('artist') || '';
           const album = params.get('album') || '';
-          const data = await directFetchAppleMotionCover(nativeHttp, title, artist, album);
+          const videoId = params.get('videoId') || '';
+          const data = await directFetchAppleMotionCover(nativeHttp, title, artist, album, videoId);
           return jsonResponse(data);
         }
 

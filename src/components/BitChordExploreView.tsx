@@ -20,8 +20,14 @@ import {
   Wand2,
   WifiOff,
   Zap,
+  Film,
 } from 'lucide-react';
-import type { FavoriteArtist, Track } from '../types/music';
+import {
+  CHART_COUNTRIES,
+  type ChartCountryCode,
+  type FavoriteArtist,
+  type Track,
+} from '../types/music';
 import { apiUrl } from '../utils/apiBase';
 import { ytItemToTrack, type YouTubeResultItem } from './YouTubeStreamView';
 
@@ -86,6 +92,8 @@ interface BitChordExploreViewProps {
   savedTrackIds: Set<string>;
   favoriteArtists?: FavoriteArtist[];
   isSignedIn?: boolean;
+  chartCountry?: ChartCountryCode;
+  onChangeChartCountry?: (code: ChartCountryCode) => void;
   onPlayTrack: (track: Track, queueList: Track[]) => void;
   onTogglePlay: () => void;
   onPlayNext: (track: Track) => void;
@@ -109,68 +117,138 @@ interface ChartCardConfig {
   icon: React.ComponentType<{ className?: string }>;
 }
 
-const TRENDING_CHART_CARDS: ChartCardConfig[] = [
-  {
-    id: 'india-top50',
-    label: 'Trending in India',
-    shortLabel: 'India Top 50',
-    badge: 'Top 50 · India',
-    subtitle: 'Live YouTube India chartbusters updated daily',
-    shortSubtitle: 'Daily India chartbusters',
-    kind: 'songs',
-    from: '#ea580c',
-    to: '#be123c',
-    icon: Flame,
-  },
-  {
-    id: 'global-top50',
-    label: 'Trending Globally',
-    shortLabel: 'Global Top 50',
-    badge: 'Top 50 · World',
-    subtitle: 'Most played songs across the world right now',
-    shortSubtitle: 'Worldwide top hits',
-    kind: 'songs',
-    from: '#2563eb',
-    to: '#4f46e5',
-    icon: Globe2,
-  },
-  {
-    id: 'shorts-top50',
-    label: 'YouTube Shorts Hits',
-    shortLabel: 'Shorts Top 50',
-    badge: 'Viral · Shorts',
-    subtitle: '50 viral tracks blowing up on Shorts & Reels',
-    shortSubtitle: 'Viral Shorts & Reels',
-    kind: 'songs',
-    from: '#db2777',
-    to: '#9333ea',
-    icon: Zap,
-  },
-  {
-    id: 'artists-india',
-    label: 'Top Artists · India',
-    shortLabel: 'Top Artists · IN',
-    badge: 'Artists · India',
-    subtitle: 'India’s biggest charting singers & composers',
-    shortSubtitle: 'Biggest Indian stars',
-    kind: 'artists',
-    from: '#d97706',
-    to: '#b91c1c',
-    icon: TrendingUp,
-  },
-  {
-    id: 'artists-global',
-    label: 'Top Artists · Global',
-    shortLabel: 'Global Artists',
-    badge: 'Artists · World',
-    subtitle: 'Worldwide top streamed artists on YouTube Music',
-    shortSubtitle: 'Top streamed icons',
-    kind: 'artists',
-    from: '#059669',
-    to: '#0f766e',
-    icon: Award,
-  },
-];
+function buildChartCardsForCountry(countryCode: ChartCountryCode): ChartCardConfig[] {
+  const country = CHART_COUNTRIES.find((c) => c.code === countryCode) || CHART_COUNTRIES[0];
+  const isGlobal = country.code === 'ZZ';
+
+  if (isGlobal) {
+    return [
+      {
+        id: 'global-top50',
+        label: 'Trending Globally',
+        shortLabel: 'Global Top 50',
+        badge: 'Top 50 · Global',
+        subtitle: 'Most played songs across the world right now',
+        shortSubtitle: 'Worldwide top hits',
+        kind: 'songs',
+        from: '#2563eb',
+        to: '#4f46e5',
+        icon: Globe2,
+      },
+      {
+        id: 'regional-videos',
+        label: 'Global Music Videos',
+        shortLabel: 'Global Videos',
+        badge: 'Videos · Global',
+        subtitle: 'Top music videos globally · Plays official studio audio first',
+        shortSubtitle: 'Top global video hits',
+        kind: 'songs',
+        from: '#ea580c',
+        to: '#be123c',
+        icon: Film,
+      },
+      {
+        id: 'shorts-top50',
+        label: 'YouTube Shorts Hits',
+        shortLabel: 'Shorts Top 50',
+        badge: 'Viral · Shorts',
+        subtitle: '50 viral tracks blowing up on Shorts & Reels',
+        shortSubtitle: 'Viral Shorts & Reels',
+        kind: 'songs',
+        from: '#db2777',
+        to: '#9333ea',
+        icon: Zap,
+      },
+      {
+        id: 'artists-global',
+        label: 'Top Artists · Global',
+        shortLabel: 'Global Artists',
+        badge: 'Artists · Global',
+        subtitle: 'Worldwide top streamed artists on YouTube Music',
+        shortSubtitle: 'Top streamed icons',
+        kind: 'artists',
+        from: '#059669',
+        to: '#0f766e',
+        icon: Award,
+      },
+    ];
+  }
+
+  return [
+    {
+      id: 'regional-top50',
+      label: `Trending in ${country.name}`,
+      shortLabel: `${country.shortLabel} Top 50`,
+      badge: `Top 50 · ${country.name}`,
+      subtitle: `Live YouTube Music ${country.name} chartbusters updated daily`,
+      shortSubtitle: `Daily ${country.shortLabel} hits`,
+      kind: 'songs',
+      from: '#ea580c',
+      to: '#be123c',
+      icon: Flame,
+    },
+    {
+      id: 'global-top50',
+      label: 'Trending Globally',
+      shortLabel: 'Global Top 50',
+      badge: 'Top 50 · World',
+      subtitle: 'Most played songs across the world right now',
+      shortSubtitle: 'Worldwide top hits',
+      kind: 'songs',
+      from: '#2563eb',
+      to: '#4f46e5',
+      icon: Globe2,
+    },
+    {
+      id: 'shorts-top50',
+      label: 'YouTube Shorts Hits',
+      shortLabel: 'Shorts Top 50',
+      badge: 'Viral · Shorts',
+      subtitle: '50 viral tracks blowing up on Shorts & Reels',
+      shortSubtitle: 'Viral Shorts & Reels',
+      kind: 'songs',
+      from: '#db2777',
+      to: '#9333ea',
+      icon: Zap,
+    },
+    {
+      id: 'regional-videos',
+      label: `Top Music Videos · ${country.name}`,
+      shortLabel: `${country.shortLabel} Videos`,
+      badge: `Videos · ${country.shortLabel}`,
+      subtitle: `Top charting music videos in ${country.name} · Official audio plays first`,
+      shortSubtitle: `${country.shortLabel} video chart`,
+      kind: 'songs',
+      from: '#0284c7',
+      to: '#7c3aed',
+      icon: Film,
+    },
+    {
+      id: 'artists-regional',
+      label: `Top Artists · ${country.name}`,
+      shortLabel: `Artists · ${country.shortLabel}`,
+      badge: `Artists · ${country.name}`,
+      subtitle: `${country.name}’s biggest charting singers & artists`,
+      shortSubtitle: `Top ${country.shortLabel} stars`,
+      kind: 'artists',
+      from: '#d97706',
+      to: '#b91c1c',
+      icon: TrendingUp,
+    },
+    {
+      id: 'artists-global',
+      label: 'Top Artists · Global',
+      shortLabel: 'Global Artists',
+      badge: 'Artists · World',
+      subtitle: 'Worldwide top streamed artists on YouTube Music',
+      shortSubtitle: 'Top streamed icons',
+      kind: 'artists',
+      from: '#059669',
+      to: '#0f766e',
+      icon: Award,
+    },
+  ];
+}
 
 interface LanguageAtlasCard {
   id: string;
@@ -322,8 +400,8 @@ const FALLBACK_EXPLORE_GROUPS: ExploreGroup[] = [
   },
 ];
 
-// Module-level preview cover cache so reopening Explore is instant with zero network lag
-let cachedChartPreviews: Record<string, string[]> | null = null;
+// Module-level preview cover cache keyed by country so reopening Explore is instant
+const cachedChartPreviewsByCountry = new Map<string, Record<string, string[]>>();
 
 function fmtTime(sec: number): string {
   const safe = Math.max(0, Math.floor(sec || 0));
@@ -338,6 +416,8 @@ export const BitChordExploreView: React.FC<BitChordExploreViewProps> = ({
   savedTrackIds,
   favoriteArtists = [],
   isSignedIn = false,
+  chartCountry = 'IN',
+  onChangeChartCountry,
   onPlayTrack,
   onTogglePlay,
   onPlayNext,
@@ -350,7 +430,7 @@ export const BitChordExploreView: React.FC<BitChordExploreViewProps> = ({
   const [groups, setGroups] = useState<ExploreGroup[]>([]);
   const [loading, setLoading] = useState(false);
   const [chartPreviews, setChartPreviews] = useState<Record<string, string[]>>(
-    () => cachedChartPreviews || {}
+    () => cachedChartPreviewsByCountry.get(chartCountry) || {}
   );
   const [langFilter, setLangFilter] = useState<'all' | 'indian' | 'global'>('all');
   const [chartDetail, setChartDetail] = useState<ChartDetailState | null>(null);
@@ -359,6 +439,10 @@ export const BitChordExploreView: React.FC<BitChordExploreViewProps> = ({
   const [categoryLoading, setCategoryLoading] = useState(false);
   const [playlistDetail, setPlaylistDetail] = useState<BrowsePlaylistDetail | null>(null);
   const [playlistLoading, setPlaylistLoading] = useState(false);
+
+  const activeChartCards = buildChartCardsForCountry(chartCountry);
+  const selectedCountryMeta =
+    CHART_COUNTRIES.find((c) => c.code === chartCountry) || CHART_COUNTRIES[0];
 
   useEffect(() => {
     if (!isOnline || effectiveOfflineMode) return;
@@ -386,14 +470,21 @@ export const BitChordExploreView: React.FC<BitChordExploreViewProps> = ({
   }, [isOnline, effectiveOfflineMode]);
 
   useEffect(() => {
-    if (!isOnline || effectiveOfflineMode || cachedChartPreviews) return;
+    if (!isOnline || effectiveOfflineMode) return;
+    const cached = cachedChartPreviewsByCountry.get(chartCountry);
+    if (cached) {
+      setChartPreviews(cached);
+      return;
+    }
+    setChartPreviews({});
     let cancelled = false;
-    fetch(apiUrl('/api/youtube/charts?type=previews'))
+    fetch(apiUrl(`/api/youtube/charts?type=previews&country=${encodeURIComponent(chartCountry)}`))
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (cancelled || !data || !data.previews || typeof data.previews !== 'object') return;
-        cachedChartPreviews = data.previews as Record<string, string[]>;
-        setChartPreviews(cachedChartPreviews);
+        const previews = data.previews as Record<string, string[]>;
+        cachedChartPreviewsByCountry.set(chartCountry, previews);
+        setChartPreviews(previews);
       })
       .catch(() => {
         // Fallback artwork deck renders automatically when previews are unavailable
@@ -401,7 +492,7 @@ export const BitChordExploreView: React.FC<BitChordExploreViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isOnline, effectiveOfflineMode]);
+  }, [isOnline, effectiveOfflineMode, chartCountry]);
 
   const handleOpenChart = async (
     chartId: string,
@@ -423,7 +514,11 @@ export const BitChordExploreView: React.FC<BitChordExploreViewProps> = ({
       artists: [],
     });
     try {
-      const resp = await fetch(apiUrl(`/api/youtube/charts?type=${encodeURIComponent(chartId)}`));
+      const resp = await fetch(
+        apiUrl(
+          `/api/youtube/charts?type=${encodeURIComponent(chartId)}&country=${encodeURIComponent(chartCountry)}`
+        )
+      );
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || 'Could not load chart.');
       const songs = Array.isArray(data.songs)
@@ -1067,7 +1162,7 @@ export const BitChordExploreView: React.FC<BitChordExploreViewProps> = ({
         <button
           type="button"
           onClick={onOpenMoodMix}
-          className="min-h-[44px] px-5 rounded-xl bg-[#fa2d48] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 hover:bg-[#e11d38] transition-colors whitespace-nowrap shrink-0"
+          className="min-h-[44px] px-5 rounded-xl apu-accent-bg text-white text-sm font-semibold inline-flex items-center justify-center gap-2 hover:opacity-95 transition-opacity whitespace-nowrap shrink-0"
         >
           <Wand2 className="w-4 h-4" />
           Custom Mood Mix
@@ -1119,36 +1214,71 @@ export const BitChordExploreView: React.FC<BitChordExploreViewProps> = ({
         </div>
       ) : (
         <div className="space-y-10">
-          {/* 1. COMPACT MULTI-COVER TRENDING CHARTS & TOP ARTISTS */}
+          {/* 1. COMPACT MULTI-COVER TRENDING CHARTS & TOP ARTISTS + COUNTRY SWITCHER */}
           <section className="space-y-3.5">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
               <div>
                 <h2 className="text-xl font-display font-bold tracking-tight">
                   Trending Charts &amp; Top Artists
                 </h2>
                 <p className="text-xs text-zinc-500 dark:text-[#8e8e93] mt-0.5">
-                  Live YouTube Music trends · Tap any deck to open Top 50
+                  Showing {selectedCountryMeta.name} &amp; Global charts · Tap any deck to open Top 50
                 </p>
               </div>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-              {TRENDING_CHART_CARDS.map((card, cardIdx) => {
+            {/* Regional Country Switcher Bar */}
+            {onChangeChartCountry && (
+              <div
+                className="flex items-center gap-2 overflow-x-auto pb-1 -mx-1 px-1"
+                role="tablist"
+                aria-label="Chart Country Region"
+              >
+                {CHART_COUNTRIES.map((country) => {
+                  const active = country.code === chartCountry;
+                  return (
+                    <button
+                      key={country.code}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => onChangeChartCountry(country.code)}
+                      className={`min-h-[44px] px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all border ${
+                        active
+                          ? 'apu-accent-bg text-white border-transparent shadow-sm'
+                          : 'bg-white dark:bg-[#16161a] text-zinc-700 dark:text-zinc-300 border-zinc-200/80 dark:border-white/[0.08] hover:border-zinc-300 dark:hover:border-white/20'
+                      }`}
+                    >
+                      <span className="font-mono text-[10px] opacity-75">
+                        {country.code === 'ZZ' ? 'GLB' : country.code}
+                      </span>
+                      <span>{country.shortLabel}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            <div
+              className={`grid gap-3 ${
+                activeChartCards.length === 4
+                  ? 'grid-cols-2 sm:grid-cols-2 lg:grid-cols-4'
+                  : 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-6'
+              }`}
+            >
+              {activeChartCards.map((card) => {
                 const Icon = card.icon;
                 const covers = (chartPreviews[card.id] || []).filter(Boolean);
-                const isLastOddMobile = cardIdx === TRENDING_CHART_CARDS.length - 1;
-                const displayCovers = isLastOddMobile ? covers.slice(0, 4) : covers.slice(0, 3);
+                const displayCovers = covers.slice(0, 3);
 
                 return (
                   <button
-                    key={card.id}
+                    key={`${chartCountry}-${card.id}`}
                     type="button"
                     onClick={() =>
                       void handleOpenChart(card.id, card.label, card.subtitle, card.from, card.to)
                     }
-                    className={`group relative min-h-[146px] p-3.5 rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#16161a] hover:border-zinc-300 dark:hover:border-white/25 text-left overflow-hidden transition-transform duration-200 hover:-translate-y-0.5 active:scale-[0.98] flex flex-col justify-between ${
-                      isLastOddMobile ? 'col-span-2 sm:col-span-1' : ''
-                    }`}
+                    className="group relative min-h-[146px] p-3.5 rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#16161a] hover:border-zinc-300 dark:hover:border-white/25 text-left overflow-hidden transition-transform duration-200 hover:-translate-y-0.5 active:scale-[0.98] flex flex-col justify-between"
                     style={{
                       backgroundImage: `radial-gradient(circle at 88% 14%, ${card.from}36 0%, ${card.to}14 48%, transparent 74%)`,
                     }}

@@ -68,6 +68,7 @@ interface BitChordSearchViewProps {
   likedTrackIds: string[];
   favoriteArtists: FavoriteArtist[];
   squareVideoThumbnails?: boolean;
+  preferMusicOnly?: boolean;
   currentTrackId: string;
   isPlaying: boolean;
   isOnline: boolean;
@@ -186,6 +187,7 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
   likedTrackIds,
   favoriteArtists,
   squareVideoThumbnails = false,
+  preferMusicOnly = true,
   currentTrackId,
   isPlaying,
   isOnline,
@@ -225,6 +227,22 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
 
   const trimmedQuery = query.trim();
   const { topResult, songs, videos, artists, albums } = searchData;
+  const effectiveTopResult: YtMusicTopResult | null =
+    preferMusicOnly && topResult?.type === 'video' && songs[0]
+      ? {
+          type: 'song',
+          title: songs[0].title,
+          subtitle: `Song · ${songs[0].artist}`,
+          thumbnail: songs[0].coverUrl,
+          videoId: songs[0].youtubeVideoId,
+          artist: songs[0].artist,
+          album: songs[0].album,
+          durationSec: songs[0].duration,
+        }
+      : topResult;
+  const isVideoFallbackInAll = preferMusicOnly && filter === 'all' && songs.length === 0 && videos.length > 0;
+  const shouldShowVideosSection =
+    filter === 'videos' || (filter === 'all' && (!preferMusicOnly || isVideoFallbackInAll));
 
   useEffect(() => {
     try {
@@ -508,39 +526,41 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
 
   // Play top result directly (if Artist, plays their top songs!)
   const handlePlayTopResult = () => {
-    if (!topResult) return;
-    if (topResult.type === 'artist') {
+    if (!effectiveTopResult) return;
+    if (effectiveTopResult.type === 'artist') {
       const artistSongs =
-        topResult.topSongs && topResult.topSongs.length > 0
-          ? topResult.topSongs.map(ytItemToTrack)
+        effectiveTopResult.topSongs && effectiveTopResult.topSongs.length > 0
+          ? effectiveTopResult.topSongs.map(ytItemToTrack)
           : songs;
       if (artistSongs.length > 0) {
         onPlayTrack(artistSongs[0], artistSongs, false);
-      } else if (topResult.browseId) {
-        void handleOpenBrowse(topResult.browseId, topResult.title);
+      } else if (effectiveTopResult.browseId) {
+        void handleOpenBrowse(effectiveTopResult.browseId, effectiveTopResult.title);
       }
       return;
     }
-    if (topResult.type === 'album' && topResult.browseId) {
-      void handleOpenBrowse(topResult.browseId, topResult.title);
+    if (effectiveTopResult.type === 'album' && effectiveTopResult.browseId) {
+      void handleOpenBrowse(effectiveTopResult.browseId, effectiveTopResult.title);
       return;
     }
-    if (topResult.videoId) {
+    if (effectiveTopResult.videoId) {
       const matched =
-        songs.find((s) => s.youtubeVideoId === topResult.videoId) ||
-        videos.find((v) => v.youtubeVideoId === topResult.videoId) ||
+        songs.find((s) => s.youtubeVideoId === effectiveTopResult.videoId) ||
+        videos.find((v) => v.youtubeVideoId === effectiveTopResult.videoId) ||
         ytItemToTrack({
-          videoId: topResult.videoId,
-          title: topResult.title,
-          artist: topResult.artist || 'YouTube Music',
-          album: topResult.album,
-          durationSec: topResult.durationSec || 210,
-          thumbnail: topResult.thumbnail,
-          isVideo: topResult.type === 'video',
+          videoId: effectiveTopResult.videoId,
+          title: effectiveTopResult.title,
+          artist: effectiveTopResult.artist || 'YouTube Music',
+          album: effectiveTopResult.album,
+          durationSec: effectiveTopResult.durationSec || 210,
+          thumbnail: effectiveTopResult.thumbnail,
+          isVideo: effectiveTopResult.type === 'video',
         });
-      onPlayTrack(matched, [matched], topResult.type === 'video');
+      onPlayTrack(matched, [matched], !preferMusicOnly && effectiveTopResult.type === 'video');
     } else if (songs[0]) {
       onPlayTrack(songs[0], [songs[0]], false);
+    } else if (videos[0]) {
+      onPlayTrack(videos[0], [videos[0]], false);
     }
   };
 
@@ -1090,7 +1110,7 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
                   onClick={() => onChangeFilter(tab.id)}
                   className={`min-h-[36px] px-4 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                     active
-                      ? 'bg-[#fa243c] text-white shadow-sm'
+                      ? 'apu-accent-bg text-white shadow-sm'
                       : 'bg-zinc-200/75 dark:bg-[#1c1c1e] text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-[#2c2c2e]'
                   }`}
                 >
@@ -1202,7 +1222,7 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
               {/* Top Result Card (Artist with circular photo when searching an artist, Song/Album card otherwise) */}
               <div className="lg:col-span-5 space-y-3">
                 <h3 className="text-lg font-display font-bold tracking-tight">Top Result</h3>
-                {ytLoading && !topResult && songs.length === 0 ? (
+                {ytLoading && !effectiveTopResult && songs.length === 0 ? (
                   <div className="rounded-3xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-6 h-[256px] animate-pulse flex flex-col justify-between">
                     <div className="w-24 h-24 rounded-full bg-zinc-200 dark:bg-white/10" />
                     <div className="space-y-2">
@@ -1210,12 +1230,12 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
                       <div className="h-4 w-1/2 rounded-lg bg-zinc-200 dark:bg-white/10" />
                     </div>
                   </div>
-                ) : topResult ? (
-                  <div className="group relative rounded-3xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] hover:border-[#fa243c]/40 p-6 space-y-5 shadow-sm transition-colors">
+                ) : effectiveTopResult ? (
+                  <div className="group relative rounded-3xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#1c1c1e] p-6 space-y-5 shadow-sm transition-colors">
                     <div
                       onClick={() => {
-                        if ((topResult.type === 'artist' || topResult.type === 'album') && topResult.browseId) {
-                          void handleOpenBrowse(topResult.browseId, topResult.title);
+                        if ((effectiveTopResult.type === 'artist' || effectiveTopResult.type === 'album') && effectiveTopResult.browseId) {
+                          void handleOpenBrowse(effectiveTopResult.browseId, effectiveTopResult.title);
                         } else {
                           handlePlayTopResult();
                         }
@@ -1223,19 +1243,19 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
                       className="cursor-pointer space-y-4"
                     >
                       <img
-                        src={topResult.thumbnail}
-                        alt={topResult.title}
+                        src={effectiveTopResult.thumbnail}
+                        alt={effectiveTopResult.title}
                         referrerPolicy="no-referrer"
                         className={`w-28 h-28 object-cover shadow-xl bg-zinc-900 ${
-                          topResult.type === 'artist' ? 'rounded-full' : 'rounded-2xl'
+                          effectiveTopResult.type === 'artist' ? 'rounded-full' : 'rounded-2xl'
                         }`}
                       />
                       <div className="space-y-1">
                         <h4 className="text-2xl sm:text-3xl font-display font-bold tracking-tight line-clamp-2">
-                          {topResult.title}
+                          {effectiveTopResult.title}
                         </h4>
                         <p className="text-sm text-zinc-500 dark:text-zinc-400">
-                          {topResult.subtitle || (topResult.type === 'artist' ? 'Artist' : 'Song · YouTube Music')}
+                          {effectiveTopResult.subtitle || (effectiveTopResult.type === 'artist' ? 'Artist' : 'Song · Official Audio')}
                         </p>
                       </div>
                     </div>
@@ -1244,47 +1264,47 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
                       <button
                         type="button"
                         onClick={handlePlayTopResult}
-                        className="min-h-[42px] px-5 rounded-xl bg-[#fa243c] hover:bg-[#e61e35] text-white font-semibold text-sm flex items-center gap-2 transition-colors shadow-md shadow-[#fa243c]/20 whitespace-nowrap shrink-0"
+                        className="min-h-[44px] px-5 rounded-xl apu-accent-bg hover:opacity-95 text-white font-semibold text-sm flex items-center gap-2 transition-opacity shadow-md whitespace-nowrap shrink-0"
                       >
                         <Play className="w-4 h-4 fill-current" />
-                        {topResult.type === 'artist' ? 'Play Top Songs' : 'Play'}
+                        {effectiveTopResult.type === 'artist' ? 'Play Top Songs' : 'Play'}
                       </button>
 
-                      {(topResult.type === 'artist' || topResult.type === 'album') && topResult.browseId && (
+                      {(effectiveTopResult.type === 'artist' || effectiveTopResult.type === 'album') && effectiveTopResult.browseId && (
                         <button
                           type="button"
-                          onClick={() => void handleOpenBrowse(topResult.browseId!, topResult.title)}
-                          className="min-h-[42px] px-4 rounded-xl bg-zinc-100 dark:bg-[#2c2c2e] hover:bg-zinc-200 dark:hover:bg-white/15 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                          onClick={() => void handleOpenBrowse(effectiveTopResult.browseId!, effectiveTopResult.title)}
+                          className="min-h-[44px] px-4 rounded-xl bg-zinc-100 dark:bg-[#2c2c2e] hover:bg-zinc-200 dark:hover:bg-white/15 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
                         >
-                          {topResult.type === 'artist' ? 'View Artist' : 'View Album'}
+                          {effectiveTopResult.type === 'artist' ? 'View Artist' : 'View Album'}
                           <ChevronRight className="w-3.5 h-3.5" />
                         </button>
                       )}
 
-                      {topResult.type === 'artist' && (
+                      {effectiveTopResult.type === 'artist' && (
                         <button
                           type="button"
                           onClick={() =>
                             onToggleFavoriteArtist({
-                              id: topResult.browseId || `artist-${topResult.title.toLowerCase()}`,
-                              browseId: topResult.browseId,
-                              name: topResult.title,
-                              thumbnail: topResult.thumbnail,
-                              subscribers: topResult.subtitle,
+                              id: effectiveTopResult.browseId || `artist-${effectiveTopResult.title.toLowerCase()}`,
+                              browseId: effectiveTopResult.browseId,
+                              name: effectiveTopResult.title,
+                              thumbnail: effectiveTopResult.thumbnail,
+                              subscribers: effectiveTopResult.subtitle,
                             })
                           }
-                          className={`min-h-[42px] px-4 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                            isArtistFav(topResult.title, topResult.browseId)
-                              ? 'bg-[#fa2d48]/15 text-[#fa2d48] border border-[#fa2d48]/40'
+                          className={`min-h-[44px] px-4 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                            isArtistFav(effectiveTopResult.title, effectiveTopResult.browseId)
+                              ? 'apu-accent-soft'
                               : 'bg-zinc-100 dark:bg-[#2c2c2e] hover:bg-zinc-200 dark:hover:bg-white/15'
                           }`}
                         >
                           <Heart
                             className={`w-3.5 h-3.5 ${
-                              isArtistFav(topResult.title, topResult.browseId) ? 'fill-current' : ''
+                              isArtistFav(effectiveTopResult.title, effectiveTopResult.browseId) ? 'fill-current' : ''
                             }`}
                           />
-                          {isArtistFav(topResult.title, topResult.browseId) ? 'Favorited' : 'Favorite'}
+                          {isArtistFav(effectiveTopResult.title, effectiveTopResult.browseId) ? 'Favorited' : 'Favorite'}
                         </button>
                       )}
                     </div>
@@ -1309,7 +1329,7 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
                       <button
                         type="button"
                         onClick={() => onPlayTrack(songs[0], [songs[0]], false)}
-                        className="min-h-[42px] px-5 rounded-xl bg-[#fa243c] hover:bg-[#e61e35] text-white font-semibold text-sm flex items-center gap-2"
+                        className="min-h-[44px] px-5 rounded-xl apu-accent-bg hover:opacity-95 text-white font-semibold text-sm flex items-center gap-2"
                       >
                         <Play className="w-4 h-4 fill-current" />
                         Play
@@ -1317,7 +1337,7 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
                       <button
                         type="button"
                         onClick={() => onPlayNext(songs[0])}
-                        className="min-h-[42px] px-4 rounded-xl bg-zinc-100 dark:bg-[#2c2c2e] text-xs font-semibold flex items-center gap-1.5"
+                        className="min-h-[44px] px-4 rounded-xl bg-zinc-100 dark:bg-[#2c2c2e] text-xs font-semibold flex items-center gap-1.5"
                       >
                         <ListPlus className="w-4 h-4" />
                         Play Next
@@ -1541,23 +1561,30 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
             </>
           )}
 
-          {/* 5. OFFICIAL MUSIC VIDEOS (16:9 Cards -> opens Motion Video Canvas!) */}
-          {(filter === 'all' || filter === 'videos') && (
+          {/* 5. MUSIC VIDEOS (In 'all' mode: hidden when Official Songs exist and preferMusicOnly is on; shown automatically as fallback only when Official Songs are unavailable) */}
+          {shouldShowVideosSection && (
             <>
               {filter === 'videos' && ytLoading && videos.length === 0 ? (
                 <div className="p-8 text-center text-sm text-zinc-500 dark:text-zinc-400 flex items-center justify-center gap-2">
-                  <Loader2 className="w-4 h-4 animate-spin text-[#fa243c]" />
-                  Searching official music videos...
+                  <Loader2 className="w-4 h-4 animate-spin apu-accent-text" />
+                  Searching music videos...
                 </div>
               ) : videos.length > 0 ? (
                 <section className="space-y-3.5">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-lg font-display font-bold tracking-tight">Music Videos</h3>
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-lg font-display font-bold tracking-tight">Music Videos</h3>
+                      {isVideoFallbackInAll && (
+                        <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                          Official audio unavailable · Showing video music
+                        </p>
+                      )}
+                    </div>
                     {filter === 'all' && videos.length > 4 && (
                       <button
                         type="button"
                         onClick={() => onChangeFilter('videos')}
-                        className="text-xs font-semibold text-[#fa233b] dark:text-[#ff375f] hover:underline"
+                        className="text-xs font-semibold apu-accent-text hover:underline"
                       >
                         See All
                       </button>
@@ -1571,13 +1598,13 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
                           key={`vid-${video.id}`}
                           className={`group rounded-2xl border overflow-hidden bg-white dark:bg-[#1c1c1e] transition-colors ${
                             active
-                              ? 'border-[#fa243c]/70'
+                              ? 'border-[var(--apu-accent)]'
                               : 'border-zinc-200/80 dark:border-white/[0.08] hover:border-zinc-300 dark:hover:border-white/20'
                           }`}
                         >
                           <button
                             type="button"
-                            onClick={() => onPlayTrack(video, [video], true)}
+                            onClick={() => onPlayTrack(video, [video], !preferMusicOnly)}
                             className={`relative w-full overflow-hidden bg-black block ${
                               squareVideoThumbnails ? 'aspect-square' : 'aspect-video'
                             }`}
@@ -1589,7 +1616,7 @@ export const BitChordSearchView: React.FC<BitChordSearchViewProps> = ({
                               className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                             />
                             <div className="absolute inset-0 bg-black/30 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
-                              <div className="w-11 h-11 rounded-full bg-[#fa243c] text-white flex items-center justify-center shadow-lg">
+                              <div className="w-11 h-11 rounded-full apu-accent-bg text-white flex items-center justify-center shadow-lg">
                                 <Play className="w-5 h-5 fill-current ml-0.5" />
                               </div>
                             </div>

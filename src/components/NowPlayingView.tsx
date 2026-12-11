@@ -14,8 +14,6 @@ import {
   CloudRain,
   Disc3,
   Download,
-  Eye,
-  EyeOff,
   Film,
   Gauge,
   Heart,
@@ -137,6 +135,7 @@ interface NowPlayingViewProps {
   onOpenVoice: () => void;
   onOpenJam?: () => void;
   onStartRadio?: () => void;
+  onSmartReplaceTrack?: (track: Track) => void;
   onOpenPitchLab?: () => void;
   onOpenCarMode?: () => void;
   onOpenRingtoneMaker?: () => void;
@@ -382,6 +381,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
   onOpenVoice,
   onOpenJam,
   onStartRadio,
+  onSmartReplaceTrack,
   onOpenPitchLab,
   onOpenCarMode,
   onOpenRingtoneMaker,
@@ -507,16 +507,15 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
   const suppressNextClickRef = useRef<boolean>(false);
   const heartBurstTimerRef = useRef<number | null>(null);
 
-  // Animated Cover Art (Motion HLS .m3u8) + Full-Bleed Vertical Playable Video Canvas state
+  // Animated Cover Art (Motion HLS .m3u8) + Spotify-Style Official Vertical Video Canvas state
   const [motionCoverUrl, setMotionCoverUrl] = useState<string | null>(null);
   const [verticalPortraitUrl, setVerticalPortraitUrl] = useState<string | null>(null);
   const [verticalShortId, setVerticalShortId] = useState<string | null>(null);
-  const [verticalSourceLabel, setVerticalSourceLabel] = useState<string>('');
+  const [canvasLoopStartSec, setCanvasLoopStartSec] = useState<number>(32);
+  const [canvasLoopDurationSec, setCanvasLoopDurationSec] = useState<number>(8);
+  const [canvasKind, setCanvasKind] = useState<'official-canvas' | 'official-video-loop' | 'none'>('none');
   const [verticalLoading, setVerticalLoading] = useState(false);
   const [canvasViewPref, setCanvasViewPref] = useState<'auto' | 'canvas' | 'song'>('auto');
-  const [cinemaHintVisible, setCinemaHintVisible] = useState(false);
-  const [cinemaHintCycle, setCinemaHintCycle] = useState(0);
-  const cinemaHintTimerRef = useRef<number | null>(null);
   const [cleanCinemaMode, setCleanCinemaMode] = useState(false);
   const [motionReady, setMotionReady] = useState(false);
   const [verticalHlsReady, setVerticalHlsReady] = useState(false);
@@ -526,8 +525,9 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
   const verticalHlsVideoRef = useRef<HTMLVideoElement | null>(null);
   const verticalIframeRef = useRef<HTMLIFrameElement | null>(null);
 
-  // Native Android Playable Vertical Short MP4 (resolved via NewPipeExtractor for Canvas mode)
+  // Native Android Playable Official Music Video MP4 (resolved via NewPipeExtractor for 8s Spotify Canvas loop)
   const [nativeVerticalUrl, setNativeVerticalUrl] = useState<string | null>(null);
+  const [nativeVerticalReady, setNativeVerticalReady] = useState(false);
   const nativeVerticalVideoRef = useRef<HTMLVideoElement | null>(null);
 
   // Native Android Playable Music Video inside Album Cover state
@@ -704,17 +704,20 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [isOpen, downloadSheetOpen, qualitySheetOpen, moreSheetOpen, onClose]);
 
-  // 1. Fetch Vertical Playable Video (Official Tall Motion HLS + Verified Embeddable 9:16 Short + Fallback Video) for EVERY song!
+  // 1. Fetch Official Vertical Canvas (Apple 9:16 Tall Motion HLS -> Verified Official Music Video 8s Loop -> Clean Album Art)
   useEffect(() => {
     setMotionCoverUrl(null);
     setVerticalPortraitUrl(null);
     setVerticalShortId(null);
-    setVerticalSourceLabel('');
+    setCanvasLoopStartSec(32);
+    setCanvasLoopDurationSec(8);
+    setCanvasKind('none');
     setMotionReady(false);
     setVerticalHlsReady(false);
     setVerticalHlsFailed(false);
     setVerticalIframeLoaded(false);
     setNativeVerticalUrl(null);
+    setNativeVerticalReady(false);
     setCleanCinemaMode(false);
     if (!isOpen || prefs.reduceAnimation) {
       setVerticalLoading(false);
@@ -737,7 +740,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
     })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || !data) return;
         const chosenSquare =
           typeof data?.videoUrl === 'string' && data.videoUrl.startsWith('http')
             ? data.videoUrl
@@ -746,12 +749,20 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
           typeof data?.portraitUrl === 'string' && data.portraitUrl.startsWith('http')
             ? data.portraitUrl
             : null;
-        const shortId =
-          typeof data?.verticalShortId === 'string' && /^[a-zA-Z0-9_-]{11}$/.test(data.verticalShortId)
+        const rawOfficialId =
+          typeof data?.officialVideoId === 'string' && /^[a-zA-Z0-9_-]{11}$/.test(data.officialVideoId)
+            ? data.officialVideoId
+            : typeof data?.verticalShortId === 'string' && /^[a-zA-Z0-9_-]{11}$/.test(data.verticalShortId)
             ? data.verticalShortId
-            : track.youtubeVideoId && /^[a-zA-Z0-9_-]{11}$/.test(track.youtubeVideoId)
-            ? track.youtubeVideoId
             : null;
+        const startSec =
+          typeof data?.loopStartSec === 'number' && Number.isFinite(data.loopStartSec)
+            ? Math.max(0, Math.round(data.loopStartSec))
+            : 32;
+        const durSec =
+          typeof data?.loopDurationSec === 'number' && Number.isFinite(data.loopDurationSec)
+            ? Math.max(5, Math.min(12, Math.round(data.loopDurationSec)))
+            : 8;
 
         if (chosenSquare || chosenPortrait) {
           setMotionCoverUrl(prefs.fullScreenCoverArt ? chosenPortrait || chosenSquare : chosenSquare || chosenPortrait);
@@ -759,21 +770,21 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
         if (chosenPortrait) {
           setVerticalPortraitUrl(chosenPortrait);
         }
-        if (shortId) {
-          setVerticalShortId(shortId);
+        if (rawOfficialId) {
+          setVerticalShortId(rawOfficialId);
         }
-        if (typeof data?.source === 'string' && data.source !== 'none') {
-          setVerticalSourceLabel(data.source);
-        } else if (shortId) {
-          setVerticalSourceLabel('Vertical Video Canvas');
+        setCanvasLoopStartSec(startSec);
+        setCanvasLoopDurationSec(durSec);
+        if (chosenPortrait) {
+          setCanvasKind('official-canvas');
+        } else if (rawOfficialId) {
+          setCanvasKind('official-video-loop');
+        } else {
+          setCanvasKind('none');
         }
       })
       .catch(() => {
-        // Fallback directly to track's YouTube video if available so Canvas still works
-        if (!controller.signal.aborted && track.youtubeVideoId) {
-          setVerticalShortId(track.youtubeVideoId);
-          setVerticalSourceLabel('Music Video Canvas');
-        }
+        // On failure, stay in clean Album Cover mode rather than showing unrelated or broken videos
       })
       .finally(() => {
         if (!controller.signal.aborted) setVerticalLoading(false);
@@ -799,30 +810,6 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
     !prefs.reduceAnimation &&
     hasVerticalVideo &&
     (canvasViewPref === 'canvas' || (canvasViewPref === 'auto' && prefs.animatedCoverArt));
-
-  // Show the floating Cinema pill only for the first 5 seconds, then gracefully dissolve it away
-  useEffect(() => {
-    if (cinemaHintTimerRef.current !== null) {
-      window.clearTimeout(cinemaHintTimerRef.current);
-      cinemaHintTimerRef.current = null;
-    }
-    if (!isOpen || !isVerticalCanvasActive) {
-      setCinemaHintVisible(false);
-      return;
-    }
-    setCinemaHintVisible(true);
-    setCinemaHintCycle((c) => c + 1);
-    cinemaHintTimerRef.current = window.setTimeout(() => {
-      setCinemaHintVisible(false);
-      cinemaHintTimerRef.current = null;
-    }, 5000);
-    return () => {
-      if (cinemaHintTimerRef.current !== null) {
-        window.clearTimeout(cinemaHintTimerRef.current);
-        cinemaHintTimerRef.current = null;
-      }
-    };
-  }, [isOpen, isVerticalCanvasActive, track.id, cleanCinemaMode]);
 
   // Helper: pick highest H.264 (avc1) HLS level so Chrome/Edge/Android WebView never stall on HEVC (hvc1)
   const selectBestAvcLevel = (hlsInstance: Hls) => {
@@ -943,9 +930,10 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
     };
   }, [effectiveVerticalHls, isVerticalCanvasActive, isOpen]);
 
-  // On Android APK: resolve direct MP4 for 9:16 Vertical Short when no Apple Tall HLS exists
+  // On Android APK: resolve direct MP4 for Verified Official Music Video when no Official Tall HLS exists
   useEffect(() => {
     setNativeVerticalUrl(null);
+    setNativeVerticalReady(false);
     if (!isOpen || !isVerticalCanvasActive || !isNativeApk || effectiveVerticalHls || !verticalShortId) {
       return;
     }
@@ -1312,22 +1300,26 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
           );
         })()}
 
-        {/* FULL-BLEED VERTICAL PLAYABLE VIDEO LAYER (Official Tall HLS Motion OR Verified 9:16 Clip) */}
+        {/* FULL-BLEED SPOTIFY CANVAS VIDEO LAYER (Tier 1: Official 9:16 Tall HLS · Tier 2: Verified Official Music Video 8s Loop) */}
         {isVerticalCanvasActive && (
-          <div className="absolute inset-0 flex items-center justify-center overflow-hidden bg-black/50">
-            <div className="relative w-full h-full sm:max-w-[540px] sm:aspect-[9/16] sm:h-full overflow-hidden shadow-[0_0_90px_rgba(0,0,0,0.9)]">
-              {/* Cinematic Ken Burns High-Res Cover Underlay so Canvas is NEVER blank while video buffers */}
+          <div className="absolute inset-0 flex items-center justify-center overflow-hidden bg-black">
+            {/* Soft ambient desktop wings behind centered 9:16 Canvas */}
+            <img
+              src={track.coverUrl}
+              alt=""
+              referrerPolicy="no-referrer"
+              className="hidden sm:block absolute inset-0 w-full h-full object-cover scale-125 blur-[42px] opacity-35 saturate-150"
+            />
+            <div className="relative w-full h-full sm:max-w-[520px] sm:h-full overflow-hidden sm:shadow-[0_0_100px_rgba(0,0,0,0.92)]">
+              {/* High-Res Cover Art Underlay while official Canvas buffers (zero black flash) */}
               <img
                 src={track.coverUrl}
                 alt=""
                 referrerPolicy="no-referrer"
-                className="absolute inset-0 w-full h-full object-cover scale-110 brightness-75 saturate-125 transition-transform duration-[12000ms] ease-out"
-                style={{
-                  transform: isPlaying ? 'scale(1.16)' : 'scale(1.06)',
-                }}
+                className="absolute inset-0 w-full h-full object-cover scale-105 brightness-75 saturate-110 transition-opacity duration-500"
               />
 
-              {/* Tier 1: Official Tall Motion Canvas (Apple HLS .m3u8 with H.264 priority) */}
+              {/* Tier 1: Official 9:16 Tall Motion Canvas (Apple HLS .m3u8 with H.264 priority) */}
               {effectiveVerticalHls ? (
                 <video
                   ref={verticalHlsVideoRef}
@@ -1341,24 +1333,51 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                 />
               ) : verticalShortId ? (
                 isNativeApk ? (
-                  /* Tier 2 (Android APK): Native Direct MP4 9:16 Vertical Short */
+                  /* Tier 2 (Android APK): Verified Official Music Video looping iconic 8-second Spotify Canvas slice */
                   nativeVerticalUrl ? (
                     <video
                       ref={nativeVerticalVideoRef}
                       src={nativeVerticalUrl}
                       muted
-                      loop
                       playsInline
-                      autoPlay
-                      className="relative z-[1] w-full h-full object-cover"
+                      autoPlay={isPlaying}
+                      onLoadedMetadata={(e) => {
+                        const v = e.currentTarget;
+                        const maxStart = Number.isFinite(v.duration) && v.duration > 14 ? v.duration - 10 : 0;
+                        const start = Math.min(canvasLoopStartSec, maxStart);
+                        try {
+                          if (start > 0) v.currentTime = start;
+                        } catch {
+                          // ignore early seek
+                        }
+                      }}
+                      onTimeUpdate={(e) => {
+                        const v = e.currentTarget;
+                        const maxStart = Number.isFinite(v.duration) && v.duration > 14 ? v.duration - 10 : 0;
+                        const start = Math.min(canvasLoopStartSec, maxStart);
+                        const loopEnd = start + canvasLoopDurationSec;
+                        if (v.currentTime >= loopEnd || (start > 2 && v.currentTime < start - 1.5)) {
+                          try {
+                            v.currentTime = start;
+                          } catch {
+                            // ignore seek error
+                          }
+                        }
+                      }}
+                      onPlaying={() => setNativeVerticalReady(true)}
+                      className={`relative z-[1] w-full h-full object-cover transition-opacity duration-500 ${
+                        nativeVerticalReady ? 'opacity-100' : 'opacity-0'
+                      }`}
                     />
                   ) : null
                 ) : (
-                  /* Tier 2 (Web): Chromeless Full-Bleed Vertical Video Embed (always autoplay muted; real song audio stays uninterrupted) */
+                  /* Tier 2 (Web): Verified Official Music Video looping iconic 8-second highlight slice, center-cropped to 9:16 */
                   <iframe
                     ref={verticalIframeRef}
-                    key={`vertical-short-${verticalShortId}`}
-                    src={`https://www.youtube.com/embed/${verticalShortId}?autoplay=1&mute=1&controls=0&loop=1&playlist=${verticalShortId}&playsinline=1&modestbranding=1&rel=0&iv_load_policy=3&disablekb=1&fs=0&enablejsapi=1&origin=${encodeURIComponent(
+                    key={`vertical-canvas-${verticalShortId}-${canvasLoopStartSec}`}
+                    src={`https://www.youtube.com/embed/${verticalShortId}?autoplay=1&mute=1&controls=0&loop=1&playlist=${verticalShortId}&start=${canvasLoopStartSec}&end=${
+                      canvasLoopStartSec + canvasLoopDurationSec
+                    }&playsinline=1&modestbranding=1&rel=0&iv_load_policy=3&disablekb=1&fs=0&enablejsapi=1&origin=${encodeURIComponent(
                       window.location.origin
                     )}`}
                     onLoad={() => {
@@ -1379,23 +1398,24 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                         }
                       }
                     }}
-                    title={`${track.title} vertical video canvas`}
+                    title={`${track.title} official canvas loop`}
                     allow="autoplay; encrypted-media; picture-in-picture"
                     className={`relative z-[1] w-full h-full border-0 pointer-events-none transition-opacity duration-500 ${
-                      verticalSourceLabel === 'Music Video Canvas'
-                        ? 'scale-[2.35]'
-                        : 'scale-[1.2]'
+                      canvasKind === 'official-video-loop' ? 'scale-[2.35]' : 'scale-[1.12]'
                     } ${verticalIframeLoaded ? 'opacity-100' : 'opacity-0'}`}
                   />
                 )
               ) : null}
 
-              {/* Measured Cinematic Contrast Scrim for 4.5:1 Legibility Over Live Video */}
+              {/* Authentic Spotify Canvas Scrims: Whisper-light top feather + rich floating bottom dock gradient */}
               <div
-                className={`absolute inset-0 z-[2] transition-opacity duration-300 ${
-                  cleanCinemaMode
-                    ? 'bg-gradient-to-b from-black/35 via-transparent to-black/75'
-                    : 'bg-gradient-to-b from-black/68 via-black/15 to-black/92'
+                className={`absolute inset-x-0 top-0 h-[20%] z-[2] bg-gradient-to-b from-black/55 via-black/20 to-transparent transition-opacity duration-300 ${
+                  cleanCinemaMode ? 'opacity-0' : 'opacity-100'
+                }`}
+              />
+              <div
+                className={`absolute inset-x-0 bottom-0 h-[52%] z-[2] bg-gradient-to-t from-black/95 via-black/62 to-transparent transition-opacity duration-300 ${
+                  cleanCinemaMode ? 'opacity-25' : 'opacity-100'
                 }`}
               />
             </div>
@@ -1403,143 +1423,197 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
         )}
       </div>
 
-      {/* Top Bar: Dismiss Handle, Song/Video Switcher or Mode Switcher, Utility Actions */}
-      <header
-        className={`relative z-10 flex items-center justify-between gap-2 px-4 sm:px-8 pt-4 pb-2 shrink-0 transition-opacity duration-300 ${
-          isVerticalCanvasActive && cleanCinemaMode ? 'opacity-0 pointer-events-none' : 'opacity-100'
-        }`}
-      >
-        <button
-          type="button"
-          onClick={onClose}
-          className="min-h-[44px] min-w-[44px] rounded-full bg-white/10 hover:bg-white/15 backdrop-blur-md flex items-center justify-center transition-colors shrink-0"
-          aria-label="Minimize Now Playing"
+      {/* Top Bar: Minimal Transparent Spotify Header when Canvas is active, Classic Segmented Bar otherwise */}
+      {isVerticalCanvasActive ? (
+        <header
+          className={`relative z-10 flex items-center justify-between gap-2 px-4 sm:px-6 pt-4 pb-2 max-w-[520px] w-full mx-auto shrink-0 transition-opacity duration-200 ${
+            cleanCinemaMode ? 'opacity-0 pointer-events-none' : 'opacity-100'
+          }`}
         >
-          <ChevronDown className="w-5 h-5" />
-        </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-[44px] min-w-[44px] rounded-full hover:bg-white/10 active:scale-95 flex items-center justify-center transition-all shrink-0 text-white"
+            aria-label="Minimize Now Playing"
+          >
+            <ChevronDown className="w-6 h-6" />
+          </button>
 
-        {/* Center Segmented Mode Switcher: Player | Lyrics | Up Next */}
-        <div className="flex items-center gap-1 p-1 rounded-2xl bg-white/10 backdrop-blur-md border border-white/10">
-          {(
-            [
-              { id: 'player', label: 'Player', icon: Disc3 },
-              { id: 'lyrics', label: 'Lyrics', icon: MessageSquareQuote },
-              { id: 'queue', label: 'Up Next', icon: ListMusic },
-            ] as const
-          ).map((tab) => {
-            const Icon = tab.icon;
-            const active = panel === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setPanel(tab.id)}
-                className={`min-h-[34px] px-3 sm:px-4 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all whitespace-nowrap ${
-                  active
-                    ? 'bg-white text-black shadow-sm'
-                    : 'text-white/75 hover:text-white'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5 shrink-0" />
-                <span>{tab.label}</span>
-              </button>
-            );
-          })}
-        </div>
+          <div className="min-w-0 flex-1 text-center px-2">
+            <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-white/70 truncate">
+              Playing from
+            </p>
+            <p className="text-xs font-semibold text-white truncate">
+              {queueSourceLabel || (track.album && track.album !== 'YouTube Music' ? track.album : 'APU Music')}
+            </p>
+          </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          {onOpenAmbientMixer && (
+          <div className="flex items-center gap-0.5 shrink-0">
             <button
               type="button"
               onClick={() => {
                 nativeHaptic('light');
-                onOpenAmbientMixer();
+                setCanvasViewPref('song');
+                setCleanCinemaMode(false);
+                handleSelectVideoMode(false);
               }}
-              className={`relative min-h-[44px] min-w-[44px] rounded-full backdrop-blur-md flex items-center justify-center transition-colors ${
-                ambientActiveCount > 0
-                  ? 'bg-[#fa2d48]/25 text-[#ff6d82] border border-[#fa2d48]/40'
+              className="min-h-[44px] min-w-[44px] rounded-full hover:bg-white/10 active:scale-95 flex items-center justify-center transition-all text-white/90"
+              aria-label="Switch to album cover art"
+              title="Switch to album cover art"
+            >
+              <Disc3 className="w-5 h-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setMoreSheetOpen(true)}
+              className="min-h-[44px] min-w-[44px] rounded-full hover:bg-white/10 active:scale-95 flex items-center justify-center transition-all text-white"
+              aria-label="More options"
+              title="More options"
+            >
+              <MoreHorizontal className="w-5 h-5" />
+            </button>
+          </div>
+        </header>
+      ) : (
+        <header className="relative z-10 flex items-center justify-between gap-2 px-4 sm:px-8 pt-4 pb-2 shrink-0">
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-[44px] min-w-[44px] rounded-full bg-white/10 hover:bg-white/15 backdrop-blur-md flex items-center justify-center transition-colors shrink-0"
+            aria-label="Minimize Now Playing"
+          >
+            <ChevronDown className="w-5 h-5" />
+          </button>
+
+          {/* Center Segmented Mode Switcher: Player | Lyrics | Up Next */}
+          <div className="flex items-center gap-1 p-1 rounded-2xl bg-white/10 backdrop-blur-md border border-white/10">
+            {(
+              [
+                { id: 'player', label: 'Player', icon: Disc3 },
+                { id: 'lyrics', label: 'Lyrics', icon: MessageSquareQuote },
+                { id: 'queue', label: 'Up Next', icon: ListMusic },
+              ] as const
+            ).map((tab) => {
+              const Icon = tab.icon;
+              const active = panel === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setPanel(tab.id)}
+                  className={`min-h-[34px] px-3 sm:px-4 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all whitespace-nowrap ${
+                    active
+                      ? 'bg-white text-black shadow-sm'
+                      : 'text-white/75 hover:text-white'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onOpenAmbientMixer && (
+              <button
+                type="button"
+                onClick={() => {
+                  nativeHaptic('light');
+                  onOpenAmbientMixer();
+                }}
+                className={`relative min-h-[44px] min-w-[44px] rounded-full backdrop-blur-md flex items-center justify-center transition-colors ${
+                  ambientActiveCount > 0
+                    ? 'bg-[#fa2d48]/25 text-[#ff6d82] border border-[#fa2d48]/40'
+                    : 'bg-white/10 hover:bg-white/15 text-white'
+                }`}
+                aria-label="Open Ambient Soundscape Mixer"
+                title={
+                  ambientActiveCount > 0
+                    ? `Ambience active (${ambientActiveCount} layers)`
+                    : 'Ambient Soundscape Mixer'
+                }
+              >
+                <CloudRain className="w-4 h-4" />
+                {ambientActiveCount > 0 && (
+                  <span className="absolute top-2 right-2 w-2 h-2 rounded-full bg-[#fa2d48] shadow-[0_0_8px_#fa2d48]" />
+                )}
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                nativeHaptic('light');
+                setDownloadSheetOpen(true);
+              }}
+              className={`min-h-[44px] min-w-[44px] px-2 rounded-full backdrop-blur-md flex items-center justify-center gap-1 transition-colors ${
+                isDownloading
+                  ? 'bg-[#fa2d48]/25 text-white border border-[#fa2d48]/45'
+                  : isDownloaded
+                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
                   : 'bg-white/10 hover:bg-white/15 text-white'
               }`}
-              aria-label="Open Ambient Soundscape Mixer"
+              aria-label={
+                isDownloading
+                  ? `Downloading track ${downloadProgress ?? 0}%`
+                  : 'Download track with album art and metadata'
+              }
               title={
-                ambientActiveCount > 0
-                  ? `Ambience active (${ambientActiveCount} layers)`
-                  : 'Ambient Soundscape Mixer'
+                isDownloading
+                  ? `Downloading ${downloadProgress ?? 0}%`
+                  : isDownloaded
+                  ? 'Downloaded with cover art & tags · Tap for options'
+                  : 'Download track with album art & metadata'
               }
             >
-              <CloudRain className="w-4 h-4" />
-              {ambientActiveCount > 0 && (
-                <span className="absolute top-2 right-2 w-2 h-2 rounded-full bg-[#fa2d48] shadow-[0_0_8px_#fa2d48]" />
+              {isDownloading ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#ff6d82] shrink-0" />
+                  {typeof downloadProgress === 'number' && downloadProgress > 0 && (
+                    <span className="text-[10px] font-mono tabular-nums font-bold pr-0.5">
+                      {downloadProgress}%
+                    </span>
+                  )}
+                </>
+              ) : isDownloaded ? (
+                <Check className="w-4 h-4" />
+              ) : (
+                <Download className="w-4 h-4" />
               )}
             </button>
-          )}
 
-          <button
-            type="button"
-            onClick={() => {
-              nativeHaptic('light');
-              setDownloadSheetOpen(true);
-            }}
-            className={`min-h-[44px] min-w-[44px] px-2 rounded-full backdrop-blur-md flex items-center justify-center gap-1 transition-colors ${
-              isDownloading
-                ? 'bg-[#fa2d48]/25 text-white border border-[#fa2d48]/45'
-                : isDownloaded
-                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
-                : 'bg-white/10 hover:bg-white/15 text-white'
-            }`}
-            aria-label={
-              isDownloading
-                ? `Downloading track ${downloadProgress ?? 0}%`
-                : 'Download track with album art and metadata'
-            }
-            title={
-              isDownloading
-                ? `Downloading ${downloadProgress ?? 0}%`
-                : isDownloaded
-                ? 'Downloaded with cover art & tags · Tap for options'
-                : 'Download track with album art & metadata'
-            }
-          >
-            {isDownloading ? (
-              <>
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#ff6d82] shrink-0" />
-                {typeof downloadProgress === 'number' && downloadProgress > 0 && (
-                  <span className="text-[10px] font-mono tabular-nums font-bold pr-0.5">
-                    {downloadProgress}%
-                  </span>
-                )}
-              </>
-            ) : isDownloaded ? (
-              <Check className="w-4 h-4" />
-            ) : (
-              <Download className="w-4 h-4" />
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setMoreSheetOpen(true)}
-            className="min-h-[44px] min-w-[44px] rounded-full bg-white/10 hover:bg-white/15 backdrop-blur-md flex items-center justify-center transition-colors"
-            aria-label="More options"
-            title="More options"
-          >
-            <MoreHorizontal className="w-5 h-5" />
-          </button>
-        </div>
-      </header>
+            <button
+              type="button"
+              onClick={() => setMoreSheetOpen(true)}
+              className="min-h-[44px] min-w-[44px] rounded-full bg-white/10 hover:bg-white/15 backdrop-blur-md flex items-center justify-center transition-colors"
+              aria-label="More options"
+              title="More options"
+            >
+              <MoreHorizontal className="w-5 h-5" />
+            </button>
+          </div>
+        </header>
+      )}
 
       {/* Main Content Area */}
-      <div className="relative z-10 flex-1 overflow-y-auto px-5 sm:px-8 pb-8 flex flex-col">
-        {/* PANEL 1: BITCHORD / APPLE MUSIC PLAYER VIEW */}
+      <div
+        className={`relative z-10 flex-1 overflow-y-auto flex flex-col ${
+          isVerticalCanvasActive ? 'px-5 sm:px-6 pb-5' : 'px-5 sm:px-8 pb-8'
+        }`}
+      >
+        {/* PANEL 1: SPOTIFY CANVAS / CLASSIC ALBUM PLAYER VIEW */}
         {panel === 'player' && (
-          <div className="flex-1 flex flex-col justify-between max-w-xl w-full mx-auto py-1 sm:py-3 gap-4 sm:gap-5">
-            {/* Song ↔ Vertical Canvas ↔ Full Video Switcher */}
-            {(isYouTube || hasVerticalVideo || verticalLoading) && (
-              <div
-                className={`flex items-center justify-center transition-opacity duration-300 ${
-                  isVerticalCanvasActive && cleanCinemaMode ? 'opacity-0 pointer-events-none' : 'opacity-100'
-                }`}
-              >
+          <div
+            className={`flex-1 flex flex-col justify-between w-full mx-auto ${
+              isVerticalCanvasActive
+                ? 'max-w-[520px] py-1 gap-3'
+                : 'max-w-xl py-1 sm:py-3 gap-4 sm:gap-5'
+            }`}
+          >
+            {/* Song ↔ Canvas ↔ Full Video Switcher (shown cleanly in classic Album Cover & Full Video modes; hidden in Spotify Canvas mode) */}
+            {!isVerticalCanvasActive && (isYouTube || hasVerticalVideo || verticalLoading) && (
+              <div className="flex items-center justify-center">
                 <div className="inline-flex items-center p-0.5 rounded-xl bg-black/35 backdrop-blur-md border border-white/15">
                   <button
                     type="button"
@@ -1548,7 +1622,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                       setCleanCinemaMode(false);
                       handleSelectVideoMode(false);
                     }}
-                    className={`min-h-[30px] px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${
+                    className={`min-h-[32px] px-3.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all whitespace-nowrap ${
                       !showVideoCanvas && !isVerticalCanvasActive
                         ? 'bg-white text-black shadow-sm'
                         : 'text-white/80 hover:text-white'
@@ -1566,10 +1640,8 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                         setCanvasViewPref('canvas');
                         handleSelectVideoMode(false);
                       }}
-                      className={`min-h-[30px] px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${
-                        isVerticalCanvasActive
-                          ? 'apu-accent-bg text-white shadow-sm'
-                          : hasVerticalVideo
+                      className={`min-h-[32px] px-3.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all whitespace-nowrap ${
+                        hasVerticalVideo
                           ? 'text-white/85 hover:text-white'
                           : 'text-white/45 cursor-wait'
                       }`}
@@ -1590,7 +1662,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                         setCleanCinemaMode(false);
                         handleSelectVideoMode(true);
                       }}
-                      className={`min-h-[30px] px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${
+                      className={`min-h-[32px] px-3.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all whitespace-nowrap ${
                         showVideoCanvas
                           ? 'apu-accent-bg text-white shadow-sm'
                           : 'text-white/80 hover:text-white'
@@ -1604,10 +1676,10 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
               </div>
             )}
 
-            {/* PLAYABLE VIDEO / FULL-BLEED VERTICAL CANVAS STAGE / ANIMATED MOTION ALBUM COVER FRAME */}
+            {/* PLAYABLE VIDEO / OPEN SPOTIFY CANVAS STAGE / ANIMATED MOTION ALBUM COVER FRAME */}
             <div className="flex-1 flex items-center justify-center min-h-[220px]">
               {isVerticalCanvasActive ? (
-                /* Open Interactive Vertical Video Viewport (Swipe skip · Double-tap like · Single-tap Clean Cinema Mode) */
+                /* Open Unobstructed Spotify Canvas Stage (Single-tap hide/show controls · Double-tap seek/like · Swipe next/prev) */
                 <div
                   ref={coverFrameRef}
                   onTouchStart={handleCoverTouchStart}
@@ -1626,7 +1698,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                     }
                     setCleanCinemaMode((prev) => !prev);
                   }}
-                  className="relative w-full h-full min-h-[260px] flex flex-col items-center justify-end cursor-pointer touch-pan-y select-none"
+                  className="relative w-full h-full min-h-[260px] flex flex-col items-center justify-center cursor-pointer touch-pan-y select-none"
                 >
                   {/* 3-Zone Double-Tap Seek HUD (-10s / +10s) */}
                   {seekGestureHud && (
@@ -1657,52 +1729,6 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                       <Heart className="w-14 h-14 text-white fill-[#fa2d48] absolute drop-shadow-[0_6px_24px_rgba(250,45,72,0.85)]" />
                     </div>
                   )}
-
-                  {/* Ephemeral 5-second Liquid-Glass Cinema Pill (dissolves cleanly so vertical video stays unobstructed) */}
-                  <div className="flex items-center gap-2 mb-1">
-                    <button
-                      type="button"
-                      tabIndex={cinemaHintVisible ? 0 : -1}
-                      aria-hidden={!cinemaHintVisible}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        nativeHaptic('light');
-                        setCleanCinemaMode((prev) => !prev);
-                      }}
-                      className={`relative overflow-hidden min-h-[32px] px-3.5 rounded-full bg-black/50 hover:bg-black/70 backdrop-blur-xl border border-white/18 text-[11px] font-medium text-white/95 inline-flex items-center gap-2 shadow-[0_8px_28px_rgba(0,0,0,0.45)] transition-[opacity,transform,filter] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-                        cinemaHintVisible
-                          ? 'opacity-100 translate-y-0 blur-0 pointer-events-auto'
-                          : 'opacity-0 translate-y-2 blur-[4px] pointer-events-none'
-                      }`}
-                    >
-                      <span
-                        aria-hidden="true"
-                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                          cleanCinemaMode
-                            ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]'
-                            : 'apu-accent-bg shadow-[0_0_8px_rgba(var(--apu-accent-rgb),0.9)] animate-pulse'
-                        }`}
-                      />
-                      {cleanCinemaMode ? (
-                        <>
-                          <Eye className="w-3.5 h-3.5 text-white/90" />
-                          <span>Tap anywhere for Controls</span>
-                        </>
-                      ) : (
-                        <>
-                          <EyeOff className="w-3.5 h-3.5 text-white/90" />
-                          <span>{verticalSourceLabel || 'Vertical Canvas'} · Tap for Cinema</span>
-                        </>
-                      )}
-                      {cinemaHintVisible && (
-                        <span
-                          key={cinemaHintCycle}
-                          aria-hidden="true"
-                          className="apu-cinema-drain absolute bottom-0 left-0 right-0 h-[2px] rounded-full bg-gradient-to-r from-[#fa243c] via-white/90 to-[#fa243c]/60"
-                        />
-                      )}
-                    </button>
-                  </div>
                 </div>
               ) : showVideoCanvas && isYouTube ? (
                 /* Playable Music Video inside the Album Cover Frame! */
@@ -1906,15 +1932,23 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
               )}
             </div>
 
-            {/* Track Title, Favorite Song, Artist + Favorite Artist & Live Lyric Peek */}
+            {/* Floating Bottom Controls Dock (Spotify Canvas Style when active · Classic Layout otherwise) */}
             <div
-              className={`space-y-2.5 transition-all duration-300 ${
+              className={`space-y-2.5 transition-all duration-200 ${
                 isVerticalCanvasActive && cleanCinemaMode
-                  ? 'opacity-95 translate-y-2'
+                  ? 'opacity-0 pointer-events-none translate-y-3'
                   : 'opacity-100'
               }`}
             >
-              <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center justify-between gap-3">
+                {isVerticalCanvasActive && (
+                  <img
+                    src={track.coverUrl}
+                    alt={track.title}
+                    referrerPolicy="no-referrer"
+                    className="w-11 h-11 rounded-lg object-cover shrink-0 shadow-lg border border-white/15"
+                  />
+                )}
                 <div className="min-w-0 flex-1">
                   <h2
                     className={`text-xl sm:text-2xl font-bold tracking-tight truncate ${
@@ -1924,7 +1958,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                     {track.title}
                   </h2>
                   <div className="flex items-center gap-2 mt-0.5 min-w-0">
-                    <div className="flex items-center min-w-0 text-sm sm:text-base text-white/75 truncate">
+                    <div className="flex items-center min-w-0 text-sm sm:text-base text-white/80 truncate">
                       {onOpenArtist ? (
                         <span className="inline-flex items-center min-w-0 truncate">
                           {trackArtists.map((artistName, idx) => (
@@ -1933,12 +1967,12 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                               <button
                                 type="button"
                                 onClick={() => handleTapArtist(artistName)}
-                                className="inline-flex items-center gap-0.5 text-left text-white/80 hover:text-white active:opacity-70 hover:underline decoration-white/50 underline-offset-2 transition-all truncate min-w-0"
+                                className="inline-flex items-center gap-0.5 text-left text-white/85 hover:text-white active:opacity-70 hover:underline decoration-white/50 underline-offset-2 transition-all truncate min-w-0"
                                 title={`Open ${artistName} artist page`}
                                 aria-label={`Open ${artistName} artist page`}
                               >
                                 <span className="truncate">{artistName}</span>
-                                {trackArtists.length === 1 && (
+                                {!isVerticalCanvasActive && trackArtists.length === 1 && (
                                   <ChevronRight className="w-3.5 h-3.5 text-white/50 shrink-0" />
                                 )}
                               </button>
@@ -1948,33 +1982,35 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                       ) : (
                         <span className="truncate">{track.artist}</span>
                       )}
-                      {track.album && track.album !== 'YouTube Music' ? (
+                      {!isVerticalCanvasActive && track.album && track.album !== 'YouTube Music' ? (
                         <span className="text-white/55 truncate shrink"> · {track.album}</span>
                       ) : null}
                     </div>
-                    <button
-                      type="button"
-                      onClick={onToggleFavoriteArtist}
-                      className={`min-h-[28px] px-2 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 transition-colors ${
-                        isArtistFavorited
-                          ? 'bg-[#fa2d48]/25 text-[#ff5d73] border border-[#fa2d48]/40'
-                          : 'bg-white/10 text-white/75 hover:text-white hover:bg-white/15'
-                      }`}
-                      aria-label={isArtistFavorited ? 'Remove artist from favorites' : 'Favorite artist'}
-                      title={isArtistFavorited ? 'Favorited Artist' : 'Favorite Artist'}
-                    >
-                      {isArtistFavorited ? (
-                        <UserCheck className="w-3 h-3" />
-                      ) : (
-                        <UserPlus className="w-3 h-3" />
-                      )}
-                      <span>{isArtistFavorited ? 'Artist Saved' : 'Follow'}</span>
-                    </button>
+                    {!isVerticalCanvasActive && (
+                      <button
+                        type="button"
+                        onClick={onToggleFavoriteArtist}
+                        className={`min-h-[28px] px-2 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 transition-colors ${
+                          isArtistFavorited
+                            ? 'bg-[#fa2d48]/25 text-[#ff5d73] border border-[#fa2d48]/40'
+                            : 'bg-white/10 text-white/75 hover:text-white hover:bg-white/15'
+                        }`}
+                        aria-label={isArtistFavorited ? 'Remove artist from favorites' : 'Favorite artist'}
+                        title={isArtistFavorited ? 'Favorited Artist' : 'Favorite Artist'}
+                      >
+                        {isArtistFavorited ? (
+                          <UserCheck className="w-3 h-3" />
+                        ) : (
+                          <UserPlus className="w-3 h-3" />
+                        )}
+                        <span>{isArtistFavorited ? 'Artist Saved' : 'Follow'}</span>
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                {/* Quick Favorite Song & Download Quality Buttons */}
-                <div className="flex items-center gap-1.5 shrink-0">
+                {/* Quick Favorite Song Button */}
+                <div className="flex items-center gap-1 shrink-0">
                   <button
                     type="button"
                     onClick={() => {
@@ -1983,19 +2019,23 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                     }}
                     className={`min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center transition-colors ${
                       isLiked
-                        ? 'bg-[#fa2d48]/20 text-[#fa2d48]'
+                        ? isVerticalCanvasActive
+                          ? 'text-[#fa2d48]'
+                          : 'bg-[#fa2d48]/20 text-[#fa2d48]'
+                        : isVerticalCanvasActive
+                        ? 'text-white/85 hover:text-white'
                         : 'bg-white/10 text-white/75 hover:text-white'
                     }`}
                     aria-label={isLiked ? 'Remove song from favorites' : 'Add song to favorites'}
                     title={isLiked ? 'Favorited Song' : 'Favorite Song'}
                   >
-                    <Heart className={`w-5 h-5 ${isLiked ? 'fill-current' : ''}`} />
+                    <Heart className={`w-6 h-6 ${isLiked ? 'fill-current' : ''}`} />
                   </button>
                 </div>
               </div>
 
-              {/* Optional BitChord Nerd Stats line */}
-              {prefs.showNerdStats && (
+              {/* Optional BitChord Nerd Stats line (Classic mode) */}
+              {!isVerticalCanvasActive && prefs.showNerdStats && (
                 <p className="text-[11px] font-mono text-white/55 truncate">
                   {track.formatLabel} · Quality: {prefs.audioQualityWifi.toUpperCase()}
                   {downloadedQuality ? ` · Offline: ${downloadedQuality.toUpperCase()}` : ''} ·{' '}
@@ -2003,8 +2043,8 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                 </p>
               )}
 
-              {/* Subtle 1-line synced lyric peek (tappable -> opens Lyrics panel) */}
-              {prefs.syncedLyricsEnabled && !prefs.hideLyricsPreview && activeLyricText && (
+              {/* Subtle 1-line synced lyric peek (Classic mode) */}
+              {!isVerticalCanvasActive && prefs.syncedLyricsEnabled && !prefs.hideLyricsPreview && activeLyricText && (
                 <button
                   type="button"
                   onClick={() => setPanel('lyrics')}
@@ -2013,8 +2053,8 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   “{activeLyricText}”
                 </button>
               )}
-              {/* Optional Live Audio Visualizer / Ambient Waveform (controlled via Settings) */}
-              {prefs.audioVisualizerEnabled && (
+              {/* Optional Live Audio Visualizer / Ambient Waveform (Classic mode) */}
+              {!isVerticalCanvasActive && prefs.audioVisualizerEnabled && (
                 <div className="pt-1">
                   <AudioVisualizerCanvas
                     enabled={Boolean(prefs.audioVisualizerEnabled)}
@@ -2029,25 +2069,27 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
 
             {/* Scrubber & Timestamps */}
             <div
-              className={`space-y-1.5 transition-opacity duration-300 ${
-                isVerticalCanvasActive && cleanCinemaMode ? 'opacity-0 pointer-events-none' : 'opacity-100'
+              className={`space-y-1 transition-all duration-200 ${
+                isVerticalCanvasActive && cleanCinemaMode
+                  ? 'opacity-0 pointer-events-none translate-y-3'
+                  : 'opacity-100'
               }`}
             >
               {autoMixStatus?.active && (
                 <div className="flex items-center justify-center pb-0.5">
-                  <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full apu-accent-soft border apu-accent-ring text-[11px] font-semibold text-white shadow-lg">
-                    <span className="w-2 h-2 rounded-full apu-accent-bg animate-ping shrink-0" />
-                    <Sparkles className="w-3 h-3 apu-accent-text shrink-0" />
-                    <span className="truncate max-w-[230px]">
-                      {autoMixStatus.phase === 'out' && autoMixStatus.nextTitle
-                        ? `AutoMix · Mixing into ${autoMixStatus.nextTitle}`
-                        : 'AutoMix · Smoothly blending'}
-                    </span>
-                  </div>
+                  <p className="text-[11px] font-semibold text-white/85 truncate max-w-[260px]">
+                    {autoMixStatus.phase === 'out' && autoMixStatus.nextTitle
+                      ? `AutoMix · Mixing into ${autoMixStatus.nextTitle}`
+                      : 'AutoMix · Smoothly blending'}
+                  </p>
                 </div>
               )}
-              <div className="relative h-6 flex items-center">
-                <div className="w-full h-1.5 rounded-full bg-white/20 overflow-hidden">
+              <div className="relative h-6 flex items-center group">
+                <div
+                  className={`w-full rounded-full bg-white/25 overflow-hidden ${
+                    isVerticalCanvasActive ? 'h-1' : 'h-1.5'
+                  }`}
+                >
                   <div
                     className="h-full bg-white rounded-full transition-[width] duration-150 ease-linear"
                     style={{ width: `${progressPct}%` }}
@@ -2064,25 +2106,27 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   className="absolute inset-0 w-full opacity-0 cursor-pointer"
                 />
               </div>
-              <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-white/60">
+              <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-white/70">
                 <span>{fmt(currentTime)}</span>
-                <button
-                  type="button"
-                  onClick={() => setQualitySheetOpen(true)}
-                  className="px-2.5 py-0.5 rounded-lg border border-white/15 bg-white/10 hover:bg-white/15 inline-flex items-center gap-1.5 text-[11px] font-sans font-semibold text-white/95 transition-colors max-w-[200px]"
-                  aria-label="Select streaming audio quality"
-                  title="Tap to switch audio quality"
-                >
-                  <AudioLines className="w-3 h-3 apu-accent-text shrink-0" />
-                  <span className="truncate">
-                    {DOWNLOAD_TIERS.find((t) => t.id === prefs.audioQualityWifi)?.label || 'Lossless'}
-                    {isDownloaded
-                      ? ` · Offline`
-                      : prefs.audioQualityWifi === 'lossless'
-                      ? ' · 24-bit'
-                      : ''}
-                  </span>
-                </button>
+                {!isVerticalCanvasActive && (
+                  <button
+                    type="button"
+                    onClick={() => setQualitySheetOpen(true)}
+                    className="px-2.5 py-0.5 rounded-lg border border-white/15 bg-white/10 hover:bg-white/15 inline-flex items-center gap-1.5 text-[11px] font-sans font-semibold text-white/95 transition-colors max-w-[200px]"
+                    aria-label="Select streaming audio quality"
+                    title="Tap to switch audio quality"
+                  >
+                    <AudioLines className="w-3 h-3 apu-accent-text shrink-0" />
+                    <span className="truncate">
+                      {DOWNLOAD_TIERS.find((t) => t.id === prefs.audioQualityWifi)?.label || 'Lossless'}
+                      {isDownloaded
+                        ? ` · Offline`
+                        : prefs.audioQualityWifi === 'lossless'
+                        ? ' · 24-bit'
+                        : ''}
+                    </span>
+                  </button>
+                )}
                 <span>
                   {prefs.showTotalDuration
                     ? fmt(duration)
@@ -2093,8 +2137,10 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
 
             {/* Primary Transport Controls */}
             <div
-              className={`flex items-center justify-between gap-2 px-1 transition-opacity duration-300 ${
-                isVerticalCanvasActive && cleanCinemaMode ? 'opacity-0 pointer-events-none' : 'opacity-100'
+              className={`flex items-center justify-between gap-2 px-1 transition-all duration-200 ${
+                isVerticalCanvasActive && cleanCinemaMode
+                  ? 'opacity-0 pointer-events-none translate-y-3'
+                  : 'opacity-100'
               }`}
             >
               <button
@@ -2104,7 +2150,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   onToggleShuffle();
                 }}
                 className={`min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center transition-colors ${
-                  shuffle ? 'apu-accent-text' : 'text-white/60 hover:text-white'
+                  shuffle ? 'apu-accent-text' : 'text-white/70 hover:text-white'
                 }`}
                 aria-label="Toggle shuffle"
               >
@@ -2129,7 +2175,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   nativeHaptic('medium');
                   onTogglePlay();
                 }}
-                className="w-16 h-16 sm:w-[70px] sm:h-[70px] rounded-full bg-white text-black flex items-center justify-center shadow-2xl hover:scale-105 active:scale-95 transition-transform"
+                className="w-16 h-16 sm:w-[68px] sm:h-[68px] rounded-full bg-white text-black flex items-center justify-center shadow-2xl hover:scale-105 active:scale-95 transition-transform"
                 aria-label={isPlaying ? 'Pause' : 'Play'}
               >
                 {isPlaying ? (
@@ -2158,7 +2204,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   onCycleRepeat();
                 }}
                 className={`min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center transition-colors ${
-                  repeatMode !== 'off' ? 'apu-accent-text' : 'text-white/60 hover:text-white'
+                  repeatMode !== 'off' ? 'apu-accent-text' : 'text-white/70 hover:text-white'
                 }`}
                 aria-label={`Repeat mode ${repeatMode}`}
               >
@@ -2166,40 +2212,139 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
               </button>
             </div>
 
-            {/* Volume Slider (zero-lag 60fps local slider; respects Hide Volume Bar toggle) */}
-            {!prefs.hideVolumeBar && (
+            {/* Spotify Canvas Bottom Thumb-Zone Utility Bar OR Classic Volume Slider */}
+            {isVerticalCanvasActive ? (
               <div
-                className={`flex items-center gap-3 px-1 pb-1 transition-opacity duration-300 ${
-                  isVerticalCanvasActive && cleanCinemaMode
-                    ? 'opacity-0 pointer-events-none'
-                    : 'opacity-100'
+                className={`flex items-center justify-between pt-0.5 transition-all duration-200 ${
+                  cleanCinemaMode ? 'opacity-0 pointer-events-none translate-y-3' : 'opacity-100'
                 }`}
               >
                 <button
                   type="button"
                   onClick={() => {
                     nativeHaptic('light');
-                    onToggleMute();
+                    setPanel('lyrics');
                   }}
-                  className="text-white/65 hover:text-white transition-colors"
-                  aria-label={muted ? 'Unmute' : 'Mute'}
+                  className="min-h-[44px] px-2.5 rounded-xl flex items-center gap-1.5 text-white/80 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap"
+                  aria-label="Open Lyrics"
                 >
-                  {muted || volume === 0 ? (
-                    <VolumeX className="w-4 h-4" />
-                  ) : (
-                    <Volume2 className="w-4 h-4" />
-                  )}
+                  <MessageSquareQuote className="w-4 h-4 shrink-0" />
+                  <span className="text-xs font-medium">Lyrics</span>
                 </button>
-                <SmoothVolumeSlider
-                  value={volume}
-                  muted={muted}
-                  onLiveChange={(v) => (onLiveVolume ? onLiveVolume(v) : onChangeVolume(v))}
-                  onCommit={onChangeVolume}
-                  trackBgClass="bg-white/20"
-                  fillClass="bg-white"
-                  ariaLabel="Volume"
-                />
+
+                <div className="flex items-center gap-1">
+                  {isYouTube && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        nativeHaptic('light');
+                        setCleanCinemaMode(false);
+                        handleSelectVideoMode(true);
+                      }}
+                      className="min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center text-white/80 hover:text-white hover:bg-white/10 transition-colors"
+                      aria-label="Watch full music video"
+                      title="Watch full music video"
+                    >
+                      <Film className="w-4 h-4" />
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      nativeHaptic('light');
+                      setQualitySheetOpen(true);
+                    }}
+                    className="min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center text-white/80 hover:text-white hover:bg-white/10 transition-colors"
+                    aria-label="Audio quality"
+                    title={`Quality: ${
+                      DOWNLOAD_TIERS.find((t) => t.id === prefs.audioQualityWifi)?.label || 'Lossless'
+                    }`}
+                  >
+                    <AudioLines className="w-4 h-4" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      nativeHaptic('light');
+                      setDownloadSheetOpen(true);
+                    }}
+                    className={`min-h-[44px] min-w-[44px] px-1.5 rounded-full flex items-center justify-center gap-1 transition-colors ${
+                      isDownloading
+                        ? 'text-[#ff6d82]'
+                        : isDownloaded
+                        ? 'text-emerald-400'
+                        : 'text-white/80 hover:text-white hover:bg-white/10'
+                    }`}
+                    aria-label={
+                      isDownloading
+                        ? `Downloading ${downloadProgress ?? 0}%`
+                        : isDownloaded
+                        ? 'Downloaded'
+                        : 'Download track'
+                    }
+                    title="Download with cover art & tags"
+                  >
+                    {isDownloading ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                        {typeof downloadProgress === 'number' && downloadProgress > 0 && (
+                          <span className="text-[10px] font-mono tabular-nums font-bold">
+                            {downloadProgress}%
+                          </span>
+                        )}
+                      </>
+                    ) : isDownloaded ? (
+                      <Check className="w-4 h-4" />
+                    ) : (
+                      <Download className="w-4 h-4" />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      nativeHaptic('light');
+                      setPanel('queue');
+                    }}
+                    className="min-h-[44px] min-w-[44px] rounded-full flex items-center justify-center text-white/80 hover:text-white hover:bg-white/10 transition-colors"
+                    aria-label="Open Up Next queue"
+                    title="Up Next"
+                  >
+                    <ListMusic className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
+            ) : (
+              !prefs.hideVolumeBar && (
+                <div className="flex items-center gap-3 px-1 pb-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      nativeHaptic('light');
+                      onToggleMute();
+                    }}
+                    className="text-white/65 hover:text-white transition-colors"
+                    aria-label={muted ? 'Unmute' : 'Mute'}
+                  >
+                    {muted || volume === 0 ? (
+                      <VolumeX className="w-4 h-4" />
+                    ) : (
+                      <Volume2 className="w-4 h-4" />
+                    )}
+                  </button>
+                  <SmoothVolumeSlider
+                    value={volume}
+                    muted={muted}
+                    onLiveChange={(v) => (onLiveVolume ? onLiveVolume(v) : onChangeVolume(v))}
+                    onCommit={onChangeVolume}
+                    trackBgClass="bg-white/20"
+                    fillClass="bg-white"
+                    ariaLabel="Volume"
+                  />
+                </div>
+              )
             )}
           </div>
         )}
@@ -2715,17 +2860,22 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
           </div>
         )}
 
-        {/* PANEL 3: YOUTUBE MUSIC UNLIMITED UP NEXT QUEUE & HISTORY MANAGER */}
+        {/* PANEL 3: BLOOMEE-STYLE TRANSLUCENT FROSTED-GLASS UP NEXT SHEET & HISTORY MANAGER */}
         {panel === 'queue' && (
-          <div className="flex-1 flex flex-col max-w-2xl w-full mx-auto py-2.5 gap-3 min-h-0">
-            <div className="flex items-center justify-between gap-2">
+          <div className="flex-1 flex flex-col max-w-2xl w-full mx-auto mt-1 min-h-0 apu-upnext-sheet rounded-t-3xl px-3.5 sm:px-5 pt-2.5 pb-1 gap-3 shadow-2xl">
+            {/* Centered Bottom-Sheet Drag Handle */}
+            <div className="flex justify-center pt-0.5 pb-0.5 shrink-0" aria-hidden="true">
+              <span className="w-10 h-1.5 rounded-full bg-white/30" />
+            </div>
+
+            <div className="flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-1.5 min-w-0">
                 <button
                   type="button"
                   onClick={() => setQueueSubTab('upnext')}
-                  className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-colors ${
+                  className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-colors ${
                     queueSubTab === 'upnext'
-                      ? 'bg-[#fa2d48] text-white'
+                      ? 'apu-accent-bg text-white shadow-sm'
                       : 'bg-white/10 text-white/75 hover:text-white'
                   }`}
                 >
@@ -2739,9 +2889,9 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   <button
                     type="button"
                     onClick={() => setQueueSubTab('history')}
-                    className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                    className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors ${
                       queueSubTab === 'history'
-                        ? 'bg-[#fa2d48] text-white'
+                        ? 'apu-accent-bg text-white shadow-sm'
                         : 'bg-white/10 text-white/75 hover:text-white'
                     }`}
                   >
@@ -2755,8 +2905,8 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                 <button
                   type="button"
                   onClick={onToggleShuffle}
-                  className={`min-h-[38px] px-3 rounded-xl text-xs font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors ${
-                    shuffle ? 'bg-[#fa2d48] text-white' : 'bg-white/10 text-white/75 hover:text-white'
+                  className={`min-h-[40px] px-3 rounded-xl text-xs font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                    shuffle ? 'apu-accent-bg text-white shadow-sm' : 'bg-white/10 text-white/75 hover:text-white'
                   }`}
                   aria-label="Toggle shuffle"
                 >
@@ -2766,9 +2916,9 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                 <button
                   type="button"
                   onClick={onCycleRepeat}
-                  className={`min-h-[38px] px-3 rounded-xl text-xs font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                  className={`min-h-[40px] px-3 rounded-xl text-xs font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors ${
                     repeatMode !== 'off'
-                      ? 'bg-[#fa2d48] text-white'
+                      ? 'apu-accent-bg text-white shadow-sm'
                       : 'bg-white/10 text-white/75 hover:text-white'
                   }`}
                   aria-label={`Repeat mode: ${repeatMode}`}
@@ -2805,7 +2955,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                     className="w-11 h-11 rounded-xl object-cover shrink-0"
                   />
                   <div className="min-w-0 flex-1">
-                    <p className="font-semibold text-sm truncate text-[#ff375f]">{track.title}</p>
+                    <p className="font-semibold text-sm truncate apu-accent-text">{track.title}</p>
                     {onOpenArtist ? (
                       <button
                         type="button"
@@ -2910,7 +3060,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   <div className="pt-3 border-t border-white/10 flex items-center justify-between gap-3 px-1">
                     <div className="min-w-0">
                       <p className="text-xs font-semibold text-white flex items-center gap-1.5">
-                        <Sparkles className="w-3.5 h-3.5 text-[#fa2d48] shrink-0" />
+                        <Sparkles className="w-3.5 h-3.5 apu-accent-text shrink-0" />
                         <span>Autoplay</span>
                       </p>
                       <p className="text-[11px] text-white/55 truncate mt-0.5">
@@ -2934,7 +3084,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                       >
                         <span
                           className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors duration-200 ${
-                            autoplayEnabled ? 'bg-[#fa2d48]' : 'bg-white/20'
+                            autoplayEnabled ? 'apu-accent-bg' : 'bg-white/20'
                           }`}
                         >
                           <span
@@ -2962,7 +3112,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                             }}
                             className={`min-h-[38px] px-4 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
                               isSelected
-                                ? 'bg-[#fa2d48] text-white shadow-sm'
+                                ? 'apu-accent-bg text-white shadow-sm'
                                 : 'bg-white/10 text-white/80 hover:bg-white/16 hover:text-white'
                             }`}
                           >
@@ -3613,6 +3763,23 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
                   <div className="min-w-0">
                     <p className="text-xs font-display font-bold truncate">Start Song Radio</p>
                     <p className="text-[11px] text-white/60 truncate">25+ similar songs</p>
+                  </div>
+                </button>
+              )}
+
+              {onSmartReplaceTrack && track.source === 'youtube' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreSheetOpen(false);
+                    onSmartReplaceTrack(track);
+                  }}
+                  className="p-3 rounded-2xl border border-white/10 bg-white/[0.05] hover:bg-white/[0.1] flex items-center gap-2.5 text-left transition-colors"
+                >
+                  <RefreshCw className="w-4 h-4 shrink-0 apu-accent-text" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-display font-bold truncate">Smart Replace</p>
+                    <p className="text-[11px] text-white/60 truncate">Switch official stream</p>
                   </div>
                 </button>
               )}
