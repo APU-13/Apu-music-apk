@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDownToLine,
   Check,
   CheckCircle2,
@@ -10,6 +11,7 @@ import {
   Package,
   RefreshCw,
   Share2,
+  ShieldCheck,
   Smartphone,
   Sparkles,
 } from 'lucide-react';
@@ -23,6 +25,15 @@ import {
 } from '../services/appUpdater';
 import { hasNativeAndroidEngine } from '../utils/nativeBridge';
 
+export type AppUpdatePhase =
+  | 'idle'
+  | 'needs_permission'
+  | 'downloading'
+  | 'verifying'
+  | 'installing'
+  | 'ready'
+  | 'error';
+
 interface AppUpdatesViewProps {
   installedVersion: string;
   latestRelease: AppReleaseInfo | null;
@@ -32,8 +43,12 @@ interface AppUpdatesViewProps {
   lastCheckedAt: number | null;
   updateDownloadProgress: number | null;
   isUpdating: boolean;
+  updatePhase: AppUpdatePhase;
+  updateStatusMessage: string | null;
+  isCachedUpdateReady: boolean;
   onCheckNow: () => void;
   onDownloadUpdate: () => void;
+  onForceRedownload: () => void;
   onShareFullApk: () => void;
   onShareDownloadLink: () => void;
   onCopyApkLink: () => void;
@@ -57,8 +72,12 @@ export const AppUpdatesView: React.FC<AppUpdatesViewProps> = ({
   lastCheckedAt,
   updateDownloadProgress,
   isUpdating,
+  updatePhase,
+  updateStatusMessage,
+  isCachedUpdateReady,
   onCheckNow,
   onDownloadUpdate,
+  onForceRedownload,
   onShareFullApk,
   onShareDownloadLink,
   onCopyApkLink,
@@ -67,12 +86,34 @@ export const AppUpdatesView: React.FC<AppUpdatesViewProps> = ({
   const isNativeAndroid = hasNativeAndroidEngine();
   const notes = parseReleaseNotes(latestRelease?.body || '');
   const directApkUrl = latestRelease?.apkDownloadUrl || GITHUB_RELEASES_URL;
+  const isBusy = isUpdating || updatePhase === 'downloading' || updatePhase === 'verifying' || updatePhase === 'installing';
 
   const handleCopy = () => {
     onCopyApkLink();
     setCopiedLink(true);
     window.setTimeout(() => setCopiedLink(false), 2000);
   };
+
+  const primaryButtonLabel = (() => {
+    if (updatePhase === 'downloading') {
+      return updateDownloadProgress !== null
+        ? `Downloading (${updateDownloadProgress}%)...`
+        : 'Downloading Update...';
+    }
+    if (updatePhase === 'verifying') return 'Verifying APK...';
+    if (updatePhase === 'installing') return 'Opening Installer...';
+    if (updatePhase === 'needs_permission') return 'Allow & Install Update';
+    if (updatePhase === 'error') return 'Retry Update';
+    if (isNativeAndroid && isCachedUpdateReady && latestRelease) {
+      return `Install Now (v${latestRelease.version} · Ready)`;
+    }
+    if (hasUpdate && latestRelease) {
+      return isNativeAndroid
+        ? `Update Now (v${latestRelease.version})`
+        : `Direct Download APK (v${latestRelease.version})`;
+    }
+    return isNativeAndroid ? 'Re-download & Install Latest APK' : 'Direct Download Android APK';
+  })();
 
   return (
     <div className="space-y-6 max-w-4xl">
@@ -119,7 +160,9 @@ export const AppUpdatesView: React.FC<AppUpdatesViewProps> = ({
               </div>
               <p className="text-xs text-zinc-500 dark:text-zinc-400">
                 {hasUpdate && latestRelease
-                  ? `New version v${latestRelease.version} is ready on GitHub Releases.`
+                  ? isCachedUpdateReady
+                    ? `v${latestRelease.version} is downloaded & verified — tap Install Now to update immediately.`
+                    : `New version v${latestRelease.version} is ready on GitHub Releases.`
                   : latestRelease
                   ? `You’re on the latest release (GitHub latest: v${latestRelease.version}).`
                   : 'Connected to GitHub Releases for automatic update notifications.'}
@@ -140,7 +183,7 @@ export const AppUpdatesView: React.FC<AppUpdatesViewProps> = ({
             {hasUpdate ? (
               <span className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#fa243c]/15 text-[#fa243c] border border-[#fa243c]/30 text-xs font-bold">
                 <Sparkles className="w-3.5 h-3.5" />
-                Update Available
+                {isCachedUpdateReady ? 'Ready to Install' : 'Update Available'}
               </span>
             ) : (
               <span className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/25 text-xs font-semibold">
@@ -199,45 +242,94 @@ export const AppUpdatesView: React.FC<AppUpdatesViewProps> = ({
             </ul>
           )}
 
-          {/* Live Android APK download progress bar */}
-          {isUpdating && (
+          {/* Live Android APK download / verification / install progress bar */}
+          {isBusy && (
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-xs font-medium">
                 <span className="flex items-center gap-2 text-[#fa243c]">
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  Downloading APK from GitHub...
+                  {updateStatusMessage ||
+                    (updatePhase === 'verifying'
+                      ? 'Verifying downloaded APK package...'
+                      : updatePhase === 'installing'
+                      ? 'Opening Android installer...'
+                      : 'Downloading APK from GitHub...')}
                 </span>
-                <span className="font-mono">
-                  {updateDownloadProgress !== null ? `${updateDownloadProgress}%` : '...'}
+                <span className="font-mono tabular-nums">
+                  {updatePhase === 'installing' || updatePhase === 'verifying'
+                    ? '100%'
+                    : updateDownloadProgress !== null
+                    ? `${updateDownloadProgress}%`
+                    : '...'}
                 </span>
               </div>
               <div className="w-full h-2 rounded-full bg-zinc-200 dark:bg-white/10 overflow-hidden">
                 <div
                   className="h-full apu-accent-bg transition-all duration-200"
-                  style={{ width: `${Math.max(8, updateDownloadProgress ?? 15)}%` }}
+                  style={{
+                    width: `${
+                      updatePhase === 'installing' || updatePhase === 'verifying'
+                        ? 100
+                        : Math.max(8, updateDownloadProgress ?? 12)
+                    }%`,
+                  }}
                 />
               </div>
+            </div>
+          )}
+
+          {/* Persistent Status Callouts for Permission, Ready-to-Install, or Errors */}
+          {!isBusy && updatePhase === 'needs_permission' && (
+            <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-700 dark:text-amber-300 flex items-start gap-2">
+              <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                {updateStatusMessage ||
+                  "Enable 'Allow from this source' in Android Settings — the update will download and install automatically as soon as you return."}
+              </span>
+            </div>
+          )}
+
+          {!isBusy && updatePhase === 'error' && updateStatusMessage && (
+            <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-red-300 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{updateStatusMessage}</span>
+            </div>
+          )}
+
+          {!isBusy && isNativeAndroid && isCachedUpdateReady && updatePhase !== 'error' && (
+            <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-700 dark:text-emerald-300 flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                APK verified and cached on your phone. Tap <strong>Install Now</strong> to launch Android&apos;s installer immediately with zero re-download.
+              </span>
             </div>
           )}
 
           <div className="flex flex-wrap items-center gap-2.5 pt-1">
             <button
               type="button"
-              disabled={isUpdating}
+              disabled={isBusy}
               onClick={onDownloadUpdate}
               className="min-h-[44px] px-5 rounded-xl apu-accent-bg text-white text-xs sm:text-sm font-bold inline-flex items-center gap-2 shadow-md hover:opacity-95 transition-opacity disabled:opacity-60"
             >
-              <ArrowDownToLine className="w-4 h-4" />
-              {isUpdating
-                ? 'Downloading Update...'
-                : hasUpdate
-                ? isNativeAndroid
-                  ? `Update Now (v${latestRelease?.version})`
-                  : `Direct Download APK (v${latestRelease?.version})`
-                : isNativeAndroid
-                ? 'Re-download Latest APK'
-                : 'Direct Download Android APK'}
+              {isBusy ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <ArrowDownToLine className="w-4 h-4" />
+              )}
+              {primaryButtonLabel}
             </button>
+
+            {isNativeAndroid && isCachedUpdateReady && !isBusy && (
+              <button
+                type="button"
+                onClick={onForceRedownload}
+                className="min-h-[44px] px-4 rounded-xl border border-zinc-200 dark:border-white/15 bg-white/70 dark:bg-white/[0.06] hover:bg-white dark:hover:bg-white/10 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Re-download APK
+              </button>
+            )}
 
             <a
               href={latestRelease?.htmlUrl || GITHUB_RELEASES_URL}

@@ -1,20 +1,20 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Check,
-  ChevronRight,
   Download,
   Heart,
   ListPlus,
   Loader2,
+  MoreVertical,
   Pause,
   Pin,
   PinOff,
   Play,
   Plus,
+  Radio,
   RefreshCw,
   Shuffle,
-  Sparkles,
   UserCheck,
   WifiOff,
   X,
@@ -29,6 +29,7 @@ import type {
 import type { UserPersonalizationProfile } from '../services/googlePersonalization';
 import type { SavedPlaybackSession } from '../utils/playbackSession';
 import { apiUrl } from '../utils/apiBase';
+import { nativeHaptic } from '../utils/nativeBridge';
 import { ytItemToTrack, type YouTubeResultItem } from './YouTubeStreamView';
 
 interface HomeMoodChip {
@@ -107,6 +108,8 @@ interface BitChordHomeViewProps {
   resumeCheckpoint?: SavedPlaybackSession | null;
   onResumeLastSession?: () => void;
   onDismissResumeCard?: () => void;
+  scrollContainerRef?: React.RefObject<HTMLElement | null>;
+  onRegisterHomeBackHandler?: (fn: (() => boolean) | null) => void;
 }
 
 const MUSIC_QUOTES: readonly string[] = [
@@ -266,6 +269,8 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
   resumeCheckpoint,
   onResumeLastSession,
   onDismissResumeCard,
+  scrollContainerRef,
+  onRegisterHomeBackHandler,
 }) => {
   const pinnedPlaylists = useMemo(
     () =>
@@ -274,14 +279,14 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
         .sort((a, b) => (b.pinnedAt || 0) - (a.pinnedAt || 0)),
     [playlists]
   );
-  const [greeting, setGreeting] = useState<string>(() => getGreeting());
-  const [quoteDeck, setQuoteDeck] = useState<QuoteDeckState>(() => loadOrAdvanceQuoteDeck(false));
   const [chips, setChips] = useState<HomeMoodChip[]>([]);
   const [activeMoodParams, setActiveMoodParams] = useState<string>('');
   const [quickPicks, setQuickPicks] = useState<Track[]>([]);
+  const [quickPickViewsMap, setQuickPickViewsMap] = useState<Record<string, string>>({});
   const [shelves, setShelves] = useState<HomeShelf[]>([]);
   const [loadingHome, setLoadingHome] = useState(false);
   const [homeError, setHomeError] = useState<string | null>(null);
+  const [homeRefreshTick, setHomeRefreshTick] = useState(0);
   const [personalMixTracks, setPersonalMixTracks] = useState<Track[]>([]);
   const [loadingPersonalMix, setLoadingPersonalMix] = useState(false);
   const [releaseRadarItems, setReleaseRadarItems] = useState<ReleaseRadarItem[]>([]);
@@ -291,48 +296,49 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
   const [openedCollection, setOpenedCollection] = useState<BrowseCollection | null>(null);
   const [collectionLoading, setCollectionLoading] = useState(false);
 
-  // Keep greeting strictly synced with real local device clock & shuffle quote every 10 minutes
-  useEffect(() => {
-    const syncClockAndQuote = () => {
-      setGreeting(getGreeting(new Date()));
-      setQuoteDeck((prev) => {
-        if (Date.now() - prev.updatedAt >= QUOTE_ROTATE_MS) {
-          return loadOrAdvanceQuoteDeck(false);
-        }
-        return prev;
-      });
-    };
+  // Speed Dial pagination, Song mixes 3-dot action sheet, and Pull-to-Refresh state
+  const [speedDialPage, setSpeedDialPage] = useState(0);
+  const speedDialScrollRef = useRef<HTMLDivElement | null>(null);
+  const [actionSheetTrack, setActionSheetTrack] = useState<Track | null>(null);
+  const [pullOffset, setPullOffset] = useState(0);
+  const [isPullRefreshing, setIsPullRefreshing] = useState(false);
+  const pullStartYRef = useRef<number | null>(null);
+  const pullActiveRef = useRef(false);
 
-    syncClockAndQuote();
-    const timer = window.setInterval(syncClockAndQuote, 30_000);
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') syncClockAndQuote();
-    };
-    window.addEventListener('focus', syncClockAndQuote);
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => {
-      window.clearInterval(timer);
-      window.removeEventListener('focus', syncClockAndQuote);
-      document.removeEventListener('visibilitychange', onVisibility);
-    };
-  }, []);
-
-  const activeQuote = MUSIC_QUOTES[quoteDeck.order[quoteDeck.cursor] ?? 0] ?? MUSIC_QUOTES[0];
   const firstName = userName?.trim().split(/\s+/)[0] || '';
 
-  // Load real YouTube Music Home feed & Mood Chips (BitChord / Apple Music Home)
+  // Register Home's inner back handler (closes 3-dot song sheet or artist/album collection first)
+  useEffect(() => {
+    if (!onRegisterHomeBackHandler) return;
+    onRegisterHomeBackHandler(() => {
+      if (actionSheetTrack) {
+        setActionSheetTrack(null);
+        return true;
+      }
+      if (openedCollection) {
+        setOpenedCollection(null);
+        return true;
+      }
+      return false;
+    });
+    return () => onRegisterHomeBackHandler(null);
+  }, [onRegisterHomeBackHandler, actionSheetTrack, openedCollection]);
+
+  // Load real YouTube Music Home feed & Mood Chips
   useEffect(() => {
     if (!isOnline || effectiveOfflineMode) {
       setLoadingHome(false);
+      setIsPullRefreshing(false);
       return;
     }
     const controller = new AbortController();
     setLoadingHome(true);
     setHomeError(null);
 
-    const url = activeMoodParams
-      ? apiUrl(`/api/youtube/home?params=${encodeURIComponent(activeMoodParams)}`)
-      : apiUrl('/api/youtube/home');
+    const qs = new URLSearchParams();
+    if (activeMoodParams) qs.set('params', activeMoodParams);
+    if (homeRefreshTick > 0) qs.set('refresh', String(homeRefreshTick));
+    const url = apiUrl(`/api/youtube/home${qs.toString() ? `?${qs.toString()}` : ''}`);
 
     void fetch(url, { signal: controller.signal })
       .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
@@ -341,23 +347,214 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
         if (Array.isArray(d.chips) && d.chips.length > 0 && chips.length === 0) {
           setChips(d.chips as HomeMoodChip[]);
         }
-        const picks = Array.isArray(d.quickPicks)
-          ? (d.quickPicks as YouTubeResultItem[]).map(ytItemToTrack)
-          : [];
-        setQuickPicks(picks);
-        setShelves(Array.isArray(d.shelves) ? (d.shelves as HomeShelf[]) : []);
+        const rawPicks = Array.isArray(d.quickPicks) ? (d.quickPicks as YouTubeResultItem[]) : [];
+        const rawShelves = Array.isArray(d.shelves) ? (d.shelves as HomeShelf[]) : [];
+        const viewsLookup: Record<string, string> = {};
+        const recordViews = (item: YouTubeResultItem) => {
+          const trackId = `yt-${item.videoId}`;
+          const viewStr = (item as YouTubeResultItem & { views?: string }).views;
+          if (viewStr && viewStr.trim()) {
+            viewsLookup[trackId] = viewStr.trim();
+          }
+        };
+        rawPicks.forEach(recordViews);
+        rawShelves.forEach((s) => {
+          if (s.kind === 'songs' && Array.isArray(s.songs)) {
+            s.songs.forEach(recordViews);
+          }
+        });
+        setQuickPickViewsMap(viewsLookup);
+        setQuickPicks(rawPicks.map(ytItemToTrack));
+        setShelves(rawShelves);
       })
       .catch((err) => {
         if ((err as Error).name === 'AbortError') return;
         setHomeError(err instanceof Error ? err.message : 'Unable to reach YouTube Music Home.');
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoadingHome(false);
+        if (!controller.signal.aborted) {
+          setLoadingHome(false);
+          setIsPullRefreshing(false);
+        }
       });
 
     return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeMoodParams, isOnline, effectiveOfflineMode]);
+  }, [activeMoodParams, isOnline, effectiveOfflineMode, homeRefreshTick]);
+
+  // Trigger a fresh pull-to-refresh Home reload
+  const triggerHomeRefresh = useCallback(() => {
+    if (!isOnline || effectiveOfflineMode) return;
+    nativeHaptic('medium');
+    setIsPullRefreshing(true);
+    setHomeRefreshTick((t) => t + 1);
+    setReleaseRadarRefreshTick((t) => t + 1);
+    onRefreshGoogleSync?.();
+  }, [isOnline, effectiveOfflineMode, onRefreshGoogleSync]);
+
+  // Touch Pull-to-Refresh handlers (strictly active when parent scroll viewport is at top)
+  const handleHomeTouchStart = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      if (isPullRefreshing || e.touches.length !== 1) return;
+      const scrollEl = scrollContainerRef?.current;
+      const atTop = scrollEl ? scrollEl.scrollTop <= 2 : window.scrollY <= 2;
+      if (!atTop) {
+        pullStartYRef.current = null;
+        pullActiveRef.current = false;
+        return;
+      }
+      pullStartYRef.current = e.touches[0].clientY;
+      pullActiveRef.current = true;
+    },
+    [isPullRefreshing, scrollContainerRef]
+  );
+
+  const handleHomeTouchMove = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      if (!pullActiveRef.current || pullStartYRef.current === null || e.touches.length !== 1) return;
+      const scrollEl = scrollContainerRef?.current;
+      if (scrollEl && scrollEl.scrollTop > 2) {
+        pullActiveRef.current = false;
+        pullStartYRef.current = null;
+        setPullOffset(0);
+        return;
+      }
+      const deltaY = e.touches[0].clientY - pullStartYRef.current;
+      if (deltaY > 6) {
+        const damped = Math.min(76, Math.round((deltaY - 6) * 0.48));
+        setPullOffset(damped);
+      } else {
+        setPullOffset(0);
+      }
+    },
+    [scrollContainerRef]
+  );
+
+  const handleHomeTouchEnd = useCallback(() => {
+    if (pullActiveRef.current && pullOffset >= 52) {
+      triggerHomeRefresh();
+    }
+    pullStartYRef.current = null;
+    pullActiveRef.current = false;
+    setPullOffset(0);
+  }, [pullOffset, triggerHomeRefresh]);
+
+  // 3x3 Swipeable Speed Dial Pool: Priority merge of Recent plays -> Liked songs -> Live Quick Picks -> Library
+  const speedDialTracks = useMemo(() => {
+    const out: Track[] = [];
+    const seen = new Set<string>();
+    const pushTrack = (t?: Track | null) => {
+      if (!t || !t.id || !t.coverUrl || seen.has(t.id)) return;
+      if (out.length >= 27) return;
+      seen.add(t.id);
+      out.push(t);
+    };
+
+    // When a mood filter chip is actively selected, prioritize live mood tracks first
+    if (activeMoodParams) {
+      quickPicks.forEach(pushTrack);
+      shelves.forEach((s) => {
+        if (s.kind === 'songs' && Array.isArray(s.songs)) {
+          s.songs.map(ytItemToTrack).forEach(pushTrack);
+        }
+      });
+    }
+
+    // 1. Recent listening history
+    for (const entry of scrobbleHistory) {
+      pushTrack(trackMap.get(entry.trackId));
+      if (out.length >= 10 && !effectiveOfflineMode) break;
+    }
+    // 2. Liked songs
+    for (const id of likedTrackIds) {
+      pushTrack(trackMap.get(id));
+      if (out.length >= 16 && !effectiveOfflineMode) break;
+    }
+    // 3. Live YouTube Music Quick Picks (Official Audio prioritized)
+    if (!effectiveOfflineMode && isOnline) {
+      quickPicks.forEach(pushTrack);
+      shelves.forEach((s) => {
+        if (s.kind === 'songs' && Array.isArray(s.songs)) {
+          s.songs.map(ytItemToTrack).forEach(pushTrack);
+        }
+      });
+    }
+    // 4. Fallback to saved/local library tracks so Speed Dial always has vibrant covers offline too
+    allTracks.forEach(pushTrack);
+
+    return out.slice(0, 27);
+  }, [
+    activeMoodParams,
+    scrobbleHistory,
+    likedTrackIds,
+    trackMap,
+    quickPicks,
+    shelves,
+    allTracks,
+    effectiveOfflineMode,
+    isOnline,
+  ]);
+
+  const speedDialPages = useMemo(() => {
+    const pages: Track[][] = [];
+    for (let i = 0; i < speedDialTracks.length; i += 9) {
+      const slice = speedDialTracks.slice(i, i + 9);
+      if (slice.length > 0) pages.push(slice);
+      if (pages.length >= 3) break;
+    }
+    return pages;
+  }, [speedDialTracks]);
+
+  // Reset Speed Dial scroll to page 0 when mood chip changes
+  useEffect(() => {
+    setSpeedDialPage(0);
+    if (speedDialScrollRef.current) {
+      speedDialScrollRef.current.scrollTo({ left: 0, behavior: 'auto' });
+    }
+  }, [activeMoodParams]);
+
+  // "Song mixes" Horizontal 4-Row Carousel Pool (prioritizes fresh live songs not on Speed Dial page 1)
+  const songMixTracks = useMemo(() => {
+    const out: Track[] = [];
+    const seen = new Set<string>();
+    const pageOneIds = new Set((speedDialPages[0] || []).map((t) => t.id));
+    const pushIfNew = (t?: Track | null, skipPageOne = false) => {
+      if (!t || !t.id || !t.coverUrl || seen.has(t.id)) return;
+      if (skipPageOne && pageOneIds.has(t.id)) return;
+      if (out.length >= 20) return;
+      seen.add(t.id);
+      out.push(t);
+    };
+
+    const shelfSongsList: Track[] = [];
+    shelves.forEach((s) => {
+      if (s.kind === 'songs' && Array.isArray(s.songs)) {
+        s.songs.forEach((item) => shelfSongsList.push(ytItemToTrack(item)));
+      }
+    });
+
+    // Pass 1: Fresh songs not already displayed on Speed Dial page 1
+    shelfSongsList.forEach((t) => pushIfNew(t, true));
+    quickPicks.forEach((t) => pushIfNew(t, true));
+    personalMixTracks.forEach((t) => pushIfNew(t, true));
+
+    // Pass 2: Allow remaining tracks if we have fewer than 12 songs
+    if (out.length < 12) {
+      quickPicks.forEach((t) => pushIfNew(t, false));
+      shelfSongsList.forEach((t) => pushIfNew(t, false));
+      allTracks.forEach((t) => pushIfNew(t, false));
+    }
+
+    return out.slice(0, 20);
+  }, [shelves, quickPicks, personalMixTracks, allTracks, speedDialPages]);
+
+  const songMixColumns = useMemo(() => {
+    const cols: Track[][] = [];
+    for (let i = 0; i < songMixTracks.length; i += 4) {
+      cols.push(songMixTracks.slice(i, i + 4));
+    }
+    return cols;
+  }, [songMixTracks]);
 
   // Fetch personalized "Made Just For {FirstName}" mix based on the user's synced Google listening taste
   const personalQuery = personalization?.recommendedQuery || '';
@@ -813,295 +1010,59 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
   }
 
   return (
-    <div className="space-y-9">
-      {/* 1. HOME GREETING, SHUFFLING MUSIC QUOTE & LIVE MOOD FILTER CHIPS */}
-      <section className="space-y-4">
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0 space-y-1.5">
-            <div className="flex items-center gap-2.5">
-              {isSignedIn && userPhotoUrl && (
-                <img
-                  src={userPhotoUrl}
-                  alt={userName || 'Account avatar'}
-                  referrerPolicy="no-referrer"
-                  className="w-7 h-7 rounded-full object-cover ring-2 ring-[#fa243c]/50 shrink-0"
-                />
-              )}
-              <p className="text-xs font-semibold uppercase tracking-wider apu-accent-text truncate">
-                {firstName ? `${greeting}, ${firstName}` : greeting}
-              </p>
-            </div>
-            <h1 className="text-3xl sm:text-4xl font-display font-bold tracking-tight">
-              Home
-            </h1>
-            <button
-              type="button"
-              onClick={() => setQuoteDeck(loadOrAdvanceQuoteDeck(true))}
-              title="Shuffles every 10 minutes · Tap for next quote"
-              className="group text-left block pt-0.5 max-w-2xl"
-            >
-              <p
-                className="text-xs sm:text-sm italic text-zinc-600 dark:text-zinc-300/90 leading-relaxed pl-3 border-l-2 transition-all duration-500 group-hover:text-zinc-900 dark:group-hover:text-white"
-                style={{ borderColor: 'var(--apu-accent)' }}
-              >
-                &ldquo;{activeQuote}&rdquo;
-              </p>
-            </button>
+    <div
+      className="space-y-7 sm:space-y-8 relative"
+      onTouchStart={handleHomeTouchStart}
+      onTouchMove={handleHomeTouchMove}
+      onTouchEnd={handleHomeTouchEnd}
+      onTouchCancel={handleHomeTouchEnd}
+    >
+      {/* PULL-TO-REFRESH INDICATOR (Smooth compositor transform, visible only when pulling or refreshing) */}
+      {(pullOffset > 0 || isPullRefreshing) && (
+        <div
+          className="flex items-center justify-center overflow-hidden transition-all duration-150"
+          style={{
+            height: isPullRefreshing ? 44 : Math.max(24, pullOffset),
+            opacity: isPullRefreshing ? 1 : Math.min(1, pullOffset / 46),
+          }}
+        >
+          <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-zinc-200/90 dark:bg-white/[0.12] backdrop-blur-md text-xs font-semibold text-zinc-800 dark:text-white shadow-sm">
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${isPullRefreshing ? 'animate-spin apu-accent-text' : ''}`}
+              style={
+                !isPullRefreshing
+                  ? { transform: `rotate(${Math.round(pullOffset * 4)}deg)` }
+                  : undefined
+              }
+            />
+            <span>
+              {isPullRefreshing
+                ? 'Refreshing mixes...'
+                : pullOffset >= 52
+                ? 'Release to refresh'
+                : 'Pull for fresh mixes'}
+            </span>
           </div>
-          <button
-            type="button"
-            onClick={onOpenMoodMix}
-            className="min-h-[40px] px-3.5 sm:px-4 rounded-xl apu-accent-soft font-semibold text-xs flex items-center gap-1.5 hover:opacity-90 transition-all whitespace-nowrap shrink-0 mt-1"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            AI Mood Mix
-          </button>
         </div>
+      )}
 
-        {/* PERSONALIZED GOOGLE ACCOUNT SPACE (Synced Playlists, Liked Songs & Listening Taste) */}
-        {isSignedIn ? (
-          <div className="rounded-3xl p-4 sm:p-5 bg-gradient-to-br from-[#fa243c]/12 via-zinc-100/90 to-zinc-100/60 dark:from-[#fa243c]/18 dark:via-[#1c1c1e] dark:to-[#161618] border border-zinc-200/70 dark:border-white/10 space-y-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="min-w-0">
-                <p className="text-xs font-semibold text-zinc-900 dark:text-white flex items-center gap-1.5">
-                  <UserCheck className="w-3.5 h-3.5 text-[#fa243c]" />
-                  {firstName ? `${firstName}’s Personal Space` : 'Your Personal Space'}
-                </p>
-                <p className="text-[11px] text-zinc-600 dark:text-zinc-400 mt-0.5">
-                  {isSyncingGoogle
-                    ? 'Fetching your Google playlists, liked songs & listening taste...'
-                    : personalization?.topArtists?.length
-                    ? `Tuned to ${personalization.topArtists.slice(0, 3).join(', ')}`
-                    : `${likedTrackIds.length} liked songs · ${playlists.length} playlists synced with your Google account`}
-                </p>
-              </div>
-              {onRefreshGoogleSync && isOnline && !effectiveOfflineMode && (
-                <button
-                  type="button"
-                  disabled={isSyncingGoogle}
-                  onClick={onRefreshGoogleSync}
-                  className="min-h-[32px] px-3 rounded-xl bg-white/80 dark:bg-white/10 hover:bg-white dark:hover:bg-white/15 border border-zinc-200/80 dark:border-white/10 text-[11px] font-semibold text-zinc-800 dark:text-zinc-200 inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
-                >
-                  <RefreshCw className={`w-3 h-3 ${isSyncingGoogle ? 'animate-spin' : ''}`} />
-                  {isSyncingGoogle ? 'Syncing...' : 'Sync Google'}
-                </button>
-              )}
-            </div>
-
-            {/* Auto-detected Taste DNA Tags */}
-            {personalization && personalization.tasteTags.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                {personalization.tasteTags.map((tag) => (
-                  <span
-                    key={tag}
-                    className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-white/75 dark:bg-white/10 text-zinc-800 dark:text-zinc-200 border border-zinc-200/60 dark:border-white/10"
-                  >
-                    {tag}
-                  </span>
-                ))}
-              </div>
-            )}
-
-            {/* Quick-Launch Liked Songs & Synced Playlists */}
-            <div className="flex gap-2.5 overflow-x-auto pb-0.5 -mx-0.5 px-0.5">
-              <button
-                type="button"
-                onClick={onOpenLikedSongs}
-                className="shrink-0 min-w-[158px] p-3 rounded-2xl bg-gradient-to-br from-[#fa243c] to-[#be123c] text-white text-left shadow-sm hover:opacity-95 transition-opacity"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center -space-x-1.5">
-                    {likedTrackIds
-                      .map((id) => trackMap.get(id)?.coverUrl)
-                      .filter(Boolean)
-                      .slice(0, 3)
-                      .map((cover, idx) => (
-                        <img
-                          key={`liked-thumb-${idx}`}
-                          src={cover}
-                          alt=""
-                          className="w-6 h-6 rounded-md object-cover ring-1 ring-white/40"
-                        />
-                      ))}
-                    {!likedTrackIds.some((id) => trackMap.get(id)?.coverUrl) && (
-                      <Heart className="w-4 h-4 fill-current" />
-                    )}
-                  </div>
-                  <span className="text-[10px] font-semibold opacity-90">
-                    {likedTrackIds.length} songs
-                  </span>
-                </div>
-                <p className="font-display font-bold text-xs mt-2.5 truncate">Liked Songs</p>
-                <p className="text-[10px] text-white/80 truncate">
-                  {likedTrackIds.length > 0 ? 'YouTube & saved favorites' : 'Tap to view or sync likes'}
-                </p>
-              </button>
-
-              {playlists.slice(0, 8).map((pl) => {
-                const resolvedTracks = pl.trackIds
-                  .map((id) => trackMap.get(id))
-                  .filter((t): t is Track => Boolean(t));
-                const firstCover = resolvedTracks[0]?.coverUrl;
-                const displayCount = resolvedTracks.length || pl.trackIds.length;
-                return (
-                  <button
-                    key={`home-pl-${pl.id}`}
-                    type="button"
-                    onClick={() => onOpenPlaylist?.(pl)}
-                    className="shrink-0 min-w-[162px] max-w-[192px] p-3 rounded-2xl bg-white/85 dark:bg-white/[0.07] hover:bg-white dark:hover:bg-white/[0.12] border border-zinc-200/70 dark:border-white/10 text-left transition-colors"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      {firstCover ? (
-                        <img
-                          src={firstCover}
-                          alt={pl.name}
-                          className="w-7 h-7 rounded-lg object-cover shadow-sm"
-                        />
-                      ) : (
-                        <span
-                          className="w-7 h-7 rounded-lg shrink-0 flex items-center justify-center text-[10px] font-bold text-white shadow-sm"
-                          style={{ backgroundColor: pl.accentColor || '#fa243c' }}
-                        >
-                          {pl.name.slice(0, 1).toUpperCase()}
-                        </span>
-                      )}
-                      <span className="text-[10px] font-mono text-zinc-500 dark:text-zinc-400">
-                        {displayCount} {displayCount === 1 ? 'track' : 'tracks'}
-                      </span>
-                    </div>
-                    <p className="font-display font-semibold text-xs text-zinc-900 dark:text-white mt-2 truncate">
-                      {pl.name}
-                    </p>
-                    <p className="text-[10px] text-zinc-500 dark:text-zinc-400 truncate">
-                      {pl.mood || 'Synced Playlist'}
-                    </p>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        ) : (
-          onSignIn &&
-          isOnline && (
-            <div className="rounded-3xl p-4 sm:p-5 bg-gradient-to-r from-[#fa243c]/12 via-zinc-100/90 to-zinc-100/60 dark:from-[#fa243c]/18 dark:via-[#1c1c1e] dark:to-[#161618] border border-zinc-200/70 dark:border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="min-w-0 space-y-0.5">
-                <p className="text-sm font-display font-bold text-zinc-900 dark:text-white">
-                  Make APU Music truly yours
-                </p>
-                <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
-                  Sign in with your Google account to automatically import your playlists, liked songs, favorite artists, and get smarter YouTube recommendations.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={onSignIn}
-                className="min-h-[40px] px-4 rounded-xl apu-accent-bg text-white text-xs font-bold shadow-sm hover:opacity-95 transition-opacity whitespace-nowrap shrink-0 self-start sm:self-center"
-              >
-                Sign In with Google
-              </button>
-            </div>
-          )
-        )}
-
-        {/* PINNED PLAYLISTS QUICK-ACCESS STRIP (Hidden when none are pinned) */}
-        {pinnedPlaylists.length > 0 && (
-          <div className="space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 flex items-center gap-1.5">
-                <Pin className="w-3.5 h-3.5 apu-accent-text" />
-                Pinned Playlists
-              </p>
-              <span className="text-[11px] font-mono text-zinc-400">
-                {pinnedPlaylists.length} pinned
-              </span>
-            </div>
-            <div className="flex items-stretch gap-3 overflow-x-auto pb-1 -mx-1 px-1">
-              {pinnedPlaylists.map((pl) => {
-                const resolvedTracks = pl.trackIds
-                  .map((id) => trackMap.get(id))
-                  .filter((t): t is Track => Boolean(t));
-                const cover = resolvedTracks[0]?.coverUrl;
-                const count = resolvedTracks.length || pl.trackIds.length;
-                return (
-                  <div
-                    key={`pinned-home-${pl.id}`}
-                    className="shrink-0 w-[238px] rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#16161a] p-2.5 flex items-center gap-2.5 shadow-sm transition-colors hover:border-zinc-300 dark:hover:border-white/20"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => onOpenPlaylist?.(pl)}
-                      className="flex items-center gap-2.5 flex-1 min-w-0 text-left"
-                    >
-                      {cover ? (
-                        <img
-                          src={cover}
-                          alt={pl.name}
-                          referrerPolicy="no-referrer"
-                          className="w-11 h-11 rounded-xl object-cover shrink-0 shadow-sm"
-                        />
-                      ) : (
-                        <div
-                          className="w-11 h-11 rounded-xl shrink-0 flex items-center justify-center text-white font-display font-bold text-sm shadow-sm"
-                          style={{ backgroundColor: pl.accentColor || 'var(--apu-accent)' }}
-                        >
-                          {pl.name.slice(0, 1).toUpperCase()}
-                        </div>
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <p className="text-xs font-display font-bold truncate">{pl.name}</p>
-                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate mt-0.5">
-                          {count} {count === 1 ? 'song' : 'songs'}
-                        </p>
-                      </div>
-                    </button>
-                    <div className="flex items-center gap-0.5 shrink-0">
-                      {resolvedTracks.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onPlayPlaylist
-                              ? onPlayPlaylist(pl)
-                              : onPlayTrack(resolvedTracks[0], resolvedTracks)
-                          }
-                          className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center apu-accent-text hover:bg-zinc-100 dark:hover:bg-white/[0.08] transition-colors"
-                          aria-label={`Play ${pl.name}`}
-                          title={`Play ${pl.name}`}
-                        >
-                          <Play className="w-4 h-4 fill-current" />
-                        </button>
-                      )}
-                      {onTogglePinPlaylist && (
-                        <button
-                          type="button"
-                          onClick={() => onTogglePinPlaylist(pl.id)}
-                          className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-zinc-400 hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-white/[0.08] transition-colors"
-                          aria-label={`Unpin ${pl.name}`}
-                          title="Unpin from Home"
-                        >
-                          <PinOff className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* Horizontal Mood Filter Chips */}
-        {!hideHomeMoods && !effectiveOfflineMode && isOnline && chips.length > 0 && (
-          <div className="flex items-center gap-2 overflow-x-auto pb-1">
+      {/* 1. HORIZONTAL MOOD FILTER CHIPS (YouTube Music Style) */}
+      {!hideHomeMoods && !effectiveOfflineMode && isOnline && (
+        <section aria-label="Mood filters" className="-mx-3.5 px-3.5 sm:-mx-1 sm:px-1">
+          <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
             <button
               type="button"
-              onClick={() => setActiveMoodParams('')}
-              className={`min-h-[36px] px-4 rounded-xl text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
+              onClick={() => {
+                nativeHaptic('tick');
+                setActiveMoodParams('');
+              }}
+              className={`min-h-[38px] px-3.5 rounded-lg text-[13px] font-medium transition-colors whitespace-nowrap shrink-0 border ${
                 activeMoodParams === ''
-                  ? 'apu-accent-bg text-white shadow-sm'
-                  : 'bg-zinc-200/75 dark:bg-[#1c1c1e] text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-[#2c2c2e]'
+                  ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-white dark:text-black dark:border-white font-semibold'
+                  : 'bg-zinc-200/80 dark:bg-white/[0.11] text-zinc-800 dark:text-zinc-100 border-zinc-300/60 dark:border-white/[0.08] hover:bg-zinc-200 dark:hover:bg-white/[0.18]'
               }`}
             >
-              For You
+              All
             </button>
             {chips.map((chip) => {
               const active = activeMoodParams === chip.params;
@@ -1109,11 +1070,14 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
                 <button
                   key={chip.label}
                   type="button"
-                  onClick={() => setActiveMoodParams(active ? '' : chip.params)}
-                  className={`min-h-[36px] px-4 rounded-xl text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
+                  onClick={() => {
+                    nativeHaptic('tick');
+                    setActiveMoodParams(active ? '' : chip.params);
+                  }}
+                  className={`min-h-[38px] px-3.5 rounded-lg text-[13px] font-medium transition-colors whitespace-nowrap shrink-0 border ${
                     active
-                      ? 'apu-accent-bg text-white shadow-sm'
-                      : 'bg-zinc-200/75 dark:bg-[#1c1c1e] text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-[#2c2c2e]'
+                      ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-white dark:text-black dark:border-white font-semibold'
+                      : 'bg-zinc-200/80 dark:bg-white/[0.11] text-zinc-800 dark:text-zinc-100 border-zinc-300/60 dark:border-white/[0.08] hover:bg-zinc-200 dark:hover:bg-white/[0.18]'
                   }`}
                 >
                   {chip.label}
@@ -1121,24 +1085,366 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
               );
             })}
           </div>
-        )}
-      </section>
+        </section>
+      )}
 
-      {/* 0. PICK UP WHERE YOU LEFT OFF — AUTOMATIC SESSION CHECKPOINT */}
+      {/* 2. ABOVE-THE-FOLD HERO STAGE: 3×3 SWIPEABLE SPEED DIAL + SONG MIXES 4-ROW CAROUSEL */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-7 lg:gap-8 items-start">
+        {/* 2A. 3×3 SWIPEABLE SPEED DIAL GRID */}
+        <section aria-label="Speed Dial" className="lg:col-span-5 space-y-3">
+          {loadingHome && speedDialTracks.length === 0 ? (
+            <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
+              {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => (
+                <div
+                  key={`sd-skel-${n}`}
+                  className="aspect-square rounded-xl bg-zinc-200 dark:bg-white/[0.08] animate-pulse"
+                />
+              ))}
+            </div>
+          ) : (
+            <>
+              <div
+                ref={speedDialScrollRef}
+                onScroll={(e) => {
+                  const el = e.currentTarget;
+                  if (el.clientWidth > 0) {
+                    const idx = Math.round(el.scrollLeft / el.clientWidth);
+                    if (idx !== speedDialPage && idx >= 0 && idx < speedDialPages.length) {
+                      setSpeedDialPage(idx);
+                    }
+                  }
+                }}
+                className="flex overflow-x-auto snap-x snap-mandatory gap-3 no-scrollbar -mx-0.5 px-0.5 py-0.5"
+              >
+                {speedDialPages.map((pageTracks, pageIdx) => (
+                  <div
+                    key={`sd-page-${pageIdx}`}
+                    className="w-full shrink-0 snap-center grid grid-cols-3 gap-2.5 sm:gap-3"
+                  >
+                    {pageTracks.map((track) => {
+                      const active = track.id === currentTrack.id;
+                      return (
+                        <button
+                          key={`sd-${pageIdx}-${track.id}`}
+                          type="button"
+                          onClick={() => {
+                            nativeHaptic('light');
+                            if (active) {
+                              onTogglePlay();
+                            } else {
+                              onPlayTrack(track, speedDialTracks);
+                            }
+                          }}
+                          className={`group relative aspect-square rounded-xl overflow-hidden bg-zinc-200 dark:bg-zinc-900 text-left transition-transform duration-150 active:scale-[0.97] ${
+                            active
+                              ? 'ring-[2.5px] ring-zinc-900 dark:ring-white shadow-lg z-10'
+                              : 'ring-1 ring-black/5 dark:ring-white/[0.08]'
+                          }`}
+                          aria-label={active ? `Toggle pause for ${track.title}` : `Play ${track.title}`}
+                        >
+                          <img
+                            src={track.coverUrl}
+                            alt={track.title}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                          />
+                          {/* Bottom readability scrim ensuring >= 4.5:1 contrast over bright covers */}
+                          <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/25 to-transparent pointer-events-none" />
+
+                          {/* Subtle active playback indicator */}
+                          {active && (
+                            <div className="absolute inset-0 flex items-center justify-center bg-black/25 pointer-events-none">
+                              <div className="w-9 h-9 rounded-full bg-black/55 backdrop-blur-sm text-white flex items-center justify-center shadow-md">
+                                {isPlaying ? (
+                                  <Pause className="w-4 h-4 fill-current" />
+                                ) : (
+                                  <Play className="w-4 h-4 fill-current ml-0.5" />
+                                )}
+                              </div>
+                            </div>
+                          )}
+
+                          <span className="absolute inset-x-0 bottom-0 px-2 pb-1.5 pt-5 text-[11px] sm:text-xs font-semibold text-white truncate drop-shadow-sm">
+                            {track.title}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
+
+              {/* Pagination Dots (• • •) */}
+              {speedDialPages.length > 1 && (
+                <div className="flex items-center justify-center gap-2 pt-0.5" role="tablist" aria-label="Speed Dial pages">
+                  {speedDialPages.map((_, idx) => {
+                    const isCurrentPage = idx === speedDialPage;
+                    return (
+                      <button
+                        key={`sd-dot-${idx}`}
+                        type="button"
+                        role="tab"
+                        aria-selected={isCurrentPage}
+                        aria-label={`Speed Dial page ${idx + 1}`}
+                        onClick={() => {
+                          setSpeedDialPage(idx);
+                          if (speedDialScrollRef.current) {
+                            speedDialScrollRef.current.scrollTo({
+                              left: idx * speedDialScrollRef.current.clientWidth,
+                              behavior: 'smooth',
+                            });
+                          }
+                        }}
+                        className="p-1.5 flex items-center justify-center"
+                      >
+                        <span
+                          className={`block rounded-full transition-all duration-200 ${
+                            isCurrentPage
+                              ? 'w-2 h-2 bg-zinc-900 dark:bg-white'
+                              : 'w-1.5 h-1.5 bg-zinc-400/55 dark:bg-white/30'
+                          }`}
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
+        </section>
+
+        {/* 2B. SONG MIXES — HORIZONTAL 4-ROW SNAP CAROUSEL WITH PLAY ALL & 3-DOT MENU */}
+        <section aria-label="Song mixes" className="lg:col-span-7 space-y-3.5 min-w-0">
+          <div className="flex items-center justify-between gap-3">
+            <h2 className="text-[22px] sm:text-2xl font-display font-bold tracking-tight">
+              Song mixes
+            </h2>
+            {songMixTracks.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  nativeHaptic('light');
+                  onPlayTrack(songMixTracks[0], songMixTracks);
+                }}
+                className="min-h-[34px] px-4 rounded-full border border-zinc-300 dark:border-white/25 text-xs font-semibold text-zinc-900 dark:text-white hover:bg-zinc-200/70 dark:hover:bg-white/10 active:scale-95 transition-all whitespace-nowrap shrink-0"
+              >
+                Play all
+              </button>
+            )}
+          </div>
+
+          {loadingHome && songMixTracks.length === 0 ? (
+            <div className="space-y-3">
+              {[1, 2, 3, 4].map((n) => (
+                <div key={`mix-skel-${n}`} className="flex items-center gap-3 animate-pulse">
+                  <div className="w-[52px] h-[52px] rounded-lg bg-zinc-200 dark:bg-white/10 shrink-0" />
+                  <div className="flex-1 space-y-2">
+                    <div className="h-3.5 w-3/5 rounded bg-zinc-200 dark:bg-white/10" />
+                    <div className="h-3 w-2/5 rounded bg-zinc-200 dark:bg-white/10" />
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : homeError && songMixTracks.length === 0 ? (
+            <div className="rounded-2xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#1c1c1e] p-5 flex items-center justify-between gap-3 text-xs text-zinc-500 dark:text-zinc-400">
+              <span>{homeError}</span>
+              <button
+                type="button"
+                onClick={triggerHomeRefresh}
+                className="min-h-[36px] px-3 rounded-lg apu-accent-bg text-white font-semibold shrink-0"
+              >
+                Retry
+              </button>
+            </div>
+          ) : (
+            <div className="flex gap-3.5 overflow-x-auto snap-x snap-mandatory pb-1 -mx-3.5 px-3.5 sm:-mx-1 sm:px-1 no-scrollbar">
+              {songMixColumns.map((colTracks, colIdx) => (
+                <div
+                  key={`mix-col-${colIdx}`}
+                  className="w-[87%] sm:w-[76%] lg:w-[88%] shrink-0 snap-start space-y-2.5"
+                >
+                  {colTracks.map((track) => {
+                    const active = track.id === currentTrack.id;
+                    const viewsLabel = quickPickViewsMap[track.id];
+                    const secondaryMeta = viewsLabel
+                      ? `${track.artist} · ${viewsLabel}`
+                      : track.album && track.album !== 'YouTube Music' && track.album !== 'Single'
+                      ? `${track.artist} · ${track.album}`
+                      : track.artist;
+
+                    return (
+                      <div
+                        key={`mix-row-${track.id}`}
+                        className={`group flex items-center gap-3 rounded-xl py-1 pr-0.5 transition-colors ${
+                          active ? 'bg-zinc-200/60 dark:bg-white/[0.08] pl-1' : ''
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            nativeHaptic('light');
+                            if (active) {
+                              onTogglePlay();
+                            } else {
+                              onPlayTrack(track, songMixTracks);
+                            }
+                          }}
+                          className="flex items-center gap-3 flex-1 min-w-0 text-left"
+                        >
+                          <div className="relative w-[52px] h-[52px] rounded-lg overflow-hidden bg-zinc-200 dark:bg-zinc-900 shrink-0 shadow-xs">
+                            <img
+                              src={track.coverUrl}
+                              alt={track.title}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
+                            <div
+                              className={`absolute inset-0 bg-black/45 flex items-center justify-center transition-opacity ${
+                                active ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                              }`}
+                            >
+                              {active && isPlaying ? (
+                                <Pause className="w-4 h-4 text-white fill-current" />
+                              ) : (
+                                <Play className="w-4 h-4 text-white fill-current ml-0.5" />
+                              )}
+                            </div>
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p
+                              className={`font-semibold text-[14px] leading-snug truncate ${
+                                active ? 'apu-accent-text' : 'text-zinc-900 dark:text-white'
+                              }`}
+                            >
+                              {track.title}
+                            </p>
+                            <p className="text-[12.5px] text-zinc-500 dark:text-zinc-400 truncate mt-0.5">
+                              {secondaryMeta}
+                            </p>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            nativeHaptic('tick');
+                            setActionSheetTrack(track);
+                          }}
+                          className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center text-zinc-500 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-white/10 transition-colors shrink-0"
+                          aria-label={`More options for ${track.title}`}
+                        >
+                          <MoreVertical className="w-4 h-4" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* 3. PINNED PLAYLISTS QUICK-ACCESS STRIP (Shown only when user pins playlists) */}
+      {pinnedPlaylists.length > 0 && (
+        <section aria-label="Pinned Playlists" className="space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-base sm:text-lg font-display font-bold tracking-tight flex items-center gap-1.5">
+              <Pin className="w-4 h-4 apu-accent-text" />
+              Pinned Playlists
+            </h2>
+            <span className="text-xs font-mono tabular-nums text-zinc-400">
+              {pinnedPlaylists.length} pinned
+            </span>
+          </div>
+          <div className="flex items-stretch gap-3 overflow-x-auto pb-1 -mx-1 px-1 no-scrollbar">
+            {pinnedPlaylists.map((pl) => {
+              const resolvedTracks = pl.trackIds
+                .map((id) => trackMap.get(id))
+                .filter((t): t is Track => Boolean(t));
+              const cover = resolvedTracks[0]?.coverUrl;
+              const count = resolvedTracks.length || pl.trackIds.length;
+              return (
+                <div
+                  key={`pinned-home-${pl.id}`}
+                  className="shrink-0 w-[238px] rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#16161a] p-2.5 flex items-center gap-2.5 shadow-sm transition-colors hover:border-zinc-300 dark:hover:border-white/20"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onOpenPlaylist?.(pl)}
+                    className="flex items-center gap-2.5 flex-1 min-w-0 text-left"
+                  >
+                    {cover ? (
+                      <img
+                        src={cover}
+                        alt={pl.name}
+                        referrerPolicy="no-referrer"
+                        className="w-11 h-11 rounded-xl object-cover shrink-0 shadow-sm"
+                      />
+                    ) : (
+                      <div
+                        className="w-11 h-11 rounded-xl shrink-0 flex items-center justify-center text-white font-display font-bold text-sm shadow-sm"
+                        style={{ backgroundColor: pl.accentColor || 'var(--apu-accent)' }}
+                      >
+                        {pl.name.slice(0, 1).toUpperCase()}
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-display font-bold truncate">{pl.name}</p>
+                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate mt-0.5">
+                        {count} {count === 1 ? 'song' : 'songs'}
+                      </p>
+                    </div>
+                  </button>
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    {resolvedTracks.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onPlayPlaylist
+                            ? onPlayPlaylist(pl)
+                            : onPlayTrack(resolvedTracks[0], resolvedTracks)
+                        }
+                        className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center apu-accent-text hover:bg-zinc-100 dark:hover:bg-white/[0.08] transition-colors"
+                        aria-label={`Play ${pl.name}`}
+                      >
+                        <Play className="w-4 h-4 fill-current" />
+                      </button>
+                    )}
+                    {onTogglePinPlaylist && (
+                      <button
+                        type="button"
+                        onClick={() => onTogglePinPlaylist(pl.id)}
+                        className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-zinc-400 hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-white/[0.08] transition-colors"
+                        aria-label={`Unpin ${pl.name}`}
+                      >
+                        <PinOff className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* 4. PICK UP WHERE YOU LEFT OFF — SESSION CHECKPOINT */}
       {resumeCheckpoint && !isPlaying && onResumeLastSession && (
         <section aria-label="Resume last playback session">
-          <div className="rounded-3xl p-4 sm:p-5 bg-white/95 dark:bg-[#1c1c1e] border border-zinc-200/80 dark:border-white/10 shadow-sm flex items-center gap-3.5 sm:gap-4">
+          <div className="rounded-2xl p-3.5 sm:p-4 bg-white/95 dark:bg-[#16161a] border border-zinc-200/80 dark:border-white/10 shadow-sm flex items-center gap-3.5">
             <img
               src={resumeCheckpoint.track.coverUrl}
               alt={resumeCheckpoint.track.title}
               referrerPolicy="no-referrer"
-              className="w-16 h-16 sm:w-[72px] sm:h-[72px] rounded-2xl object-cover bg-zinc-200 dark:bg-zinc-800 shrink-0 shadow-sm"
+              className="w-14 h-14 rounded-xl object-cover bg-zinc-200 dark:bg-zinc-800 shrink-0 shadow-sm"
             />
-            <div className="min-w-0 flex-1 space-y-1.5">
+            <div className="min-w-0 flex-1 space-y-1">
               <p className="text-[11px] font-semibold uppercase tracking-wider apu-accent-text">
                 Pick up where you left off
               </p>
-              <p className="font-display font-bold text-sm sm:text-base text-zinc-900 dark:text-white truncate">
+              <p className="font-display font-bold text-sm truncate">
                 {resumeCheckpoint.track.title}
               </p>
               <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
@@ -1147,10 +1453,10 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
                   ? ` · ${resumeCheckpoint.queueIds.length - 1} in queue`
                   : ''}
               </p>
-              <div className="flex items-center gap-2.5 pt-0.5">
-                <div className="flex-1 h-1.5 rounded-full bg-zinc-200 dark:bg-white/10 overflow-hidden">
+              <div className="flex items-center gap-2 pt-0.5">
+                <div className="flex-1 h-1 rounded-full bg-zinc-200 dark:bg-white/10 overflow-hidden">
                   <div
-                    className="h-full rounded-full bg-[#fa243c]"
+                    className="h-full rounded-full apu-accent-bg"
                     style={{
                       width: `${Math.min(
                         100,
@@ -1169,11 +1475,11 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
                 </span>
               </div>
             </div>
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-1 shrink-0">
               <button
                 type="button"
                 onClick={onResumeLastSession}
-                className="min-h-[44px] px-4 rounded-xl apu-accent-bg text-white text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 shadow-sm hover:opacity-95 active:scale-95 transition-all whitespace-nowrap"
+                className="min-h-[44px] px-4 rounded-xl apu-accent-bg text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm hover:opacity-95 active:scale-95 transition-all whitespace-nowrap"
               >
                 <Play className="w-3.5 h-3.5 fill-current" />
                 Resume
@@ -1193,7 +1499,104 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
         </section>
       )}
 
-      {/* 1. ARTIST RELEASE RADAR — NEW RELEASES FROM FAVORITE & TOP-PLAYED ARTISTS */}
+      {/* 5. PERSONALIZED GOOGLE QUICK-LAUNCH (Compact synced strip when signed in) */}
+      {isSignedIn && (likedTrackIds.length > 0 || playlists.length > 0) && (
+        <section aria-label="Your synced playlists" className="space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-base sm:text-lg font-display font-bold tracking-tight flex items-center gap-1.5">
+              <UserCheck className="w-4 h-4 apu-accent-text" />
+              {firstName ? `${firstName}’s Library` : 'Your Library'}
+            </h2>
+            {onRefreshGoogleSync && isOnline && !effectiveOfflineMode && (
+              <button
+                type="button"
+                disabled={isSyncingGoogle}
+                onClick={onRefreshGoogleSync}
+                className="min-h-[34px] px-3 rounded-full border border-zinc-200 dark:border-white/15 text-[11px] font-semibold text-zinc-700 dark:text-zinc-200 inline-flex items-center gap-1.5 hover:bg-zinc-200/60 dark:hover:bg-white/10 transition-colors disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3 h-3 ${isSyncingGoogle ? 'animate-spin' : ''}`} />
+                {isSyncingGoogle ? 'Syncing...' : 'Sync'}
+              </button>
+            )}
+          </div>
+          <div className="flex gap-2.5 overflow-x-auto pb-0.5 -mx-1 px-1 no-scrollbar">
+            <button
+              type="button"
+              onClick={onOpenLikedSongs}
+              className="shrink-0 min-w-[156px] p-3 rounded-2xl bg-gradient-to-br from-[#fa243c] to-[#be123c] text-white text-left shadow-sm hover:opacity-95 transition-opacity"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center -space-x-1.5">
+                  {likedTrackIds
+                    .map((id) => trackMap.get(id)?.coverUrl)
+                    .filter(Boolean)
+                    .slice(0, 3)
+                    .map((cover, idx) => (
+                      <img
+                        key={`liked-thumb-${idx}`}
+                        src={cover}
+                        alt=""
+                        className="w-6 h-6 rounded-md object-cover ring-1 ring-white/40"
+                      />
+                    ))}
+                  {!likedTrackIds.some((id) => trackMap.get(id)?.coverUrl) && (
+                    <Heart className="w-4 h-4 fill-current" />
+                  )}
+                </div>
+                <span className="text-[10px] font-semibold opacity-90 tabular-nums">
+                  {likedTrackIds.length} songs
+                </span>
+              </div>
+              <p className="font-display font-bold text-xs mt-2.5 truncate">Liked Songs</p>
+              <p className="text-[10px] text-white/80 truncate">Saved favorites</p>
+            </button>
+
+            {playlists.slice(0, 8).map((pl) => {
+              const resolvedTracks = pl.trackIds
+                .map((id) => trackMap.get(id))
+                .filter((t): t is Track => Boolean(t));
+              const firstCover = resolvedTracks[0]?.coverUrl;
+              const displayCount = resolvedTracks.length || pl.trackIds.length;
+              return (
+                <button
+                  key={`home-pl-${pl.id}`}
+                  type="button"
+                  onClick={() => onOpenPlaylist?.(pl)}
+                  className="shrink-0 min-w-[162px] max-w-[192px] p-3 rounded-2xl bg-white/85 dark:bg-white/[0.06] hover:bg-white dark:hover:bg-white/[0.11] border border-zinc-200/70 dark:border-white/10 text-left transition-colors"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    {firstCover ? (
+                      <img
+                        src={firstCover}
+                        alt={pl.name}
+                        className="w-7 h-7 rounded-lg object-cover shadow-sm"
+                      />
+                    ) : (
+                      <span
+                        className="w-7 h-7 rounded-lg shrink-0 flex items-center justify-center text-[10px] font-bold text-white shadow-sm"
+                        style={{ backgroundColor: pl.accentColor || 'var(--apu-accent)' }}
+                      >
+                        {pl.name.slice(0, 1).toUpperCase()}
+                      </span>
+                    )}
+                    <span className="text-[10px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400">
+                      {displayCount} {displayCount === 1 ? 'track' : 'tracks'}
+                    </span>
+                  </div>
+                  <p className="font-display font-semibold text-xs text-zinc-900 dark:text-white mt-2 truncate">
+                    {pl.name}
+                  </p>
+                  <p className="text-[10px] text-zinc-500 dark:text-zinc-400 truncate">
+                    {pl.mood || 'Synced Playlist'}
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* 6. ARTIST RELEASE RADAR — NEW RELEASES FROM FAVORITE & TOP-PLAYED ARTISTS */}
       {!effectiveOfflineMode &&
         isOnline &&
         radarArtists.length > 0 &&
@@ -1216,18 +1619,18 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
                 className="w-11 h-11 rounded-xl bg-zinc-200/75 dark:bg-[#1c1c1e] hover:bg-zinc-200 dark:hover:bg-[#2c2c2e] text-zinc-700 dark:text-zinc-300 flex items-center justify-center transition-colors shrink-0 disabled:opacity-50"
               >
                 <RefreshCw
-                  className={`w-4 h-4 ${loadingReleaseRadar ? 'animate-spin text-[#fa243c]' : ''}`}
+                  className={`w-4 h-4 ${loadingReleaseRadar ? 'animate-spin apu-accent-text' : ''}`}
                 />
               </button>
             </div>
 
             {loadingReleaseRadar && releaseRadarItems.length === 0 ? (
-              <div className="p-6 rounded-2xl bg-zinc-100/80 dark:bg-[#1c1c1e] flex items-center gap-2.5 text-xs text-zinc-500 dark:text-zinc-400">
-                <Loader2 className="w-4 h-4 animate-spin text-[#fa243c]" />
+              <div className="p-5 rounded-2xl bg-zinc-100/80 dark:bg-[#1c1c1e] flex items-center gap-2.5 text-xs text-zinc-500 dark:text-zinc-400">
+                <Loader2 className="w-4 h-4 animate-spin apu-accent-text" />
                 Checking {radarArtists.slice(0, 3).join(', ')} for newest drops...
               </div>
             ) : (
-              <div className="flex gap-3.5 overflow-x-auto pb-2 -mx-1 px-1">
+              <div className="flex gap-3.5 overflow-x-auto pb-2 -mx-1 px-1 no-scrollbar">
                 {releaseRadarItems.map((item) => {
                   const isCurrentSingle =
                     Boolean(item.videoId) && currentTrack.youtubeVideoId === item.videoId;
@@ -1274,7 +1677,7 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
           </section>
         )}
 
-      {/* 1A. MADE JUST FOR {FIRSTNAME} — PERSONALIZED FROM GOOGLE ACCOUNT TASTE */}
+      {/* 7. MADE JUST FOR {FIRSTNAME} — PERSONALIZED MIX */}
       {isSignedIn && !effectiveOfflineMode && isOnline && (personalMixTracks.length > 0 || loadingPersonalMix) && (
         <section className="space-y-3.5">
           <div className="flex items-center justify-between gap-3">
@@ -1290,21 +1693,20 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
               <button
                 type="button"
                 onClick={() => onPlayTrack(personalMixTracks[0], personalMixTracks)}
-                className="min-h-[36px] px-3.5 rounded-xl apu-accent-bg text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-95 transition-opacity shrink-0"
+                className="min-h-[34px] px-4 rounded-full border border-zinc-300 dark:border-white/25 text-xs font-semibold hover:bg-zinc-200/70 dark:hover:bg-white/10 transition-colors shrink-0"
               >
-                <Play className="w-3.5 h-3.5 fill-current" />
-                Play Mix
+                Play all
               </button>
             )}
           </div>
 
           {loadingPersonalMix && personalMixTracks.length === 0 ? (
-            <div className="p-6 rounded-2xl bg-zinc-100/80 dark:bg-[#1c1c1e] flex items-center gap-2.5 text-xs text-zinc-500 dark:text-zinc-400">
-              <Loader2 className="w-4 h-4 animate-spin text-[#fa243c]" />
+            <div className="p-5 rounded-2xl bg-zinc-100/80 dark:bg-[#1c1c1e] flex items-center gap-2.5 text-xs text-zinc-500 dark:text-zinc-400">
+              <Loader2 className="w-4 h-4 animate-spin apu-accent-text" />
               Curating tracks based on your listening taste...
             </div>
           ) : (
-            <div className="flex gap-3.5 overflow-x-auto pb-2 -mx-1 px-1">
+            <div className="flex gap-3.5 overflow-x-auto pb-2 -mx-1 px-1 no-scrollbar">
               {personalMixTracks.map((track) => {
                 const active = track.id === currentTrack.id;
                 return (
@@ -1351,69 +1753,13 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
         </section>
       )}
 
-      {/* 1B. BITCHORD TOP PICKS FOR YOU (Signature 3:4 Editorial Cards fading into cover edge color) */}
-      {!hideTopPicks && !effectiveOfflineMode && isOnline && quickPicks.length > 0 && (
-        <section className="space-y-3.5">
-          <div className="flex items-center justify-between gap-4">
-            <h2 className="text-xl sm:text-2xl font-display font-bold tracking-tight">
-              Top Picks for You
-            </h2>
-            <button
-              type="button"
-              onClick={onOpenReplay}
-              className="min-h-[36px] px-3.5 rounded-xl bg-zinc-200/75 dark:bg-[#1c1c1e] text-xs font-semibold text-[#fa2d48] inline-flex items-center gap-1 hover:bg-zinc-200 dark:hover:bg-[#2c2c2e] transition-colors whitespace-nowrap shrink-0"
-            >
-              Replay {new Date().getFullYear()}
-              <ChevronRight className="w-3.5 h-3.5" />
-            </button>
-          </div>
-          <div className="flex gap-4 overflow-x-auto pb-2 -mx-1 px-1">
-            {quickPicks.slice(0, 8).map((track) => {
-              const active = track.id === currentTrack.id;
-              return (
-                <button
-                  key={`top-pick-${track.id}`}
-                  type="button"
-                  onClick={() => (active ? onTogglePlay() : onPlayTrack(track, [track]))}
-                  className="group relative w-44 sm:w-52 aspect-[3/4] rounded-3xl overflow-hidden shrink-0 bg-[#1c1c1e] border border-zinc-200/60 dark:border-white/10 text-left shadow-md"
-                >
-                  <img
-                    src={track.coverUrl}
-                    alt={track.title}
-                    referrerPolicy="no-referrer"
-                    className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                  />
-                  <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/30 to-transparent" />
-                  <div className="absolute top-3 right-3 w-9 h-9 rounded-full bg-black/50 backdrop-blur-md text-white flex items-center justify-center opacity-90 group-hover:bg-[#fa2d48] transition-colors">
-                    {active && isPlaying ? (
-                      <Pause className="w-4 h-4 fill-current" />
-                    ) : (
-                      <Play className="w-4 h-4 fill-current ml-0.5" />
-                    )}
-                  </div>
-                  <div className="absolute inset-x-0 bottom-0 p-4 space-y-0.5">
-                    <p className="text-[11px] font-medium text-white/75 truncate">
-                      {track.album !== 'YouTube Music' ? track.album : 'Top Pick'}
-                    </p>
-                    <p className="font-display font-bold text-sm sm:text-[15px] text-white line-clamp-2 leading-snug">
-                      {track.title}
-                    </p>
-                    <p className="text-xs text-white/80 truncate">{track.artist}</p>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </section>
-      )}
-
-      {/* 1C. FAVORITE ARTISTS CAROUSEL */}
+      {/* 8. FAVORITE ARTISTS CAROUSEL */}
       {favoriteArtists.length > 0 && (
         <section className="space-y-3.5">
-          <h2 className="text-lg sm:text-xl font-display font-bold tracking-tight">
+          <h2 className="text-xl sm:text-2xl font-display font-bold tracking-tight">
             Favorite Artists
           </h2>
-          <div className="flex gap-3.5 overflow-x-auto pb-1 -mx-1 px-1">
+          <div className="flex gap-3.5 overflow-x-auto pb-1 -mx-1 px-1 no-scrollbar">
             {favoriteArtists.map((artist) => (
               <button
                 key={artist.id}
@@ -1451,207 +1797,122 @@ export const BitChordHomeView: React.FC<BitChordHomeViewProps> = ({
         </section>
       )}
 
-      {/* 2. LISTEN AGAIN / JUMP BACK IN (BitChord Compact 2/3-Column Artwork Tiles) */}
-      {!hideRecents && listenAgainTracks.length > 0 && (
-        <section className="space-y-3.5">
-          <h2 className="text-lg sm:text-xl font-display font-bold tracking-tight">Listen Again</h2>
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3.5">
-            {listenAgainTracks.map((track) => {
-              const active = track.id === currentTrack.id;
-              return (
-                <button
-                  key={`again-${track.id}`}
-                  type="button"
-                  onClick={() => {
-                    if (active) onTogglePlay();
-                    else onPlayTrack(track, [track]);
-                  }}
-                  className="group text-left space-y-2"
-                >
-                  <div className="relative aspect-square rounded-2xl overflow-hidden bg-zinc-900 shadow-sm border border-zinc-200/60 dark:border-white/[0.08]">
-                    <img
-                      src={track.coverUrl}
-                      alt={track.title}
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                    />
-                    <div
-                      className={`absolute inset-0 bg-black/35 flex items-center justify-center transition-opacity ${
-                        active ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
-                      }`}
-                    >
-                      <div className="w-10 h-10 rounded-full bg-[#fa243c] text-white flex items-center justify-center shadow-lg">
-                        {active && isPlaying ? (
-                          <Pause className="w-4 h-4 fill-current" />
-                        ) : (
-                          <Play className="w-4 h-4 fill-current ml-0.5" />
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                  <div className="min-w-0">
-                    <p
-                      className={`font-display font-semibold text-xs sm:text-sm truncate ${
-                        active ? 'text-[#fa233b] dark:text-[#ff375f]' : ''
-                      }`}
-                    >
-                      {track.title}
-                    </p>
-                    <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
-                      {track.artist}
-                    </p>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </section>
-      )}
-
-      {/* 3. QUICK PICKS (BitChord Signature Multi-Column Real YouTube Music Track Grid) */}
-      {!effectiveOfflineMode && isOnline && (
-        <section className="space-y-4">
-          <div className="flex items-center justify-between gap-4">
-            <div>
-              <p className="text-[11px] font-medium uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-                Start Radio From A Song
-              </p>
-              <h2 className="text-xl sm:text-2xl font-display font-bold tracking-tight">
-                Quick Picks
-              </h2>
-            </div>
-            {quickPicks.length > 0 && (
+      {/* 9. SONG MIXES 3-DOT FLOATING QUICK-ACTION SHEET */}
+      {actionSheetTrack && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-3 sm:p-4"
+          onClick={() => setActionSheetTrack(null)}
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Options for ${actionSheetTrack.title}`}
+        >
+          <div
+            className="w-full max-w-sm rounded-3xl bg-white dark:bg-[#1a1a1f] border border-zinc-200/80 dark:border-white/12 shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-4 flex items-center gap-3 border-b border-zinc-200/70 dark:border-white/[0.08]">
+              <img
+                src={actionSheetTrack.coverUrl}
+                alt={actionSheetTrack.title}
+                referrerPolicy="no-referrer"
+                className="w-12 h-12 rounded-xl object-cover shrink-0"
+              />
+              <div className="min-w-0 flex-1">
+                <p className="font-display font-bold text-sm truncate">{actionSheetTrack.title}</p>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
+                  {actionSheetTrack.artist}
+                </p>
+              </div>
               <button
                 type="button"
-                onClick={() => onPlayTrack(quickPicks[0], quickPicks)}
-                className="min-h-[36px] px-4 rounded-xl border border-zinc-200 dark:border-white/12 text-xs font-semibold hover:border-[#fa243c]/60 transition-colors whitespace-nowrap shrink-0"
+                onClick={() => setActionSheetTrack(null)}
+                aria-label="Close options"
+                className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center text-zinc-500 hover:bg-zinc-200/60 dark:hover:bg-white/10"
               >
-                Play All
+                <X className="w-4 h-4" />
               </button>
-            )}
-          </div>
+            </div>
 
-          {loadingHome && quickPicks.length === 0 ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-              {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => (
-                <div
-                  key={n}
-                  className="p-2.5 rounded-2xl bg-white dark:bg-[#1c1c1e] border border-zinc-200/70 dark:border-white/[0.06] flex items-center gap-3 animate-pulse"
+            <div className="p-2 space-y-1">
+              <button
+                type="button"
+                onClick={() => {
+                  onPlayTrack(actionSheetTrack, [actionSheetTrack]);
+                  setActionSheetTrack(null);
+                }}
+                className="w-full min-h-[46px] px-3.5 rounded-xl flex items-center gap-3 text-sm font-medium hover:bg-zinc-100 dark:hover:bg-white/[0.08] transition-colors"
+              >
+                <Radio className="w-4 h-4 apu-accent-text shrink-0" />
+                <span>Start Song Radio</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onPlayNext(actionSheetTrack);
+                  setActionSheetTrack(null);
+                }}
+                className="w-full min-h-[46px] px-3.5 rounded-xl flex items-center gap-3 text-sm font-medium hover:bg-zinc-100 dark:hover:bg-white/[0.08] transition-colors"
+              >
+                <ListPlus className="w-4 h-4 text-zinc-500 dark:text-zinc-300 shrink-0" />
+                <span>Play Next</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleLike(actionSheetTrack.id);
+                  setActionSheetTrack(null);
+                }}
+                className="w-full min-h-[46px] px-3.5 rounded-xl flex items-center gap-3 text-sm font-medium hover:bg-zinc-100 dark:hover:bg-white/[0.08] transition-colors"
+              >
+                <Heart
+                  className={`w-4 h-4 shrink-0 ${
+                    likedTrackIds.includes(actionSheetTrack.id)
+                      ? 'text-[#fa243c] fill-current'
+                      : 'text-zinc-500 dark:text-zinc-300'
+                  }`}
+                />
+                <span>
+                  {likedTrackIds.includes(actionSheetTrack.id)
+                    ? 'Remove from Liked Songs'
+                    : 'Add to Liked Songs'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onAddToLibrary(actionSheetTrack);
+                  setActionSheetTrack(null);
+                }}
+                className="w-full min-h-[46px] px-3.5 rounded-xl flex items-center gap-3 text-sm font-medium hover:bg-zinc-100 dark:hover:bg-white/[0.08] transition-colors"
+              >
+                {savedTrackIds.has(actionSheetTrack.id) ? (
+                  <Check className="w-4 h-4 text-emerald-500 shrink-0" />
+                ) : (
+                  <Plus className="w-4 h-4 text-zinc-500 dark:text-zinc-300 shrink-0" />
+                )}
+                <span>
+                  {savedTrackIds.has(actionSheetTrack.id) ? 'Saved in Library' : 'Add to Library'}
+                </span>
+              </button>
+              {isOnline && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onAddToLibrary(actionSheetTrack);
+                    onToggleDownload(actionSheetTrack.id);
+                    setActionSheetTrack(null);
+                  }}
+                  className="w-full min-h-[46px] px-3.5 rounded-xl flex items-center gap-3 text-sm font-medium hover:bg-zinc-100 dark:hover:bg-white/[0.08] transition-colors"
                 >
-                  <div className="w-12 h-12 rounded-xl bg-zinc-200 dark:bg-white/10 shrink-0" />
-                  <div className="flex-1 space-y-2">
-                    <div className="h-3.5 w-3/4 rounded bg-zinc-200 dark:bg-white/10" />
-                    <div className="h-3 w-1/2 rounded bg-zinc-200 dark:bg-white/10" />
-                  </div>
-                </div>
-              ))}
+                  <Download className="w-4 h-4 text-zinc-500 dark:text-zinc-300 shrink-0" />
+                  <span>
+                    {downloadedIds.has(actionSheetTrack.id) ? 'Downloaded Offline' : 'Download Offline'}
+                  </span>
+                </button>
+              )}
             </div>
-          ) : homeError && quickPicks.length === 0 ? (
-            <div className="rounded-2xl border border-zinc-200 dark:border-white/10 bg-white dark:bg-[#1c1c1e] p-6 text-sm text-zinc-500 dark:text-zinc-400">
-              {homeError}
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
-              {quickPicks.slice(0, 12).map((track) => {
-                const active = track.id === currentTrack.id;
-                const saved = savedTrackIds.has(track.id);
-                return (
-                  <div
-                    key={track.id}
-                    className={`group p-2.5 rounded-2xl border flex items-center gap-3 transition-colors ${
-                      active
-                        ? 'border-[#fa243c]/60 bg-[#fa243c]/[0.06] dark:bg-[#fa243c]/[0.12]'
-                        : 'border-zinc-200/70 dark:border-white/[0.06] bg-white dark:bg-[#1c1c1e] hover:bg-zinc-50 dark:hover:bg-[#242426]'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (active) onTogglePlay();
-                        else onPlayTrack(track, [track]);
-                      }}
-                      className="flex items-center gap-3 flex-1 min-w-0 text-left"
-                    >
-                      <div className="relative w-12 h-12 rounded-xl overflow-hidden bg-zinc-900 shrink-0 shadow-sm">
-                        <img
-                          src={track.coverUrl}
-                          alt={track.title}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover"
-                        />
-                        <div
-                          className={`absolute inset-0 bg-black/45 flex items-center justify-center transition-opacity ${
-                            active ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
-                          }`}
-                        >
-                          {active && isPlaying ? (
-                            <Pause className="w-4 h-4 text-white fill-current" />
-                          ) : (
-                            <Play className="w-4 h-4 text-white fill-current ml-0.5" />
-                          )}
-                        </div>
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <p
-                          className={`font-semibold text-sm truncate ${
-                            active ? 'text-[#fa233b] dark:text-[#ff375f]' : ''
-                          }`}
-                        >
-                          {track.title}
-                        </p>
-                        <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate mt-0.5">
-                          {track.artist}
-                        </p>
-                      </div>
-                    </button>
-
-                    <div className="flex items-center gap-0.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => onToggleLike(track.id)}
-                        className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors ${
-                          likedTrackIds.includes(track.id)
-                            ? 'text-[#fa2d48]'
-                            : 'text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
-                        }`}
-                        title="Favorite Song"
-                        aria-label={`Favorite ${track.title}`}
-                      >
-                        <Heart
-                          className={`w-4 h-4 ${
-                            likedTrackIds.includes(track.id) ? 'fill-current' : ''
-                          }`}
-                        />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onPlayNext(track)}
-                        className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-900 dark:hover:text-white transition-colors"
-                        title="Play Next"
-                        aria-label={`Play ${track.title} next`}
-                      >
-                        <ListPlus className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onAddToLibrary(track)}
-                        className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors ${
-                          saved
-                            ? 'text-emerald-500'
-                            : 'text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
-                        }`}
-                        title={saved ? 'Saved in Library' : 'Add to Library'}
-                        aria-label="Add to library"
-                      >
-                        {saved ? <Check className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
+          </div>
+        </div>
       )}
 
       {/* 4. REAL YOUTUBE MUSIC EDITORIAL SHELVES (Apple Music / BitChord Carousels!) */}

@@ -858,14 +858,14 @@ app.get('/api/youtube/home', async (req, res) => {
           const parsed = parseMusicResponsiveSong(m);
           if (parsed && !parsed.isVideo) {
             shelfSongs.push(parsed);
-            if (!seenQuick.has(parsed.videoId) && quickPicks.length < 16) {
+            if (!seenQuick.has(parsed.videoId) && quickPicks.length < 27) {
               seenQuick.add(parsed.videoId);
               quickPicks.push(parsed);
             }
           }
         }
         if (shelfSongs.length > 0) {
-          shelves.push({ title, kind: 'songs', songs: shelfSongs.slice(0, 16) });
+          shelves.push({ title, kind: 'songs', songs: shelfSongs.slice(0, 20) });
         }
       } else if (first?.musicTwoRowItemRenderer) {
         const cards: YtMusicHomeCard[] = [];
@@ -929,15 +929,15 @@ app.get('/api/youtube/home', async (req, res) => {
       }
     }
 
-    // If FEmusic_home didn't return enough Quick Picks songs, fetch official trending songs cleanly
-    if (quickPicks.length < 8) {
+    // Ensure enough official-audio Quick Picks to populate the 3x3 swipeable Speed Dial & Song mixes
+    if (quickPicks.length < 18) {
       const trending = await searchYouTubeMusicStructured(
-        params ? 'chill hits official audio' : 'top global hits 2025',
+        params ? 'chill hits official audio' : 'top hits official audio',
         'songs'
       ).catch(() => null);
       if (trending?.songs) {
         for (const s of trending.songs) {
-          if (!seenQuick.has(s.videoId) && quickPicks.length < 16) {
+          if (!seenQuick.has(s.videoId) && quickPicks.length < 27) {
             seenQuick.add(s.videoId);
             quickPicks.push(s);
           }

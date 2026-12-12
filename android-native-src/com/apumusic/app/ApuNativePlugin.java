@@ -7,6 +7,7 @@ import android.content.ClipData;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.InstallSourceInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
@@ -18,6 +19,8 @@ import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
@@ -25,6 +28,7 @@ import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.Base64;
 import android.webkit.CookieManager;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -83,6 +87,14 @@ import org.json.JSONObject;
 )
 public class ApuNativePlugin extends Plugin {
     private final ExecutorService executor = Executors.newCachedThreadPool();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final AtomicBoolean updateInProgress = new AtomicBoolean(false);
+    private volatile int currentUpdateProgress = 0;
+    private volatile String currentUpdateVersion = "";
+    private volatile boolean awaitingInstallPermission = false;
+    private volatile String pendingUpdateUrl = null;
+    private volatile String pendingUpdateVersion = null;
+    private volatile long pendingExpectedBytes = 0L;
     private ApuPlaybackService.PlaybackEventListener playbackListener;
     private ApuInstallResultReceiver.InstallStatusListener installStatusListener;
 
@@ -173,6 +185,7 @@ public class ApuNativePlugin extends Plugin {
             safeNotify("updateInstallStatus", data);
         };
         ApuInstallResultReceiver.setListener(installStatusListener);
+        ApuInstallResultReceiver.setForegroundActivity(getActivity(), true);
         ApuPlaybackService.setUiVisible(true);
         try {
             ApuPlaybackService existing = ApuPlaybackService.getInstance();
@@ -191,12 +204,35 @@ public class ApuNativePlugin extends Plugin {
         if (installStatusListener != null) {
             ApuInstallResultReceiver.setListener(installStatusListener);
         }
+        ApuInstallResultReceiver.setForegroundActivity(getActivity(), true);
         ApuPlaybackService.setUiVisible(true);
+
+        // Auto-resume pending APK update immediately when user returns after granting 'Allow from this source'
+        if (awaitingInstallPermission) {
+            Context appCtx = getSafeAppContext();
+            if (appCtx != null && (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || appCtx.getPackageManager().canRequestPackageInstalls())) {
+                awaitingInstallPermission = false;
+                final String resumeUrl = pendingUpdateUrl;
+                final String resumeVer = pendingUpdateVersion;
+                final long resumeBytes = pendingExpectedBytes;
+                pendingUpdateUrl = null;
+                pendingUpdateVersion = null;
+                pendingExpectedBytes = 0L;
+                if (resumeVer != null && !resumeVer.isEmpty()) {
+                    JSObject resumeEv = new JSObject();
+                    resumeEv.put("status", "resuming");
+                    resumeEv.put("message", "Permission granted! Installing APU Music v" + resumeVer + "...");
+                    safeNotify("updateInstallStatus", resumeEv);
+                    executor.execute(() -> runUpdatePipeline(appCtx, resumeUrl, resumeVer, resumeBytes, false, null));
+                }
+            }
+        }
     }
 
     @Override
     protected void handleOnPause() {
         ApuPlaybackService.setUiVisible(false);
+        ApuInstallResultReceiver.markActivityPaused(getActivity());
         super.handleOnPause();
     }
 
@@ -952,15 +988,170 @@ public class ApuNativePlugin extends Plugin {
         });
     }
 
+    private File getCachedUpdateApkFile(Context ctx, String version) {
+        File updatesDir = new File(ctx.getCacheDir(), "updates");
+        if (!updatesDir.exists()) updatesDir.mkdirs();
+        String safeVer = (version != null ? version : "latest").replaceAll("[^a-zA-Z0-9._-]", "");
+        if (safeVer.isEmpty()) safeVer = "latest";
+        return new File(updatesDir, "APU-Music-" + safeVer + ".apk");
+    }
+
+    private boolean isVerifiedApkFile(Context ctx, File apkFile, long expectedBytes) {
+        if (ctx == null || apkFile == null || !apkFile.exists() || !apkFile.isFile()) return false;
+        long len = apkFile.length();
+        if (len < 500_000L) return false;
+        if (expectedBytes > 0L && len != expectedBytes) return false;
+
+        byte[] magic = new byte[4];
+        try (FileInputStream fis = new FileInputStream(apkFile)) {
+            if (fis.read(magic) != 4
+                || magic[0] != 0x50
+                || magic[1] != 0x4B
+                || magic[2] != 0x03
+                || magic[3] != 0x04) {
+                return false;
+            }
+        } catch (Throwable t) {
+            return false;
+        }
+
+        try {
+            PackageManager pm = ctx.getPackageManager();
+            PackageInfo archiveInfo;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                archiveInfo = pm.getPackageArchiveInfo(
+                    apkFile.getAbsolutePath(),
+                    PackageManager.PackageInfoFlags.of(0)
+                );
+            } else {
+                @SuppressWarnings("deprecation")
+                PackageInfo legacyInfo = pm.getPackageArchiveInfo(apkFile.getAbsolutePath(), 0);
+                archiveInfo = legacyInfo;
+            }
+            return archiveInfo != null
+                && archiveInfo.packageName != null
+                && ctx.getPackageName().equals(archiveInfo.packageName);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private boolean isSelfInstalled(Context ctx) {
+        try {
+            PackageManager pm = ctx.getPackageManager();
+            String installer = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                InstallSourceInfo info = pm.getInstallSourceInfo(ctx.getPackageName());
+                if (info != null) {
+                    installer = info.getInstallingPackageName();
+                }
+            } else {
+                @SuppressWarnings("deprecation")
+                String legacy = pm.getInstallerPackageName(ctx.getPackageName());
+                installer = legacy;
+            }
+            return ctx.getPackageName().equals(installer);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void emitInstallStatus(String status, String message) {
+        JSObject data = new JSObject();
+        data.put("status", status);
+        data.put("message", message);
+        safeNotify("updateInstallStatus", data);
+    }
+
+    private void openUnknownSourcesSettings(Context ctx) {
+        Intent permIntent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+        permIntent.setData(Uri.parse("package:" + ctx.getPackageName()));
+        Activity act = getActivity();
+        if (act != null && !act.isFinishing() && !act.isDestroyed()) {
+            act.runOnUiThread(() -> {
+                try {
+                    act.startActivity(permIntent);
+                } catch (Throwable ignored) {
+                    try {
+                        permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        ctx.startActivity(permIntent);
+                    } catch (Throwable ignored2) {}
+                }
+            });
+        } else {
+            permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(permIntent);
+        }
+    }
+
     /**
-     * Downloads a newer signed APK from GitHub Releases with strict integrity & package-archive
-     * verification, then installs seamlessly via Android's native PackageInstaller.Session
-     * (falling back to dedicated ApuFileProvider only if required).
+     * Checks whether a verified update APK is already downloaded in app cache and reports current updater state.
+     */
+    @PluginMethod
+    public void getUpdateState(PluginCall call) {
+        final String version = call.getString("version", "").replaceAll("[^a-zA-Z0-9._-]", "");
+        Double expVal = call.getDouble("expectedSizeBytes", 0.0);
+        final long expectedBytes = expVal != null ? expVal.longValue() : 0L;
+        final Context ctx = getSafeAppContext();
+        if (ctx == null) {
+            JSObject out = new JSObject();
+            out.put("hasCachedApk", false);
+            out.put("canRequestPackageInstalls", false);
+            out.put("isDownloading", false);
+            out.put("progress", 0);
+            call.resolve(out);
+            return;
+        }
+        executor.execute(() -> {
+            boolean canInstall = Build.VERSION.SDK_INT < Build.VERSION_CODES.O
+                || ctx.getPackageManager().canRequestPackageInstalls();
+            boolean hasCached = false;
+            if (!version.isEmpty()) {
+                File apkFile = getCachedUpdateApkFile(ctx, version);
+                hasCached = isVerifiedApkFile(ctx, apkFile, expectedBytes);
+            }
+            JSObject out = new JSObject();
+            out.put("hasCachedApk", hasCached);
+            out.put("canRequestPackageInstalls", canInstall);
+            out.put("isDownloading", updateInProgress.get());
+            out.put("progress", currentUpdateProgress);
+            out.put("version", version);
+            call.resolve(out);
+        });
+    }
+
+    /**
+     * Immediately launches the Android installer for an already-downloaded, verified APK (zero re-download).
+     */
+    @PluginMethod
+    public void installCachedUpdate(PluginCall call) {
+        final String version = call.getString("version", "").replaceAll("[^a-zA-Z0-9._-]", "");
+        Double expVal = call.getDouble("expectedSizeBytes", 0.0);
+        final long expectedBytes = expVal != null ? expVal.longValue() : 0L;
+        final Context ctx = getSafeAppContext();
+        if (ctx == null || version.isEmpty()) {
+            JSObject err = new JSObject();
+            err.put("success", false);
+            err.put("message", "No downloaded update found for this version.");
+            call.resolve(err);
+            return;
+        }
+        executor.execute(() -> runUpdatePipeline(ctx, null, version, expectedBytes, false, call));
+    }
+
+    /**
+     * Downloads a newer signed APK from GitHub Releases (reusing an already-downloaded verified APK
+     * if present), verifies ZIP magic & PackageManager manifest, and reliably launches the Android
+     * installer from the foreground Activity with automatic fallback & permission auto-resume.
      */
     @PluginMethod
     public void downloadAndInstallUpdate(PluginCall call) {
         final String url = call.getString("url", "");
         final String version = call.getString("version", "latest").replaceAll("[^a-zA-Z0-9._-]", "");
+        Double expVal = call.getDouble("expectedSizeBytes", 0.0);
+        final long expectedBytes = expVal != null ? expVal.longValue() : 0L;
+        final boolean forceRedownload = Boolean.TRUE.equals(call.getBoolean("forceRedownload", false));
+
         if (url == null || !url.startsWith("https://")) {
             JSObject err = new JSObject();
             err.put("success", false);
@@ -977,35 +1168,85 @@ public class ApuNativePlugin extends Plugin {
             return;
         }
 
-        executor.execute(() -> {
-            File tmpFile = null;
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !ctx.getPackageManager().canRequestPackageInstalls()) {
-                    Intent permIntent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
-                    permIntent.setData(Uri.parse("package:" + ctx.getPackageName()));
-                    permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    ctx.startActivity(permIntent);
-                    JSObject needPerm = new JSObject();
-                    needPerm.put("success", false);
-                    needPerm.put("needsPermission", true);
-                    needPerm.put("message", "Enable 'Allow from this source' in Android Settings, then tap Update Now again.");
-                    call.resolve(needPerm);
-                    return;
+        executor.execute(() -> runUpdatePipeline(ctx, url, version, expectedBytes, forceRedownload, call));
+    }
+
+    private void runUpdatePipeline(
+        Context ctx,
+        String url,
+        String version,
+        long expectedBytes,
+        boolean forceRedownload,
+        PluginCall call
+    ) {
+        if (!updateInProgress.compareAndSet(false, true)) {
+            JSObject busy = new JSObject();
+            busy.put("success", true);
+            busy.put("inProgress", true);
+            busy.put("progress", currentUpdateProgress);
+            busy.put("message", "Update download is already in progress (" + currentUpdateProgress + "%)...");
+            if (call != null) call.resolve(busy);
+            return;
+        }
+
+        File tmpFile = null;
+        try {
+            ApuInstallResultReceiver.setForegroundActivity(getActivity(), true);
+            currentUpdateVersion = version;
+
+            // 1. Check Android 'Install unknown apps' permission BEFORE downloading/installing.
+            // If missing, remember this update and auto-resume the instant the user returns from Settings!
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !ctx.getPackageManager().canRequestPackageInstalls()) {
+                pendingUpdateUrl = url;
+                pendingUpdateVersion = version;
+                pendingExpectedBytes = expectedBytes;
+                awaitingInstallPermission = true;
+                openUnknownSourcesSettings(ctx);
+                JSObject needPerm = new JSObject();
+                needPerm.put("success", false);
+                needPerm.put("needsPermission", true);
+                needPerm.put("message", "Allow 'Install unknown apps' for APU Music — update will resume automatically when you come back.");
+                emitInstallStatus("needs_permission", "Allow 'Install unknown apps' — update resumes automatically on return.");
+                if (call != null) call.resolve(needPerm);
+                return;
+            }
+
+            awaitingInstallPermission = false;
+            File updatesDir = new File(ctx.getCacheDir(), "updates");
+            if (!updatesDir.exists()) updatesDir.mkdirs();
+
+            File apkFile = getCachedUpdateApkFile(ctx, version);
+            boolean usedCachedApk = false;
+
+            // 2. Reuse an already-downloaded, fully verified APK for this exact version (zero second download!)
+            if (!forceRedownload && isVerifiedApkFile(ctx, apkFile, expectedBytes)) {
+                usedCachedApk = true;
+                currentUpdateProgress = 100;
+                JSObject doneProg = new JSObject();
+                doneProg.put("percent", 100);
+                safeNotify("updateDownloadProgress", doneProg);
+                emitInstallStatus("installing", "Opening Android installer for v" + version + "...");
+            } else {
+                if (url == null || !url.startsWith("https://")) {
+                    throw new Exception("Cached update not found. Tap Update Now to download v" + version + ".");
                 }
 
-                File updatesDir = new File(ctx.getCacheDir(), "updates");
-                if (!updatesDir.exists()) updatesDir.mkdirs();
-
-                // Clean up stale partial/previous update files so cache never fills up
+                // Clean up stale APK files from OTHER versions only
                 File[] oldFiles = updatesDir.listFiles();
                 if (oldFiles != null) {
                     for (File old : oldFiles) {
-                        try { old.delete(); } catch (Throwable ignored) {}
+                        if (!old.getName().equals(apkFile.getName())) {
+                            try { old.delete(); } catch (Throwable ignored) {}
+                        }
                     }
+                }
+                if (apkFile.exists()) {
+                    try { apkFile.delete(); } catch (Throwable ignored) {}
                 }
 
                 tmpFile = new File(updatesDir, "APU-Music-" + version + ".apk.tmp");
-                File apkFile = new File(updatesDir, "APU-Music-" + version + ".apk");
+                currentUpdateProgress = 1;
+                emitInstallStatus("downloading", "Downloading APU Music v" + version + "...");
 
                 OkHttpClient downloadClient = ApuHttpClient.getClient().newBuilder()
                     .connectTimeout(30, TimeUnit.SECONDS)
@@ -1016,80 +1257,79 @@ public class ApuNativePlugin extends Plugin {
                     .followSslRedirects(true)
                     .build();
 
-                Request req = new Request.Builder()
-                    .url(url)
-                    .header("User-Agent", ApuHttpClient.CHROME_UA)
-                    .header("Accept", "application/octet-stream, application/vnd.android.package-archive, */*")
-                    .build();
-
-                long totalBytes;
+                // Download with 1 automatic retry on transient network drops
+                Exception lastDownloadError = null;
+                long totalBytes = -1L;
                 long downloaded = 0L;
-                try (Response resp = downloadClient.newCall(req).execute()) {
-                    if (!resp.isSuccessful() || resp.body() == null) {
-                        throw new Exception("GitHub download failed (HTTP " + resp.code() + ")");
+                for (int attempt = 1; attempt <= 2; attempt++) {
+                    lastDownloadError = null;
+                    downloaded = 0L;
+                    totalBytes = -1L;
+                    if (tmpFile.exists()) {
+                        try { tmpFile.delete(); } catch (Throwable ignored) {}
                     }
-                    ResponseBody body = resp.body();
-                    totalBytes = body.contentLength();
-                    int lastPercent = -1;
+                    try {
+                        Request req = new Request.Builder()
+                            .url(url)
+                            .header("User-Agent", ApuHttpClient.CHROME_UA)
+                            .header("Accept", "application/octet-stream, application/vnd.android.package-archive, */*")
+                            .build();
 
-                    try (InputStream in = body.byteStream();
-                         FileOutputStream out = new FileOutputStream(tmpFile)) {
-                        byte[] buf = new byte[32 * 1024];
-                        int read;
-                        while ((read = in.read(buf)) != -1) {
-                            out.write(buf, 0, read);
-                            downloaded += read;
-                            if (totalBytes > 0) {
-                                int pct = (int) Math.min(99, (downloaded * 100L) / totalBytes);
-                                if (pct != lastPercent) {
-                                    lastPercent = pct;
-                                    JSObject prog = new JSObject();
-                                    prog.put("percent", pct);
-                                    safeNotify("updateDownloadProgress", prog);
+                        try (Response resp = downloadClient.newCall(req).execute()) {
+                            if (!resp.isSuccessful() || resp.body() == null) {
+                                throw new Exception("GitHub download failed (HTTP " + resp.code() + ")");
+                            }
+                            ResponseBody body = resp.body();
+                            totalBytes = body.contentLength();
+                            long effectiveTotal = totalBytes > 0 ? totalBytes : expectedBytes;
+                            int lastPercent = -1;
+
+                            try (InputStream in = body.byteStream();
+                                 FileOutputStream out = new FileOutputStream(tmpFile)) {
+                                byte[] buf = new byte[32 * 1024];
+                                int read;
+                                while ((read = in.read(buf)) != -1) {
+                                    out.write(buf, 0, read);
+                                    downloaded += read;
+                                    if (effectiveTotal > 0) {
+                                        int pct = (int) Math.min(99, Math.max(1, (downloaded * 100L) / effectiveTotal));
+                                        if (pct != lastPercent) {
+                                            lastPercent = pct;
+                                            currentUpdateProgress = pct;
+                                            JSObject prog = new JSObject();
+                                            prog.put("percent", pct);
+                                            prog.put("downloadedBytes", downloaded);
+                                            prog.put("totalBytes", effectiveTotal);
+                                            safeNotify("updateDownloadProgress", prog);
+                                        }
+                                    }
                                 }
+                                out.flush();
+                                try { out.getFD().sync(); } catch (Throwable ignored) {}
                             }
                         }
-                        out.flush();
-                        try { out.getFD().sync(); } catch (Throwable ignored) {}
+
+                        if (downloaded < 500_000L || (totalBytes > 0 && downloaded != totalBytes)) {
+                            throw new Exception("APK download was incomplete (" + (downloaded / 1024) + " KB).");
+                        }
+                        break; // Download succeeded!
+                    } catch (Exception dlErr) {
+                        lastDownloadError = dlErr;
+                        if (attempt == 1) {
+                            try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
+                        }
                     }
                 }
-
-                // 1. Verify download completed fully & is not a truncated file or HTML error page
-                if (downloaded < 500_000L || (totalBytes > 0 && downloaded != totalBytes)) {
-                    throw new Exception("APK download was incomplete (" + (downloaded / 1024) + " KB). Please check your connection and try again.");
-                }
-                byte[] magic = new byte[4];
-                try (FileInputStream fis = new FileInputStream(tmpFile)) {
-                    if (fis.read(magic) != 4
-                        || magic[0] != 0x50
-                        || magic[1] != 0x4B
-                        || magic[2] != 0x03
-                        || magic[3] != 0x04) {
-                        throw new Exception("Downloaded file is not a valid Android APK package.");
-                    }
+                if (lastDownloadError != null) {
+                    throw lastDownloadError;
                 }
 
-                // 2. Pre-parse with Android PackageManager to verify manifest & package ID before launching installer
-                PackageManager pm = ctx.getPackageManager();
-                PackageInfo archiveInfo;
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    archiveInfo = pm.getPackageArchiveInfo(
-                        tmpFile.getAbsolutePath(),
-                        PackageManager.PackageInfoFlags.of(0)
-                    );
-                } else {
-                    @SuppressWarnings("deprecation")
-                    PackageInfo legacyInfo = pm.getPackageArchiveInfo(tmpFile.getAbsolutePath(), 0);
-                    archiveInfo = legacyInfo;
-                }
-                if (archiveInfo == null || archiveInfo.packageName == null) {
-                    throw new Exception("Downloaded APK could not be parsed by Android. Please retry.");
-                }
-                if (!ctx.getPackageName().equals(archiveInfo.packageName)) {
-                    throw new Exception("Update package ID mismatch (" + archiveInfo.packageName + ").");
+                // 3. Verify ZIP magic bytes + PackageManager archive info before moving to final .apk
+                emitInstallStatus("verifying", "Verifying APU Music v" + version + " package...");
+                if (!isVerifiedApkFile(ctx, tmpFile, totalBytes > 0 ? totalBytes : 0L)) {
+                    throw new Exception("Downloaded APK could not be verified by Android. Please retry.");
                 }
 
-                // 3. Atomic move into final .apk file
                 if (apkFile.exists()) apkFile.delete();
                 if (!tmpFile.renameTo(apkFile)) {
                     try (FileInputStream in = new FileInputStream(tmpFile);
@@ -1105,44 +1345,68 @@ public class ApuNativePlugin extends Plugin {
                 }
                 tmpFile = null;
 
+                currentUpdateProgress = 100;
                 JSObject doneProg = new JSObject();
                 doneProg.put("percent", 100);
                 safeNotify("updateDownloadProgress", doneProg);
-
-                // 4. Primary: Seamless native PackageInstaller.Session (zero FileProvider URI parsing failures!)
-                boolean installedViaSession = false;
-                try {
-                    installApkViaPackageInstallerSession(ctx, apkFile);
-                    installedViaSession = true;
-                } catch (Throwable sessionErr) {
-                    // Fallback to dedicated ApuFileProvider with ClipData + READ_URI_PERMISSION
-                    Uri apkUri = ApuFileProvider.getUriForFile(
-                        ctx,
-                        ctx.getPackageName() + ".apufileprovider",
-                        apkFile
-                    );
-                    Intent installIntent = new Intent(Intent.ACTION_VIEW);
-                    installIntent.setDataAndType(apkUri, "application/vnd.android.package-archive");
-                    installIntent.setClipData(ClipData.newRawUri("APU Music Update", apkUri));
-                    installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                    ctx.startActivity(installIntent);
-                }
-
-                JSObject ok = new JSObject();
-                ok.put("success", true);
-                ok.put("method", installedViaSession ? "session" : "intent");
-                ok.put("message", "Installing APU Music v" + version + "...");
-                call.resolve(ok);
-            } catch (Throwable e) {
-                if (tmpFile != null && tmpFile.exists()) {
-                    try { tmpFile.delete(); } catch (Throwable ignored) {}
-                }
-                JSObject fail = new JSObject();
-                fail.put("success", false);
-                fail.put("message", e.getMessage() != null ? e.getMessage() : "Update download failed.");
-                call.resolve(fail);
+                emitInstallStatus("installing", "Download complete! Opening Android installer...");
             }
-        });
+
+            // 4. Dual-Engine Guaranteed Installer Launch (Foreground Activity + 2.2s Watchdog Fallback!)
+            String method = launchVerifiedApkInstall(ctx, apkFile, version);
+
+            JSObject ok = new JSObject();
+            ok.put("success", true);
+            ok.put("cached", usedCachedApk);
+            ok.put("method", method);
+            ok.put("version", version);
+            ok.put("message", "Opening Android installer for APU Music v" + version + "...");
+            if (call != null) call.resolve(ok);
+        } catch (Throwable e) {
+            if (tmpFile != null && tmpFile.exists()) {
+                try { tmpFile.delete(); } catch (Throwable ignored) {}
+            }
+            String errMsg = e.getMessage() != null ? e.getMessage() : "Update download failed.";
+            emitInstallStatus("error", errMsg);
+            JSObject fail = new JSObject();
+            fail.put("success", false);
+            fail.put("message", errMsg);
+            if (call != null) call.resolve(fail);
+        } finally {
+            updateInProgress.set(false);
+        }
+    }
+
+    /**
+     * Launches a verified APK reliably across ALL Android 8-16 devices (including Xiaomi HyperOS/MIUI,
+     * Samsung OneUI, Oppo/Vivo ColorOS, and Pixel):
+     * - Commits a native PackageInstaller.Session (requesting user confirmation cleanly when not
+     *   self-installed so HyperOS/MIUI never stalls silently).
+     * - Arms a 2.2-second watchdog on the main looper: if Android's PackageInstaller callback hasn't
+     *   arrived yet, immediately falls back to foreground Activity ACTION_VIEW via ApuFileProvider.
+     */
+    private String launchVerifiedApkInstall(Context ctx, File apkFile, String version) {
+        ApuInstallResultReceiver.setForegroundActivity(getActivity(), true);
+        ApuInstallResultReceiver.prepareForSessionInstall(apkFile, version);
+
+        try {
+            installApkViaPackageInstallerSession(ctx, apkFile);
+            // Watchdog: if PackageInstaller callback is delayed or swallowed by OEM ROM (e.g. HyperOS/MIUI),
+            // launch foreground Activity ACTION_VIEW directly so the installer dialog ALWAYS opens!
+            final Context appCtx = ctx.getApplicationContext();
+            mainHandler.postDelayed(() -> {
+                if (!ApuInstallResultReceiver.hasSessionCallbackFired()) {
+                    ApuInstallResultReceiver.launchDirectApkInstaller(appCtx, apkFile, version);
+                }
+            }, 2200L);
+            return "session";
+        } catch (Throwable sessionErr) {
+            boolean launched = ApuInstallResultReceiver.launchDirectApkInstaller(ctx, apkFile, version);
+            if (!launched) {
+                throw new RuntimeException("Could not open Android package installer: " + sessionErr.getMessage(), sessionErr);
+            }
+            return "intent";
+        }
     }
 
     private void installApkViaPackageInstallerSession(Context ctx, File apkFile) throws Exception {
@@ -1153,7 +1417,13 @@ public class ApuNativePlugin extends Plugin {
         params.setAppPackageName(ctx.getPackageName());
         params.setSize(apkFile.length());
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
+            // Only skip confirmation when APU Music actually installed itself; otherwise explicitly request
+            // USER_ACTION_REQUIRED so Xiaomi HyperOS / MIUI / Android 12-16 immediately emit the confirm prompt!
+            params.setRequireUserAction(
+                isSelfInstalled(ctx)
+                    ? PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED
+                    : PackageInstaller.SessionParams.USER_ACTION_REQUIRED
+            );
         }
 
         int sessionId = packageInstaller.createSession(params);

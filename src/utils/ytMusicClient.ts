@@ -710,14 +710,14 @@ export async function directFetchHome(transport: NativeHttpTransport, params = '
         const parsed = parseMusicResponsiveSong(m);
         if (parsed && !parsed.isVideo) {
           shelfSongs.push(parsed);
-          if (!seenQuick.has(parsed.videoId) && quickPicks.length < 16) {
+          if (!seenQuick.has(parsed.videoId) && quickPicks.length < 27) {
             seenQuick.add(parsed.videoId);
             quickPicks.push(parsed);
           }
         }
       }
       if (shelfSongs.length > 0) {
-        shelves.push({ title, kind: 'songs', songs: shelfSongs.slice(0, 16) });
+        shelves.push({ title, kind: 'songs', songs: shelfSongs.slice(0, 20) });
       }
     } else if (first?.musicTwoRowItemRenderer) {
       const cards: YtHomeCard[] = [];
@@ -783,15 +783,15 @@ export async function directFetchHome(transport: NativeHttpTransport, params = '
     }
   }
 
-  if (quickPicks.length < 8) {
+  if (quickPicks.length < 18) {
     const trending = await directSearchYouTubeMusic(
       transport,
-      params ? 'chill hits official audio' : 'top global hits 2025',
+      params ? 'chill hits official audio' : 'top hits official audio',
       'songs'
     ).catch(() => null);
     if (trending?.songs) {
       for (const s of trending.songs) {
-        if (!seenQuick.has(s.videoId) && quickPicks.length < 16) {
+        if (!seenQuick.has(s.videoId) && quickPicks.length < 27) {
           seenQuick.add(s.videoId);
           quickPicks.push(s);
         }

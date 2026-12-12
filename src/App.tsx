@@ -2,7 +2,9 @@ import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useStat
 import {
   AlarmClock,
   ArrowDownToLine,
+  ArrowLeft,
   AudioLines,
+  Bell,
   Car,
   Check,
   ChevronDown,
@@ -197,7 +199,9 @@ import {
   nativeFetchPersonalLibrary,
   nativeGetAppVersion,
   nativeGetPlaybackState,
+  nativeGetUpdateState,
   nativeHaptic,
+  nativeInstallCachedUpdate,
   nativeListDownloads,
   nativePause,
   nativePlayTrack,
@@ -218,6 +222,7 @@ import {
   subscribeNativeEvents,
   type NativeGoogleAccount,
 } from './utils/nativeBridge';
+import type { AppUpdatePhase } from './components/AppUpdatesView';
 import {
   clearPlaybackSession,
   loadPlaybackSession,
@@ -661,6 +666,30 @@ function ApuMusicWorkspace() {
     loadLocalTagOverrides
   );
   const autoCachedTrackIdsRef = useRef<Set<string>>(new Set());
+  const mainScrollRef = useRef<HTMLElement | null>(null);
+  const headerSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const homeBackHandlerRef = useRef<(() => boolean) | null>(null);
+  const playerBackHandlerRef = useRef<(() => boolean) | null>(null);
+  const tabHistoryRef = useRef<ActiveTab[]>([]);
+  const prevActiveTabRef = useRef<ActiveTab>('home');
+  const isSteppingBackTabRef = useRef<boolean>(false);
+  const lastHomeBackAtRef = useRef<number>(0);
+
+  // Track non-Home tab history so Back steps cleanly back through visited tabs before landing on Home
+  useEffect(() => {
+    const prev = prevActiveTabRef.current;
+    if (prev !== activeTab) {
+      if (isSteppingBackTabRef.current) {
+        isSteppingBackTabRef.current = false;
+      } else if (activeTab === 'home') {
+        tabHistoryRef.current = [];
+      } else {
+        const nextHistory = [...tabHistoryRef.current.filter((t) => t !== prev), prev].slice(-20);
+        tabHistoryRef.current = nextHistory;
+      }
+      prevActiveTabRef.current = activeTab;
+    }
+  }, [activeTab]);
 
   useEffect(() => {
     if (!mobileSidebarOpen) return;
@@ -712,10 +741,24 @@ function ApuMusicWorkspace() {
   const [dismissedUpdateTag, setDismissedUpdateTagState] = useState<string>(getDismissedUpdateTag);
   const [updateDownloadProgress, setUpdateDownloadProgress] = useState<number | null>(null);
   const [isUpdatingApp, setIsUpdatingApp] = useState(false);
+  const [updatePhase, setUpdatePhase] = useState<AppUpdatePhase>('idle');
+  const [updateStatusMessage, setUpdateStatusMessage] = useState<string | null>(null);
+  const [cachedUpdateVersion, setCachedUpdateVersion] = useState<string | null>(null);
+  const latestReleaseRef = useRef<AppReleaseInfo | null>(null);
+  const updateInFlightRef = useRef(false);
+  const updateInstallSettleTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    latestReleaseRef.current = latestRelease;
+  }, [latestRelease]);
 
   const hasAppUpdate = useMemo(
     () => Boolean(latestRelease && isNewerRelease(latestRelease.version, installedVersion)),
     [latestRelease, installedVersion]
+  );
+
+  const isCachedUpdateReady = Boolean(
+    latestRelease?.version && cachedUpdateVersion === latestRelease.version
   );
 
   // New Studio Feature State: Song Recognizer, Music Alarm Clock, Headphone Auto-EQ, Expanded Playlist
@@ -927,6 +970,128 @@ function ApuMusicWorkspace() {
     setToast(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  // Unified deterministic Back-Button Stack (Native Android APK + Mobile Browser/PWA):
+  // Player sub-sheets -> Full-screen Player -> Open Modals/Drawer -> Home sub-views -> Visited Tabs -> Home (2s double-back exit guard)
+  const handleGlobalBackRef = useRef<() => boolean>(() => false);
+  handleGlobalBackRef.current = (): boolean => {
+    if (ringingAlarm) {
+      setRingingAlarm(null);
+      return true;
+    }
+    if (nowPlayingOpen) {
+      if (playerBackHandlerRef.current?.()) {
+        return true;
+      }
+      setNowPlayingOpen(false);
+      return true;
+    }
+    if (shareTarget) {
+      setShareTarget(null);
+      return true;
+    }
+    if (sleepModalOpen) {
+      setSleepModalOpen(false);
+      return true;
+    }
+    if (voiceOpen) {
+      setVoiceOpen(false);
+      return true;
+    }
+    if (ambientModalOpen) {
+      setAmbientModalOpen(false);
+      return true;
+    }
+    if (pitchLabOpen) {
+      setPitchLabOpen(false);
+      return true;
+    }
+    if (carModeOpen) {
+      setCarModeOpen(false);
+      return true;
+    }
+    if (lyricsCardOpen) {
+      setLyricsCardOpen(false);
+      return true;
+    }
+    if (recognizerOpen) {
+      setRecognizerOpen(false);
+      return true;
+    }
+    if (musicAlarmOpen) {
+      setMusicAlarmOpen(false);
+      return true;
+    }
+    if (importExportOpen) {
+      setImportExportOpen(false);
+      return true;
+    }
+    if (libraryToolsOpen) {
+      setLibraryToolsOpen(false);
+      return true;
+    }
+    if (playerQualityMenuOpen) {
+      setPlayerQualityMenuOpen(false);
+      return true;
+    }
+    if (mobileSidebarOpen) {
+      setMobileSidebarOpen(false);
+      return true;
+    }
+    if (activeTab === 'home' && homeBackHandlerRef.current?.()) {
+      return true;
+    }
+    if (activeTab !== 'home') {
+      const nextTab = tabHistoryRef.current.pop() ?? 'home';
+      isSteppingBackTabRef.current = true;
+      setActiveTab(nextTab);
+      return true;
+    }
+    // Already at Home root: require a second Back press within 2s before exiting/minimizing
+    const now = Date.now();
+    if (now - lastHomeBackAtRef.current > 2000) {
+      lastHomeBackAtRef.current = now;
+      showToast('Press back again to exit');
+      return true;
+    }
+    lastHomeBackAtRef.current = 0;
+    return false;
+  };
+
+  useEffect(() => {
+    const win = window as Window & { __apuHandleAndroidBack?: () => boolean };
+    win.__apuHandleAndroidBack = () => handleGlobalBackRef.current();
+
+    // Web / PWA browser Back-button sentinel (Native Android APK handles Back via OnBackPressedCallback directly)
+    let onPopState: (() => void) | null = null;
+    if (!hasNativeAndroidEngine() && typeof window.history?.pushState === 'function') {
+      try {
+        if (!window.history.state?.apuBackGuard) {
+          window.history.pushState({ apuBackGuard: true }, '');
+        }
+      } catch {
+        // ignore sandboxed iframe history restrictions
+      }
+      onPopState = () => {
+        const handled = handleGlobalBackRef.current();
+        if (handled) {
+          try {
+            window.history.pushState({ apuBackGuard: true }, '');
+          } catch {
+            // ignore
+          }
+        }
+      };
+      window.addEventListener('popstate', onPopState);
+    }
+
+    return () => {
+      delete win.__apuHandleAndroidBack;
+      if (onPopState) {
+        window.removeEventListener('popstate', onPopState);
+      }
+    };
   }, []);
 
   // Sync Tailwind dark mode + persist theme & settings to localStorage
@@ -2365,14 +2530,70 @@ function ApuMusicWorkspace() {
         }));
       },
       onUpdateDownloadProgress: (percent) => {
-        setUpdateDownloadProgress(percent);
+        const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+        setUpdateDownloadProgress(clamped);
+        if (clamped < 100) {
+          setIsUpdatingApp(true);
+          setUpdatePhase('downloading');
+          setUpdateStatusMessage(`Downloading update (${clamped}%)...`);
+        } else {
+          const ver = latestReleaseRef.current?.version;
+          if (ver) setCachedUpdateVersion(ver);
+        }
       },
       onUpdateInstallStatus: (status, message) => {
-        if (status === 'success' || status === 'cancelled' || status === 'error' || status === 'conflict') {
+        if (updateInstallSettleTimerRef.current !== null) {
+          window.clearTimeout(updateInstallSettleTimerRef.current);
+          updateInstallSettleTimerRef.current = null;
+        }
+        const ver = latestReleaseRef.current?.version || null;
+
+        if (status === 'resuming' || status === 'downloading') {
+          setIsUpdatingApp(true);
+          setUpdatePhase('downloading');
+          setUpdateStatusMessage(message || 'Downloading update...');
+        } else if (status === 'verifying') {
+          setIsUpdatingApp(true);
+          setUpdatePhase('verifying');
+          setUpdateStatusMessage(message || 'Verifying APK package...');
+        } else if (status === 'installing' || status === 'prompting') {
+          setIsUpdatingApp(false);
+          setUpdateDownloadProgress(100);
+          if (ver) setCachedUpdateVersion(ver);
+          setUpdatePhase('installing');
+          setUpdateStatusMessage(message || 'Opening Android installer...');
+          // If the system installer stays open or is dismissed without callback, settle cleanly to 'ready'
+          // so the user sees an instant one-tap "Install Now" button (zero re-download!).
+          updateInstallSettleTimerRef.current = window.setTimeout(() => {
+            setUpdatePhase((prev) => (prev === 'installing' ? 'ready' : prev));
+            updateInstallSettleTimerRef.current = null;
+          }, 6000);
+        } else if (status === 'ready' || status === 'cancelled') {
           setIsUpdatingApp(false);
           setUpdateDownloadProgress(null);
+          if (ver) setCachedUpdateVersion(ver);
+          setUpdatePhase('ready');
+          setUpdateStatusMessage(message || 'Update downloaded. Tap Install Now anytime.');
+        } else if (status === 'needs_permission') {
+          setIsUpdatingApp(false);
+          setUpdateDownloadProgress(null);
+          setUpdatePhase('needs_permission');
+          setUpdateStatusMessage(
+            message || "Allow 'Install unknown apps' in Android Settings — update resumes automatically."
+          );
+        } else if (status === 'success') {
+          setIsUpdatingApp(false);
+          setUpdateDownloadProgress(null);
+          setUpdatePhase('idle');
+          setUpdateStatusMessage(null);
+        } else if (status === 'error' || status === 'conflict') {
+          setIsUpdatingApp(false);
+          setUpdateDownloadProgress(null);
+          setUpdatePhase('error');
+          setUpdateStatusMessage(message || 'Update installation failed. Tap Retry Update.');
         }
-        if (message) {
+
+        if (message && status !== 'downloading' && status !== 'verifying') {
           ytHandlersRef.current.showToast(message);
         }
       },
@@ -4731,36 +4952,141 @@ function ApuMusicWorkspace() {
     };
   }, [handleCheckForUpdates]);
 
-  const handleDownloadAppUpdate = useCallback(async () => {
-    const apkUrl = latestRelease?.apkDownloadUrl || GITHUB_RELEASES_URL;
-    const targetVer = latestRelease?.version || installedVersion;
-    const fileName = latestRelease?.apkFileName || `APU-Music-${targetVer}.apk`;
-
-    if (hasNativeAndroidEngine() && apkUrl.toLowerCase().includes('.apk')) {
-      setIsUpdatingApp(true);
-      setUpdateDownloadProgress(5);
-      try {
-        const res = await nativeDownloadAndInstallUpdate(apkUrl, targetVer);
-        if (res?.success) {
-          showToast(res.message || `Opening Android installer for v${targetVer}...`);
-        } else if (res?.needsPermission) {
-          showToast(
-            res.message || "Enable 'Allow from this source' in Android Settings, then tap Update Now again."
-          );
-        } else {
-          showToast(res?.message || 'Downloading APK via browser...');
-          triggerDirectApkDownload(apkUrl, fileName);
-        }
-      } finally {
-        setIsUpdatingApp(false);
-        setUpdateDownloadProgress(null);
+  // Check whether the latest GitHub release APK is already downloaded & verified on this Android device
+  useEffect(() => {
+    if (!hasNativeAndroidEngine() || !latestRelease?.version) return;
+    let cancelled = false;
+    void nativeGetUpdateState(latestRelease.version, latestRelease.apkSizeBytes || 0).then((st) => {
+      if (cancelled || !st) return;
+      if (st.hasCachedApk) {
+        setCachedUpdateVersion(latestRelease.version);
+        setUpdatePhase((prev) => (prev === 'idle' ? 'ready' : prev));
+      } else {
+        setCachedUpdateVersion((prev) => (prev === latestRelease.version ? null : prev));
       }
-      return;
-    }
+      if (st.isDownloading) {
+        setIsUpdatingApp(true);
+        setUpdatePhase('downloading');
+        setUpdateDownloadProgress(st.progress > 0 ? st.progress : 5);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [latestRelease?.version, latestRelease?.apkSizeBytes]);
 
-    triggerDirectApkDownload(apkUrl, fileName);
-    showToast(`Downloading APU Music v${targetVer} APK directly from GitHub...`);
-  }, [latestRelease, installedVersion, showToast]);
+  useEffect(() => {
+    return () => {
+      if (updateInstallSettleTimerRef.current !== null) {
+        window.clearTimeout(updateInstallSettleTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleDownloadAppUpdate = useCallback(
+    async (forceRedownload = false) => {
+      if (updateInFlightRef.current) return;
+      const apkUrl = latestRelease?.apkDownloadUrl || GITHUB_RELEASES_URL;
+      const targetVer = latestRelease?.version || installedVersion;
+      const expectedSizeBytes = latestRelease?.apkSizeBytes || 0;
+      const fileName = latestRelease?.apkFileName || `APU-Music-${targetVer}.apk`;
+
+      if (hasNativeAndroidEngine()) {
+        if (!apkUrl.toLowerCase().includes('.apk')) {
+          showToast('Latest release APK asset was not found yet. Opening GitHub Releases...');
+          triggerDirectApkDownload(apkUrl, fileName);
+          return;
+        }
+
+        updateInFlightRef.current = true;
+        if (updateInstallSettleTimerRef.current !== null) {
+          window.clearTimeout(updateInstallSettleTimerRef.current);
+          updateInstallSettleTimerRef.current = null;
+        }
+
+        const useCachedFirst = !forceRedownload && cachedUpdateVersion === targetVer;
+        setIsUpdatingApp(true);
+        setUpdatePhase(useCachedFirst ? 'installing' : 'downloading');
+        setUpdateDownloadProgress(useCachedFirst ? 100 : 2);
+        setUpdateStatusMessage(
+          useCachedFirst
+            ? `Opening Android installer for v${targetVer}...`
+            : `Downloading APU Music v${targetVer}...`
+        );
+
+        try {
+          let res = useCachedFirst
+            ? await nativeInstallCachedUpdate(targetVer, expectedSizeBytes)
+            : null;
+
+          // If cached APK was cleaned up by Android, seamlessly fall straight into full download + install
+          if (!res || (!res.success && !res.needsPermission && !res.inProgress)) {
+            if (useCachedFirst) {
+              setCachedUpdateVersion(null);
+              setUpdatePhase('downloading');
+              setUpdateDownloadProgress(2);
+              setUpdateStatusMessage(`Downloading APU Music v${targetVer}...`);
+            }
+            res = await nativeDownloadAndInstallUpdate(apkUrl, targetVer, {
+              expectedSizeBytes,
+              forceRedownload,
+            });
+          }
+
+          if (res?.success) {
+            if (res.inProgress) {
+              setIsUpdatingApp(true);
+              setUpdatePhase('downloading');
+              showToast(res.message || 'Update download already in progress...');
+            } else {
+              setCachedUpdateVersion(targetVer);
+              setIsUpdatingApp(false);
+              setUpdateDownloadProgress(100);
+              setUpdatePhase('installing');
+              setUpdateStatusMessage(res.message || `Opening Android installer for v${targetVer}...`);
+              showToast(res.message || `Opening Android installer for v${targetVer}...`);
+              updateInstallSettleTimerRef.current = window.setTimeout(() => {
+                setUpdatePhase((prev) => (prev === 'installing' ? 'ready' : prev));
+                updateInstallSettleTimerRef.current = null;
+              }, 6000);
+            }
+          } else if (res?.needsPermission) {
+            setIsUpdatingApp(false);
+            setUpdateDownloadProgress(null);
+            setUpdatePhase('needs_permission');
+            const msg =
+              res.message ||
+              "Allow 'Install unknown apps' for APU Music — update will resume automatically when you come back.";
+            setUpdateStatusMessage(msg);
+            showToast(msg);
+          } else {
+            // Never silently trigger a browser download-only fallback inside the native Android APK!
+            // Keep clear retry controls right in the banner & Updates page.
+            setIsUpdatingApp(false);
+            setUpdateDownloadProgress(null);
+            setUpdatePhase('error');
+            const msg = res?.message || 'Could not download or open the update installer. Tap Retry Update.';
+            setUpdateStatusMessage(msg);
+            showToast(msg);
+          }
+        } catch (err) {
+          setIsUpdatingApp(false);
+          setUpdateDownloadProgress(null);
+          setUpdatePhase('error');
+          const msg = err instanceof Error ? err.message : 'Update failed. Please tap Retry Update.';
+          setUpdateStatusMessage(msg);
+          showToast(msg);
+        } finally {
+          updateInFlightRef.current = false;
+        }
+        return;
+      }
+
+      triggerDirectApkDownload(apkUrl, fileName);
+      showToast(`Downloading APU Music v${targetVer} APK directly from GitHub...`);
+    },
+    [latestRelease, installedVersion, cachedUpdateVersion, showToast]
+  );
 
   const handleShareFullApk = useCallback(async () => {
     const shareMsg = buildAppShareMessage(latestRelease);
@@ -5503,47 +5829,62 @@ function ApuMusicWorkspace() {
 
       {/* Adaptive Flex Main Content Shell (keeps Header, Scrollable Body & Docked MiniPlayer locked to 100dvh) */}
       <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden relative z-10">
-        {/* Minimal Airy Studio Top Header (Uncluttered 3-Zone Mobile Layout: Logo+Bars · Search+Hum · Avatar) */}
-        <header className="shrink-0 z-30 liquid-glass border-b border-zinc-200/70 dark:border-white/[0.07] px-3 sm:px-6 lg:px-8 h-14 md:h-16 flex items-center justify-between gap-2.5 sm:gap-3">
-          {/* Mobile Top-Left: Minimal App Logo with Delicate 3-Bar Equalizer Dock Underneath */}
-          <button
-            type="button"
-            onClick={() => setMobileSidebarOpen(true)}
-            aria-label="Open APU Music menu"
-            aria-expanded={mobileSidebarOpen}
-            className="relative flex md:hidden flex-col items-center justify-center shrink-0 gap-[4px] py-1 px-0.5 rounded-xl active:scale-95 transition-transform"
-          >
-            <img
-              src="/pwa-192x192.png"
-              alt="APU Music"
-              width={28}
-              height={28}
-              className="w-7 h-7 rounded-lg shadow-xs object-cover shrink-0 block ring-1 ring-black/10 dark:ring-white/15"
-            />
-            <span aria-hidden="true" className="flex flex-col items-center gap-[2px]">
-              <span className="h-[1.6px] w-4 rounded-full bg-[#fa243c]" />
-              <span className="h-[1.6px] w-3 rounded-full bg-zinc-700 dark:bg-zinc-200" />
-              <span className="h-[1.6px] w-2 rounded-full bg-zinc-400 dark:bg-zinc-500" />
-            </span>
-            {hasAppUpdate && (
-              <span
-                aria-label="Update available"
-                className="absolute top-0.5 right-0 w-2 h-2 rounded-full bg-[#fa243c] ring-2 ring-white dark:ring-[#121214]"
+        {/* YouTube Music-Inspired Compact Mobile Top Bar + Full Desktop Studio Header */}
+        <header
+          className="relative shrink-0 z-30 liquid-glass border-b border-zinc-200/70 dark:border-white/[0.07] px-3 sm:px-6 lg:px-8 h-14 md:h-16 flex items-center justify-between gap-2.5 sm:gap-3"
+          style={
+            activeTab === 'home' && settings.theme === 'dark'
+              ? {
+                  backgroundImage: `radial-gradient(ellipse 90% 130% at 50% -35%, rgba(${albumPalette.accentRgb}, 0.24), transparent 72%)`,
+                }
+              : undefined
+          }
+        >
+          {/* Mobile Top-Left: APU Music Brand (opens menu) OR Back button when Search is active */}
+          {activeTab === 'search' ? (
+            <button
+              type="button"
+              onClick={() => setActiveTab('home')}
+              aria-label="Back to Home"
+              className="flex md:hidden items-center justify-center w-10 h-10 -ml-1 rounded-full text-zinc-700 dark:text-white hover:bg-black/5 dark:hover:bg-white/10 active:scale-95 transition-all shrink-0"
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setMobileSidebarOpen(true)}
+              aria-label="Open APU Music menu"
+              aria-expanded={mobileSidebarOpen}
+              className="flex md:hidden items-center gap-2 min-h-[44px] pr-2 -ml-0.5 rounded-xl active:scale-95 transition-transform shrink-0"
+            >
+              <img
+                src="/pwa-192x192.png"
+                alt="APU Music"
+                width={28}
+                height={28}
+                className="w-7 h-7 rounded-full shadow-xs object-cover shrink-0 block ring-1 ring-black/10 dark:ring-white/20"
               />
-            )}
-          </button>
+              <span className="font-display text-[19px] font-bold tracking-tight text-zinc-900 dark:text-white leading-none">
+                APU Music
+              </span>
+            </button>
+          )}
 
-          {/* Center Minimal Search Pill with Embedded Song Recognizer (Hum-to-Search) */}
+          {/* Search Input Form: Always visible on Desktop (md+), shown inline on Mobile only when Search tab is active */}
           <form
             onSubmit={(e) => {
               e.preventDefault();
               setActiveTab('search');
             }}
-            className="flex-1 min-w-0 max-w-2xl flex items-center gap-2"
+            className={`${
+              activeTab === 'search' ? 'flex' : 'hidden md:flex'
+            } flex-1 min-w-0 max-w-2xl items-center gap-2`}
           >
             <div className="relative flex-1 min-w-0">
               <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
+                ref={headerSearchInputRef}
                 type="search"
                 value={searchQuery}
                 onFocus={() => {
@@ -5584,15 +5925,56 @@ function ApuMusicWorkspace() {
             </button>
           </form>
 
-          {/* Right: Persistent Theme Toggle + Account Avatar; Updates & Settings on Desktop */}
-          <div className="flex items-center gap-2 shrink-0">
+          {/* Right Action Cluster: Mobile = Updates Bell + Search Icon + Profile Avatar; Desktop = Theme + Bell + Settings + Profile */}
+          <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+            {/* Mobile Updates Bell (with crisp red notification badge when update available) */}
+            {activeTab !== 'search' && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('updates')}
+                aria-label="App Updates and Notifications"
+                title={`APU Music v${installedVersion} · Updates`}
+                className={`relative flex md:hidden w-10 h-10 rounded-full items-center justify-center transition-colors active:scale-95 shrink-0 ${
+                  activeTab === 'updates'
+                    ? 'text-[#fa243c] bg-[#fa243c]/12'
+                    : 'text-zinc-800 dark:text-white hover:bg-black/5 dark:hover:bg-white/10'
+                }`}
+              >
+                <Bell className="w-[21px] h-[21px]" />
+                {hasAppUpdate && (
+                  <span className="absolute top-1.5 right-1.5 min-w-[15px] h-[15px] px-1 rounded-full bg-[#fa243c] text-white text-[9px] font-bold leading-none flex items-center justify-center ring-2 ring-white dark:ring-[#121214]">
+                    1
+                  </span>
+                )}
+              </button>
+            )}
+
+            {/* Mobile Search Trigger (opens Search tab & focuses search input) */}
+            {activeTab !== 'search' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('search');
+                  window.setTimeout(() => {
+                    headerSearchInputRef.current?.focus();
+                  }, 60);
+                }}
+                aria-label="Search songs and artists"
+                title="Search"
+                className="flex md:hidden w-10 h-10 rounded-full items-center justify-center text-zinc-800 dark:text-white hover:bg-black/5 dark:hover:bg-white/10 active:scale-95 transition-colors shrink-0"
+              >
+                <Search className="w-[21px] h-[21px]" />
+              </button>
+            )}
+
+            {/* Desktop Theme Toggle */}
             <button
               type="button"
               onClick={handleToggleTheme}
               aria-label={settings.theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
               aria-pressed={settings.theme === 'dark'}
               title={settings.theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-              className="w-8 h-8 md:w-9 md:h-9 min-w-[32px] max-w-[36px] max-h-[36px] rounded-full border border-zinc-200/90 dark:border-white/12 bg-zinc-200/60 dark:bg-white/[0.07] hover:border-[#fa243c]/60 text-zinc-700 dark:text-amber-300 flex items-center justify-center transition-all active:scale-95 shrink-0"
+              className="hidden md:flex w-9 h-9 min-w-[36px] max-w-[36px] max-h-[36px] rounded-full border border-zinc-200/90 dark:border-white/12 bg-zinc-200/60 dark:bg-white/[0.07] hover:border-[#fa243c]/60 text-zinc-700 dark:text-amber-300 items-center justify-center transition-all active:scale-95 shrink-0"
             >
               {settings.theme === 'dark' ? (
                 <Sun className="w-4 h-4" />
@@ -5601,29 +5983,7 @@ function ApuMusicWorkspace() {
               )}
             </button>
 
-            <button
-              type="button"
-              onClick={() => (user ? setActiveTab('settings') : void handleSignIn())}
-              className="w-8 h-8 md:w-9 md:h-9 min-w-[32px] max-w-[36px] max-h-[36px] rounded-full border border-zinc-200/90 dark:border-white/12 bg-zinc-200/60 dark:bg-white/[0.07] hover:border-[#fa2d48]/60 flex items-center justify-center overflow-hidden transition-colors shrink-0 p-0"
-              aria-label={user ? `Account: ${user.displayName || user.email}` : 'Sign in with Google'}
-              title={user ? user.displayName || user.email || 'Account' : 'Sign in with Google'}
-            >
-              {user?.photoURL ? (
-                <img
-                  src={user.photoURL}
-                  alt={user.displayName || 'Account'}
-                  width={36}
-                  height={36}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full max-w-[36px] max-h-[36px] object-cover block"
-                />
-              ) : (
-                <span className="text-xs font-display font-bold text-[#fa2d48]">
-                  {user ? (user.displayName || 'G').slice(0, 1).toUpperCase() : 'G'}
-                </span>
-              )}
-            </button>
-
+            {/* Desktop Updates Bell */}
             <button
               type="button"
               onClick={() => setActiveTab('updates')}
@@ -5637,12 +5997,13 @@ function ApuMusicWorkspace() {
               aria-label="App Updates and Share"
               title={`APU Music v${installedVersion} · Updates & Share`}
             >
-              <ArrowDownToLine className="w-4 h-4" />
+              <Bell className="w-4 h-4" />
               {hasAppUpdate && (
                 <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-[#fa243c] ring-2 ring-white dark:ring-[#121214] animate-pulse" />
               )}
             </button>
 
+            {/* Desktop Settings */}
             <button
               type="button"
               onClick={() => setActiveTab('settings')}
@@ -5656,52 +6017,142 @@ function ApuMusicWorkspace() {
             >
               <Settings className="w-4 h-4" />
             </button>
+
+            {/* Profile Avatar (Mobile & Desktop) */}
+            <button
+              type="button"
+              onClick={() => (user ? setActiveTab('settings') : void handleSignIn())}
+              className="w-10 h-10 md:w-9 md:h-9 rounded-full flex items-center justify-center transition-colors shrink-0 p-0 active:scale-95"
+              aria-label={user ? `Account: ${user.displayName || user.email}` : 'Sign in with Google'}
+              title={user ? user.displayName || user.email || 'Account' : 'Sign in with Google'}
+            >
+              <span className="w-8 h-8 md:w-9 md:h-9 rounded-full border border-zinc-200/90 dark:border-white/15 bg-zinc-200/70 dark:bg-white/[0.1] hover:border-[#fa2d48]/60 flex items-center justify-center overflow-hidden">
+                {user?.photoURL ? (
+                  <img
+                    src={user.photoURL}
+                    alt={user.displayName || 'Account'}
+                    width={36}
+                    height={36}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover block"
+                  />
+                ) : (
+                  <span className="text-xs font-display font-bold text-[#fa2d48]">
+                    {user ? (user.displayName || 'G').slice(0, 1).toUpperCase() : 'G'}
+                  </span>
+                )}
+              </span>
+            </button>
           </div>
         </header>
 
-        {/* Automatic GitHub App Update Notification Banner */}
-        {hasAppUpdate && latestRelease && dismissedUpdateTag !== latestRelease.tagName && (
-          <div className="shrink-0 bg-gradient-to-r from-[#fa243c] via-[#e11d48] to-[#be123c] text-white px-3.5 sm:px-8 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs shadow-md z-20">
-            <div className="flex items-center gap-2 min-w-0">
-              <Sparkles className="w-4 h-4 shrink-0" />
-              <span className="font-semibold truncate">
-                New update available: APU Music v{latestRelease.version}
-              </span>
-              <span className="hidden md:inline text-white/85 truncate">
-                (installed: v{installedVersion})
-              </span>
+        {/* Automatic GitHub App Update Notification Banner (Full 1-Tap Download + Auto-Install) */}
+        {hasAppUpdate && latestRelease && dismissedUpdateTag !== latestRelease.tagName && (() => {
+          const bannerBusy =
+            isUpdatingApp ||
+            updatePhase === 'downloading' ||
+            updatePhase === 'verifying' ||
+            updatePhase === 'installing';
+          const bannerBtnLabel =
+            updatePhase === 'downloading'
+              ? updateDownloadProgress !== null
+                ? `Downloading ${updateDownloadProgress}%`
+                : 'Downloading...'
+              : updatePhase === 'verifying'
+              ? 'Verifying...'
+              : updatePhase === 'installing'
+              ? 'Opening Installer...'
+              : updatePhase === 'needs_permission'
+              ? 'Allow & Install'
+              : updatePhase === 'error'
+              ? 'Retry Update'
+              : hasNativeAndroidEngine() && isCachedUpdateReady
+              ? 'Install Now'
+              : 'Update Now';
+          const bannerHeadline =
+            updatePhase === 'downloading'
+              ? `Downloading APU Music v${latestRelease.version}${
+                  updateDownloadProgress !== null ? ` · ${updateDownloadProgress}%` : ''
+                }`
+              : updatePhase === 'verifying'
+              ? `Verifying APU Music v${latestRelease.version}...`
+              : updatePhase === 'installing'
+              ? `Installing APU Music v${latestRelease.version}...`
+              : updatePhase === 'needs_permission'
+              ? 'Allow install permission — resumes automatically'
+              : updatePhase === 'error'
+              ? updateStatusMessage || 'Update failed — tap Retry'
+              : hasNativeAndroidEngine() && isCachedUpdateReady
+              ? `APU Music v${latestRelease.version} downloaded & ready`
+              : `New update available: APU Music v${latestRelease.version}`;
+
+          return (
+            <div className="relative shrink-0 bg-gradient-to-r from-[#fa243c] via-[#e11d48] to-[#be123c] text-white px-3.5 sm:px-8 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs shadow-md z-20 overflow-hidden">
+              <div className="flex items-center gap-2 min-w-0">
+                {bannerBusy ? (
+                  <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                ) : (
+                  <Sparkles className="w-4 h-4 shrink-0" />
+                )}
+                <span className="font-semibold truncate">{bannerHeadline}</span>
+                {!bannerBusy && updatePhase === 'idle' && (
+                  <span className="hidden md:inline text-white/85 truncate">
+                    (installed: v{installedVersion})
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={bannerBusy}
+                  onClick={() => void handleDownloadAppUpdate(false)}
+                  className="min-h-[30px] px-3 rounded-lg bg-white text-black font-bold text-[11px] hover:bg-white/90 transition-colors inline-flex items-center gap-1.5 disabled:opacity-80 tabular-nums"
+                >
+                  {bannerBusy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <ArrowDownToLine className="w-3.5 h-3.5" />
+                  )}
+                  {bannerBtnLabel}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('updates')}
+                  className="min-h-[30px] px-2.5 rounded-lg bg-white/15 hover:bg-white/25 text-white font-semibold text-[11px] transition-colors"
+                >
+                  Details
+                </button>
+                {!bannerBusy && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      saveDismissedUpdateTag(latestRelease.tagName);
+                      setDismissedUpdateTagState(latestRelease.tagName);
+                    }}
+                    aria-label="Dismiss update notification"
+                    className="w-7 h-7 rounded-lg hover:bg-white/15 flex items-center justify-center transition-colors"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+              {bannerBusy && (
+                <div className="absolute inset-x-0 bottom-0 h-[3px] bg-black/25">
+                  <div
+                    className="h-full bg-white transition-all duration-200"
+                    style={{
+                      width: `${
+                        updatePhase === 'installing' || updatePhase === 'verifying'
+                          ? 100
+                          : Math.max(6, updateDownloadProgress ?? 10)
+                      }%`,
+                    }}
+                  />
+                </div>
+              )}
             </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                disabled={isUpdatingApp}
-                onClick={() => void handleDownloadAppUpdate()}
-                className="min-h-[30px] px-3 rounded-lg bg-white text-black font-bold text-[11px] hover:bg-white/90 transition-colors inline-flex items-center gap-1.5"
-              >
-                <ArrowDownToLine className="w-3.5 h-3.5" />
-                {isUpdatingApp ? 'Downloading...' : 'Update Now'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('updates')}
-                className="min-h-[30px] px-2.5 rounded-lg bg-white/15 hover:bg-white/25 text-white font-semibold text-[11px] transition-colors"
-              >
-                Details
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  saveDismissedUpdateTag(latestRelease.tagName);
-                  setDismissedUpdateTagState(latestRelease.tagName);
-                }}
-                aria-label="Dismiss update notification"
-                className="w-7 h-7 rounded-lg hover:bg-white/15 flex items-center justify-center transition-colors"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* Connectivity / Offline Mode Banner */}
         {effectiveOfflineMode && (
@@ -5724,7 +6175,10 @@ function ApuMusicWorkspace() {
         )}
 
         {/* Scrollable Primary Viewport (60fps GPU scroll layer; flex-1 min-h-0 keeps bottom player docked) */}
-        <main className="flex-1 min-h-0 overflow-y-auto overscroll-contain apu-scroll-layer px-3.5 sm:px-6 lg:px-8 py-4 sm:py-6 max-w-7xl w-full mx-auto">
+        <main
+          ref={mainScrollRef}
+          className="flex-1 min-h-0 overflow-y-auto overscroll-contain apu-scroll-layer px-3.5 sm:px-6 lg:px-8 py-3.5 sm:py-6 max-w-7xl w-full mx-auto"
+        >
           {/* HOME TAB */}
           {activeTab === 'home' && (
             <BitChordHomeView
@@ -5793,6 +6247,10 @@ function ApuMusicWorkspace() {
               resumeCheckpoint={resumeCheckpoint}
               onResumeLastSession={handleResumeLastSession}
               onDismissResumeCard={handleDismissResumeCard}
+              scrollContainerRef={mainScrollRef}
+              onRegisterHomeBackHandler={(fn) => {
+                homeBackHandlerRef.current = fn;
+              }}
             />
           )}
 
@@ -5979,8 +6437,12 @@ function ApuMusicWorkspace() {
                 lastCheckedAt={lastUpdateCheckedAt}
                 updateDownloadProgress={updateDownloadProgress}
                 isUpdating={isUpdatingApp}
+                updatePhase={updatePhase}
+                updateStatusMessage={updateStatusMessage}
+                isCachedUpdateReady={isCachedUpdateReady}
                 onCheckNow={() => void handleCheckForUpdates(true, false)}
-                onDownloadUpdate={() => void handleDownloadAppUpdate()}
+                onDownloadUpdate={() => void handleDownloadAppUpdate(false)}
+                onForceRedownload={() => void handleDownloadAppUpdate(true)}
                 onShareFullApk={() => void handleShareFullApk()}
                 onShareDownloadLink={() => void handleShareAppLink()}
                 onCopyApkLink={() => {
@@ -7504,6 +7966,9 @@ function ApuMusicWorkspace() {
         onOpenArtist={handleOpenArtistPage}
         ambientActiveCount={ambientActiveCount}
         onOpenAmbientMixer={() => setAmbientModalOpen(true)}
+        onRegisterBackHandler={(fn) => {
+          playerBackHandlerRef.current = fn;
+        }}
       />
 
       {/* Lazy-Loaded Studio & Smart Overlays (zero initial load / zero idle lag) */}

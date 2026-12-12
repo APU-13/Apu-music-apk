@@ -189,10 +189,40 @@ interface ApuNativePluginInterface {
     endSec: number;
     type: 'ringtone' | 'notification' | 'alarm';
   }) => Promise<{ success: boolean; needsPermission?: boolean; message?: string; uri?: string }>;
+  getUpdateState?: (opts: {
+    version: string;
+    expectedSizeBytes?: number;
+  }) => Promise<{
+    hasCachedApk: boolean;
+    canRequestPackageInstalls: boolean;
+    isDownloading: boolean;
+    progress: number;
+    version: string;
+  }>;
+  installCachedUpdate?: (opts: {
+    version: string;
+    expectedSizeBytes?: number;
+  }) => Promise<{
+    success: boolean;
+    needsPermission?: boolean;
+    inProgress?: boolean;
+    cached?: boolean;
+    method?: string;
+    message?: string;
+  }>;
   downloadAndInstallUpdate?: (opts: {
     url: string;
     version: string;
-  }) => Promise<{ success: boolean; needsPermission?: boolean; message?: string }>;
+    expectedSizeBytes?: number;
+    forceRedownload?: boolean;
+  }) => Promise<{
+    success: boolean;
+    needsPermission?: boolean;
+    inProgress?: boolean;
+    cached?: boolean;
+    method?: string;
+    message?: string;
+  }>;
   shareInstalledApk?: (opts: {
     message?: string;
   }) => Promise<{ success: boolean; fileName?: string; message?: string }>;
@@ -745,14 +775,68 @@ export async function nativeGetAppVersion(): Promise<string | null> {
   }
 }
 
+export interface NativeUpdateState {
+  hasCachedApk: boolean;
+  canRequestPackageInstalls: boolean;
+  isDownloading: boolean;
+  progress: number;
+  version: string;
+}
+
+export async function nativeGetUpdateState(
+  version: string,
+  expectedSizeBytes = 0
+): Promise<NativeUpdateState | null> {
+  const plugin = getPlugin();
+  if (!plugin?.getUpdateState || !version) return null;
+  try {
+    return await plugin.getUpdateState({ version, expectedSizeBytes });
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeInstallCachedUpdate(
+  version: string,
+  expectedSizeBytes = 0
+): Promise<{
+  success: boolean;
+  needsPermission?: boolean;
+  inProgress?: boolean;
+  cached?: boolean;
+  method?: string;
+  message?: string;
+} | null> {
+  const plugin = getPlugin();
+  if (!plugin?.installCachedUpdate || !version) return null;
+  try {
+    return await plugin.installCachedUpdate({ version, expectedSizeBytes });
+  } catch {
+    return { success: false, message: 'Could not launch cached APK installer.' };
+  }
+}
+
 export async function nativeDownloadAndInstallUpdate(
   url: string,
-  version: string
-): Promise<{ success: boolean; needsPermission?: boolean; message?: string } | null> {
+  version: string,
+  opts?: { expectedSizeBytes?: number; forceRedownload?: boolean }
+): Promise<{
+  success: boolean;
+  needsPermission?: boolean;
+  inProgress?: boolean;
+  cached?: boolean;
+  method?: string;
+  message?: string;
+} | null> {
   const plugin = getPlugin();
   if (!plugin?.downloadAndInstallUpdate) return null;
   try {
-    return await plugin.downloadAndInstallUpdate({ url, version });
+    return await plugin.downloadAndInstallUpdate({
+      url,
+      version,
+      expectedSizeBytes: opts?.expectedSizeBytes ?? 0,
+      forceRedownload: Boolean(opts?.forceRedownload),
+    });
   } catch {
     return { success: false, message: 'In-app installer is unavailable on this device.' };
   }

@@ -295,6 +295,16 @@ html[data-surface="bloomee"] .apu-upnext-sheet {
   background: rgba(142, 142, 147, 0.48);
 }
 
+/* Hide scrollbars cleanly on horizontal carousels, mood chips & speed dial */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
 /* Apple Music / BitChord range slider styling */
 input[type="range"].apu-range {
   -webkit-appearance: none;

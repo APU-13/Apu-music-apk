@@ -18,6 +18,7 @@ import android.webkit.CookieManager;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import androidx.activity.OnBackPressedCallback;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.view.WindowCompat;
@@ -76,6 +77,54 @@ public class MainActivity extends BridgeActivity {
 
         // Request Android battery optimization exemption once so OEM power managers never kill audio when screen is off
         requestUnrestrictedBackgroundAudioOnce();
+
+        // Modern AndroidX Back handler: delegates to web app Back stack (Player -> Sheets -> Tabs -> Home)
+        // so tapping Back from the full-screen player returns to Home instead of closing the app!
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                try {
+                    WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+                    if (webView != null) {
+                        webView.evaluateJavascript(
+                            "(function(){ try { return typeof window.__apuHandleAndroidBack === 'function' ? Boolean(window.__apuHandleAndroidBack()) : false; } catch(e) { return false; } })()",
+                            value -> {
+                                if ("true".equals(value)) {
+                                    // Web layer handled back step (closed sheet, minimized player to Home, popped tab, or showed exit toast)
+                                    return;
+                                }
+                                runOnUiThread(() -> handleRootBackExit(this));
+                            }
+                        );
+                        return;
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "Back dispatcher JS bridge fallback: " + t.getMessage());
+                }
+                handleRootBackExit(this);
+            }
+        });
+    }
+
+    private void handleRootBackExit(OnBackPressedCallback callback) {
+        try {
+            // Keep music playing seamlessly in the background when user double-backs out from Home!
+            ApuPlaybackService svc = ApuPlaybackService.getInstance();
+            if (svc != null && svc.isPlaying()) {
+                moveTaskToBack(true);
+                return;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            callback.setEnabled(false);
+            getOnBackPressedDispatcher().onBackPressed();
+        } catch (Throwable ignored) {
+            finish();
+        } finally {
+            try {
+                callback.setEnabled(true);
+            } catch (Throwable ignored) {}
+        }
     }
 
     private void requestUnrestrictedBackgroundAudioOnce() {
@@ -103,9 +152,31 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         ApuPlaybackService.setUiVisible(true);
+        ApuInstallResultReceiver.setForegroundActivity(this, true);
         try {
             if (getBridge() != null && getBridge().getWebView() != null) {
                 getBridge().getWebView().onResume();
+            }
+        } catch (Throwable ignored) {}
+        try {
+            boolean fromNotif = getIntent() != null
+                && getIntent().getBooleanExtra(ApuInstallResultReceiver.EXTRA_INSTALL_PENDING_UPDATE, false);
+            if (fromNotif) {
+                getIntent().removeExtra(ApuInstallResultReceiver.EXTRA_INSTALL_PENDING_UPDATE);
+            }
+            ApuInstallResultReceiver.consumePendingInstallOnResume(this, fromNotif);
+        } catch (Throwable ignored) {}
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        try {
+            if (intent != null && intent.getBooleanExtra(ApuInstallResultReceiver.EXTRA_INSTALL_PENDING_UPDATE, false)) {
+                intent.removeExtra(ApuInstallResultReceiver.EXTRA_INSTALL_PENDING_UPDATE);
+                ApuInstallResultReceiver.setForegroundActivity(this, true);
+                ApuInstallResultReceiver.consumePendingInstallOnResume(this, true);
             }
         } catch (Throwable ignored) {}
     }
@@ -113,6 +184,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onPause() {
         ApuPlaybackService.setUiVisible(false);
+        ApuInstallResultReceiver.markActivityPaused(this);
         super.onPause();
     }
 
@@ -170,23 +242,5 @@ public class MainActivity extends BridgeActivity {
         } catch (Throwable t) {
             Log.w(TAG, "WebView config guard: " + t.getMessage());
         }
-    }
-
-    @Override
-    @SuppressWarnings("deprecation")
-    public void onBackPressed() {
-        try {
-            if (getBridge() != null && getBridge().getWebView() != null && getBridge().getWebView().canGoBack()) {
-                getBridge().getWebView().goBack();
-                return;
-            }
-            // Keep music playing seamlessly in the background when user leaves the app via Back!
-            ApuPlaybackService svc = ApuPlaybackService.getInstance();
-            if (svc != null && svc.isPlaying()) {
-                moveTaskToBack(true);
-                return;
-            }
-        } catch (Throwable ignored) {}
-        super.onBackPressed();
     }
 }

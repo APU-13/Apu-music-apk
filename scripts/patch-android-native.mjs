@@ -268,8 +268,10 @@ fs.writeFileSync(
 `
 );
 
-const componentsXml = `
-        <provider
+const manifestComponents = [
+  {
+    marker: 'ApuFileProvider',
+    xml: `        <provider
             android:name=".ApuFileProvider"
             android:authorities="\${applicationId}.apufileprovider"
             android:exported="false"
@@ -277,19 +279,25 @@ const componentsXml = `
             <meta-data
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/apu_file_paths" />
-        </provider>
-
-        <receiver
+        </provider>`,
+  },
+  {
+    marker: 'ApuInstallResultReceiver',
+    xml: `        <receiver
             android:name=".ApuInstallResultReceiver"
-            android:exported="false" />
-
-        <activity
+            android:exported="false" />`,
+  },
+  {
+    marker: 'ApuGoogleLoginActivity',
+    xml: `        <activity
             android:name=".ApuGoogleLoginActivity"
             android:exported="false"
             android:theme="@style/Theme.AppCompat.NoActionBar"
-            android:configChanges="orientation|keyboardHidden|screenSize" />
-
-        <service
+            android:configChanges="orientation|keyboardHidden|screenSize" />`,
+  },
+  {
+    marker: 'ApuPlaybackService',
+    xml: `        <service
             android:name=".ApuPlaybackService"
             android:exported="true"
             android:stopWithTask="false"
@@ -298,9 +306,11 @@ const componentsXml = `
                 <action android:name="androidx.media3.session.MediaSessionService" />
                 <action android:name="android.intent.action.MEDIA_BUTTON" />
             </intent-filter>
-        </service>
-
-        <receiver
+        </service>`,
+  },
+  {
+    marker: 'ApuMusicWidgetProvider',
+    xml: `        <receiver
             android:name=".ApuMusicWidgetProvider"
             android:exported="true"
             android:label="APU Music Player">
@@ -310,21 +320,26 @@ const componentsXml = `
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/apu_music_widget_info" />
-        </receiver>
-
-        <receiver
+        </receiver>`,
+  },
+  {
+    marker: 'ApuBluetoothReceiver',
+    xml: `        <receiver
             android:name=".ApuBluetoothReceiver"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />
                 <action android:name="android.intent.action.HEADSET_PLUG" />
             </intent-filter>
-        </receiver>
-`;
+        </receiver>`,
+  },
+];
 
-if (!manifest.includes('ApuPlaybackService')) {
-  manifest = manifest.replace('</application>', `${componentsXml}\n    </application>`);
+for (const comp of manifestComponents) {
+  if (!manifest.includes(comp.marker)) {
+    manifest = manifest.replace('</application>', `\n${comp.xml}\n    </application>`);
+  }
 }
 
 fs.writeFileSync(manifestPath, manifest);
-console.log('Patched AndroidManifest.xml with Media3 Service, Home Screen Widget, Bluetooth Auto-Play & Google Login');
+console.log('Patched AndroidManifest.xml with Media3 Service, Update Installer, Home Screen Widget, Bluetooth Auto-Play & Google Login');

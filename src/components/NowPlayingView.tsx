@@ -167,6 +167,7 @@ interface NowPlayingViewProps {
   onOpenArtist?: (artistName: string) => void;
   ambientActiveCount?: number;
   onOpenAmbientMixer?: () => void;
+  onRegisterBackHandler?: (fn: (() => boolean) | null) => void;
 }
 
 interface WordTiming {
@@ -413,6 +414,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
   onOpenArtist,
   ambientActiveCount = 0,
   onOpenAmbientMixer,
+  onRegisterBackHandler,
 }) => {
   const trackArtists = useMemo(() => {
     const parts = track.artist
@@ -1235,6 +1237,134 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
     upcomingTracks.length,
   ]);
 
+  // Register deterministic Back-button handler while full-screen player is open:
+  // Sub-sheets -> Cinema mode -> Lyrics/Up Next panel -> Collapse player back to Home
+  useEffect(() => {
+    if (!onRegisterBackHandler) return;
+    if (!isOpen) {
+      onRegisterBackHandler(null);
+      return;
+    }
+    const handler = (): boolean => {
+      if (moreSheetOpen) {
+        setMoreSheetOpen(false);
+        return true;
+      }
+      if (qualitySheetOpen) {
+        setQualitySheetOpen(false);
+        return true;
+      }
+      if (downloadSheetOpen) {
+        setDownloadSheetOpen(false);
+        return true;
+      }
+      if (cleanCinemaMode) {
+        setCleanCinemaMode(false);
+        return true;
+      }
+      if (panel !== 'player') {
+        setPanel('player');
+        return true;
+      }
+      onClose();
+      return true;
+    };
+    onRegisterBackHandler(handler);
+    return () => onRegisterBackHandler(null);
+  }, [
+    isOpen,
+    onRegisterBackHandler,
+    moreSheetOpen,
+    qualitySheetOpen,
+    downloadSheetOpen,
+    cleanCinemaMode,
+    panel,
+    onClose,
+  ]);
+
+  // Smooth swipe-down-to-minimize gesture on full-screen player (never conflicts with horizontal art swipe or scrolled Lyrics/Up Next lists)
+  const [dismissDragY, setDismissDragY] = useState(0);
+  const [isDismissDragging, setIsDismissDragging] = useState(false);
+  const dismissGestureRef = useRef<{
+    startX: number;
+    startY: number;
+    startTime: number;
+    active: boolean;
+    cancelled: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setDismissDragY(0);
+      setIsDismissDragging(false);
+      dismissGestureRef.current = null;
+    }
+  }, [isOpen]);
+
+  const handlePlayerTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) return;
+    if (moreSheetOpen || qualitySheetOpen || downloadSheetOpen) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('input, textarea, select, [data-no-dismiss-drag="true"]')) return;
+    // Allow normal scroll inside Lyrics / Up Next lists unless already scrolled to the very top
+    let node: HTMLElement | null = target;
+    while (node && node !== e.currentTarget) {
+      if (node.scrollHeight > node.clientHeight + 6 && node.scrollTop > 3) {
+        return;
+      }
+      node = node.parentElement;
+    }
+    const touch = e.touches[0];
+    dismissGestureRef.current = {
+      startX: touch.clientX,
+      startY: touch.clientY,
+      startTime: performance.now(),
+      active: false,
+      cancelled: false,
+    };
+  };
+
+  const handlePlayerTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    const g = dismissGestureRef.current;
+    if (!g || g.cancelled || e.touches.length !== 1) return;
+    const touch = e.touches[0];
+    const dx = touch.clientX - g.startX;
+    const dy = touch.clientY - g.startY;
+    if (!g.active) {
+      if (dy < -10 || (Math.abs(dx) > 12 && Math.abs(dx) >= dy * 0.9)) {
+        g.cancelled = true;
+        return;
+      }
+      if (dy > 14 && dy > Math.abs(dx) * 1.45) {
+        g.active = true;
+        setIsDismissDragging(true);
+      } else {
+        return;
+      }
+    }
+    const clamped = Math.max(0, Math.min(360, Math.round(dy * 0.92)));
+    setDismissDragY(clamped);
+  };
+
+  const handlePlayerTouchEnd = () => {
+    const g = dismissGestureRef.current;
+    dismissGestureRef.current = null;
+    if (!g || !g.active) {
+      setIsDismissDragging(false);
+      setDismissDragY(0);
+      return;
+    }
+    const elapsedMs = Math.max(16, performance.now() - g.startTime);
+    const velocity = dismissDragY / elapsedMs;
+    const shouldClose = dismissDragY >= 86 || (dismissDragY >= 38 && velocity >= 0.55);
+    setIsDismissDragging(false);
+    setDismissDragY(0);
+    if (shouldClose) {
+      nativeHaptic('light');
+      onClose();
+    }
+  };
+
   if (!isOpen) return null;
 
   const activeLyricText =
@@ -1258,7 +1388,18 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="Now Playing"
-      className="fixed inset-0 z-50 flex flex-col bg-[#08080a] text-white overflow-hidden select-none"
+      onTouchStart={handlePlayerTouchStart}
+      onTouchMove={handlePlayerTouchMove}
+      onTouchEnd={handlePlayerTouchEnd}
+      onTouchCancel={handlePlayerTouchEnd}
+      style={{
+        transform: dismissDragY > 0 ? `translate3d(0, ${dismissDragY}px, 0)` : undefined,
+        opacity: dismissDragY > 0 ? Math.max(0.62, 1 - dismissDragY / 560) : 1,
+        borderRadius: dismissDragY > 6 ? '22px' : undefined,
+      }}
+      className={`fixed inset-0 z-50 flex flex-col bg-[#08080a] text-white overflow-hidden select-none ${
+        isDismissDragging ? '' : 'transition-[transform,opacity,border-radius] duration-200 ease-out'
+      }`}
     >
       {/* Dynamic Album-Color Ambient Backdrop + Full-Bleed Vertical Playable Video Canvas */}
       <div className="absolute inset-0 pointer-events-none overflow-hidden apu-gpu-layer" aria-hidden="true">
